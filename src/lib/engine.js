@@ -200,9 +200,30 @@ async function runAgent(idx, spec, ctx, extraNote = '') {
       const next = extractJson(text);
       if (!next || typeof next !== 'object' || !next.spec_version) throw new Error('returned a non-spec object');
       return next;
-    } catch (e) { lastErr = e; log.warn(`Agent ${idx} parse attempt ${tryN + 1} failed: ${e.message}`); }
+    } catch (e) {
+      // A typed stop (llm.js readApiCompletion / postLlm) or an HTTP error is not a parse problem: the
+      // same prompt at the same budget stops, is rejected or runs as long again, and the transport
+      // already retried what it safely could — so a re-ask would only bill a second call.
+      if (isFinalLlmError(e)) {
+        throw Object.assign(new Error(`Agent ${idx} (${AGENTS[idx]}): ${e.message}`, { cause: e }), e.reason ? { reason: e.reason, provider: e.provider } : {});
+      }
+      lastErr = e; log.warn(`Agent ${idx} parse attempt ${tryN + 1} failed: ${e.message}`);
+    }
   }
   throw new Error(`Agent ${idx} could not return a valid spec JSON: ${lastErr?.message}`);
+}
+
+// `context`: the input outgrew the model's window — the re-ask prompt is longer still. `stopped`: the
+// provider ended the reply for a reason of its own, which the same request meets again. `timeout` /
+// `interrupted` / `malformed`: the provider may already have run and billed the call (llm.js does
+// not re-send it either). `unreachable`: llm.js already retried the connection. `config`: the setup
+// is unusable (no key, a bad LLM_MAX_TOKENS) — nothing was sent, and nothing would be next time.
+const FINAL_LLM_STOPS = new Set(['truncated', 'refused', 'blocked', 'context', 'stopped', 'timeout', 'interrupted', 'malformed', 'unreachable', 'config']);
+/** True for an LLM error that re-asking cannot fix (see runAgent): a typed stop other than `empty`, or
+ *  any HTTP error status — a 400 is the same 400 again, and a 429/5xx has already had llm.js's
+ *  retries, so a re-ask would only start another round of them. */
+function isFinalLlmError(e) {
+  return FINAL_LLM_STOPS.has(e?.reason) || /^HTTP \d{3}\b/.test(e?.message ?? '') || /^HTTP \d{3}\b/.test(e?.cause?.message ?? '');
 }
 
 /**
@@ -739,6 +760,12 @@ async function routeFeedback(feedback) {
     if (owners.length) return owners;
     log.warn('feedback router returned no usable tags — defaulting to the content agent');
   } catch (e) {
+    // The fallback below is for a router that answered without usable tags. A terminal LLM error
+    // (see isFinalLlmError) is not that: the paid agent call that follows would meet the same stop,
+    // or — worse — succeed, and edit a block the feedback was never routed to.
+    if (isFinalLlmError(e)) {
+      throw Object.assign(new Error(`Revision router: ${e.message}`, { cause: e }), e.reason ? { reason: e.reason, provider: e.provider } : {});
+    }
     log.warn(`feedback router failed (${e.message}) — defaulting to the content agent`);
   }
   return [TAG_OWNER.content];

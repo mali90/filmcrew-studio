@@ -8,16 +8,20 @@ import { Spinner } from './Spinner';
 
 export type KeyCheck = { state: 'idle' } | { state: 'checking' } | { state: 'valid'; note?: string } | { state: 'invalid'; reason: string };
 
-export function KeyField({ label, value, onChange, onValidate, check, placeholder }: {
+export function KeyField({ label, value, onChange, onValidate, check, placeholder, note }: {
   label: string;
   value: string;
   onChange: (v: string) => void;
   onValidate: () => void;
   check: KeyCheck;
   placeholder?: string;
+  /** Shown under the field at all times — e.g. what validating costs. It stays beside a result,
+   *  because Validate can be clicked again and the next check is billed like the first. */
+  note?: string;
 }) {
   const [show, setShow] = useState(false);
   const id = label.toLowerCase().replace(/\W+/g, '-');
+  const noteId = `${id}-note`;
   return (
     <div>
       <label htmlFor={id} className="mb-1 block text-label text-ink-secondary">{label}</label>
@@ -45,7 +49,8 @@ export function KeyField({ label, value, onChange, onValidate, check, placeholde
             {show ? <EyeOff size={14} /> : <Eye size={14} />}
           </button>
         </div>
-        <Button variant="quiet" size="md" onClick={onValidate} disabled={!value || check.state === 'checking'}>
+        {/* The note says what the click costs: it is the button's description, so it is heard too. */}
+        <Button variant="quiet" size="md" onClick={onValidate} disabled={!value || check.state === 'checking'} aria-describedby={note ? noteId : undefined}>
           Validate
         </Button>
       </div>
@@ -54,6 +59,7 @@ export function KeyField({ label, value, onChange, onValidate, check, placeholde
         {check.state === 'valid' && (<><CheckCircle2 size={12} className="text-status-done" /> <span className="text-status-done">Key valid{check.note ? ` · ${check.note}` : ''}</span></>)}
         {check.state === 'invalid' && (<><XCircle size={12} className="text-status-failed" /> <span className="text-status-failed">{check.reason}</span></>)}
       </p>
+      {note && <p id={noteId} className="text-caption text-ink-muted">{note}</p>}
     </div>
   );
 }

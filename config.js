@@ -56,8 +56,16 @@ export function buildConfig(env = process.env) {
         env.OPENAI_API_KEY ||
         env.GEMINI_API_KEY ||
         '',
-      temperature: numEnv('LLM_TEMPERATURE', 0.7),
-      maxTokens: numEnv('LLM_MAX_TOKENS', 8192),
+      // Unset (null) unless you set them — each is resolved where the request is built (src/lib/llm.js).
+      // Current Claude models answer a temperature with HTTP 400 and GPT-6 wants it omitted, so none is
+      // sent unless LLM_TEMPERATURE says so. The output budget defaults per provider (src/lib/models.js):
+      // thinking counts against it, so one global number would starve some providers.
+      temperature: numEnv('LLM_TEMPERATURE', null),
+      maxTokens: numEnv('LLM_MAX_TOKENS', null),
+      // HTTP deadline per LLM request (api transport); null → 290 s, and llm.js clamps anything above
+      // 295 s: Node's fetch gives up waiting for a reply's headers at 300 s, so a longer deadline would
+      // never be the one that fires. A call that hits it is not retried (it may already be billed).
+      timeoutMs: numEnv('LLM_TIMEOUT_MS', null),
       // transport:'cli' — the binary to spawn (claude | codex | gemini | copilot). Empty = provider default.
       // LLM_CLI_ARGS (space-separated) is appended to the provider's CLI args (escape hatch for flag quirks).
       cli: { bin: env.LLM_CLI_BIN || '', args: (env.LLM_CLI_ARGS || '').split(' ').filter(Boolean) },

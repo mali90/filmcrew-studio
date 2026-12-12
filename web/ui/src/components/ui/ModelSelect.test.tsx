@@ -57,6 +57,83 @@ describe('ModelSelect', () => {
     expect(screen.getByTestId('val')).toHaveTextContent('my-model');
   });
 
+  // A curated pick is a pin: the caption states what the hint says and that a future catalog refresh
+  // will not move it — never a comparison ("Most capable than the default.") that reads as nonsense.
+  it('captions a saved curated pick with its hint and the pin warning', async () => {
+    server.use(modelsResponse({ default: 'claude-opus-5-5', options: [{ id: 'claude-sonnet-5-5', hint: 'faster, half the price' }], live: null }));
+    renderHarness({ initial: 'claude-sonnet-5-5' });
+    expect(await screen.findByText("Faster, half the price. Pinned — won't follow future default changes.")).toBeInTheDocument();
+    expect(screen.queryByText(/than the default/i)).not.toBeInTheDocument();
+  });
+
+  it('selecting a curated option switches the caption to its hint + the pin warning', async () => {
+    server.use(modelsResponse({ default: 'claude-opus-5-5', options: [{ id: 'claude-fable-5-2', hint: 'most capable' }], live: null }));
+    renderHarness();
+    await screen.findByRole('option', { name: /claude-fable-5-2 · most capable/i });
+    expect(screen.getByText(/not pinned/i)).toBeInTheDocument(); // the default sentinel is the unpinned state
+    await userEvent.selectOptions(screen.getByLabelText('Model'), 'claude-fable-5-2');
+    expect(screen.getByTestId('val')).toHaveTextContent('claude-fable-5-2');
+    expect(screen.getByText("Most capable. Pinned — won't follow future default changes.")).toBeInTheDocument();
+    expect(screen.queryByText(/than the default/i)).not.toBeInTheDocument();
+  });
+
+  // A saved id equal to the default is a pin (it will not follow a later default change). The catalog
+  // does not list the default as an option, so without its own option the select would fall back to
+  // "Provider default" (with a live list) or open Custom (without one) — hiding the pin either way.
+  it.each([
+    ['with a live list', { live: [{ id: 'claude-opus-5-5' }, { id: 'claude-haiku-5-5' }] }],
+    ['without a live list', { live: null, liveError: 'no-key' }],
+  ])('shows a saved value equal to the default as a pinned option (%s)', async (_label, extra) => {
+    server.use(modelsResponse({ default: 'claude-opus-5-5', options: [{ id: 'claude-sonnet-5-5', hint: 'faster, half the price' }], ...extra }));
+    renderHarness({ initial: 'claude-opus-5-5' });
+    expect(await screen.findByRole('option', { name: 'claude-opus-5-5 · current default, pinned' })).toBeInTheDocument();
+    expect(screen.getByRole('combobox', { name: /model/i })).toHaveValue('claude-opus-5-5'); // not Custom, not the sentinel
+    expect(screen.getByText("Claude's current default, saved by id. Pinned — won't follow future default changes.")).toBeInTheDocument();
+    expect(screen.queryByText(/not pinned/i)).not.toBeInTheDocument();
+    expect(screen.getByTestId('val')).toHaveTextContent('claude-opus-5-5');
+  });
+
+  it('a pinned default is listed once, even when the live list also returns that id', async () => {
+    server.use(modelsResponse({ default: 'claude-opus-5-5', options: [{ id: 'claude-sonnet-5-5' }], live: [{ id: 'claude-opus-5-5' }, { id: 'claude-haiku-5-5' }] }));
+    renderHarness({ initial: 'claude-opus-5-5' });
+    await screen.findByRole('option', { name: 'claude-opus-5-5 · current default, pinned' });
+    const same = screen.getAllByRole('option').filter((o) => (o as HTMLOptionElement).value === 'claude-opus-5-5');
+    expect(same).toHaveLength(1);
+  });
+
+  it('un-pinning: Provider default from a pinned default emits "" and drops the pinned option', async () => {
+    server.use(modelsResponse({ default: 'claude-opus-5-5', options: [{ id: 'claude-sonnet-5-5' }], live: null, liveError: 'no-key' }));
+    renderHarness({ initial: 'claude-opus-5-5' });
+    await screen.findByRole('option', { name: 'claude-opus-5-5 · current default, pinned' });
+    await userEvent.selectOptions(screen.getByLabelText('Model'), '');
+    expect(screen.getByTestId('val')).toHaveTextContent(/^$/);
+    expect(screen.getByText(/not pinned/i)).toBeInTheDocument();
+    expect(screen.queryByRole('option', { name: /current default, pinned/i })).not.toBeInTheDocument();
+  });
+
+  it('a curated pick without a hint gets no caption sentence (never "undefined" or a comparison)', async () => {
+    server.use(modelsResponse({ default: 'claude-opus-5-5', options: [{ id: 'claude-sonnet-5-5' }], live: null }));
+    renderHarness({ initial: 'claude-sonnet-5-5' });
+    await screen.findByRole('option', { name: 'claude-sonnet-5-5' });
+    expect(screen.getByRole('combobox', { name: /model/i })).toHaveValue('claude-sonnet-5-5');
+    expect(screen.queryByText(/undefined|than the default|not pinned/i)).not.toBeInTheDocument();
+  });
+
+  it('Copilot (blank default): a saved dotted id is a curated pin, with the pin caption', async () => {
+    server.use(modelsResponse({ provider: 'copilot', default: '', options: [{ id: 'claude-sonnet-5.5', hint: 'via Copilot' }], live: null, liveError: 'cli-only' }));
+    renderHarness({ provider: 'copilot', initial: 'claude-sonnet-5.5' });
+    expect(await screen.findByText("Via Copilot. Pinned — won't follow future default changes.")).toBeInTheDocument();
+    expect(screen.getByRole('option', { name: 'Provider default' })).toBeInTheDocument(); // no "— <id>" for a blank default
+    expect(screen.queryByRole('option', { name: /current default, pinned/i })).not.toBeInTheDocument();
+  });
+
+  it('no pinned-default option while the picker is on Provider default', async () => {
+    server.use(modelsResponse({ default: 'claude-opus-5-5', options: [{ id: 'claude-sonnet-5-5' }], live: [{ id: 'claude-opus-5-5' }] }));
+    renderHarness();
+    await screen.findByRole('option', { name: /claude-sonnet-5-5/i });
+    expect(screen.queryByRole('option', { name: /current default, pinned/i })).not.toBeInTheDocument();
+  });
+
   it('opens in Custom mode, prefilled, for a saved value not in the catalog', async () => {
     server.use(modelsResponse({ options: [{ id: 'claude-sonnet-4-6' }], live: null, liveError: 'no-key' }));
     renderHarness({ initial: 'some-exotic-model' });

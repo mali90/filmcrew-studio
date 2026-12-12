@@ -20,10 +20,10 @@ import config, { ROOT } from '../../config.js';
 import log from '../lib/logger.js';
 import { parseArgs } from '../lib/args.js';
 import { whichVersion, probeCliBin } from '../lib/preflight.js';
-import { modelDefault } from '../lib/models.js';
-import { PROVIDER_KEY_ENV, PROVIDER_CLI_BIN, PROVIDER_CLI_ONLY, completeWith, pingLlm, extractJson } from '../lib/llm.js';
+import { modelDefault, curatedFor } from '../lib/models.js';
+import { PROVIDER_KEY_ENV, PROVIDER_CLI_BIN, PROVIDER_CLI_ONLY, completeWith, pingLlm, extractJson, isValidMaxTokens } from '../lib/llm.js';
 import { validateFal } from '../lib/fal.js';
-import { parseEnv, upsertEnv, writeEnv, readEnvFileOrExample } from '../lib/env-file.js';
+import { parseEnv, upsertEnv, writeEnv, readEnvFileOrExample, dotenvValues } from '../lib/env-file.js';
 
 const args = parseArgs();
 const AUTO = !!args.yes;                 // accept defaults / skip optional spends
@@ -115,10 +115,97 @@ async function nonInteractive() {
 
 // ── AI touchpoints (each gated on aiAvailable + !NO_AI, each with a fallback) ──
 let aiAvailable = false;
-let llm = null; // { provider, transport, model, apiKey }
+let llm = null; // { provider, transport, model, apiKey, modelToSave, approvedCap }
 
+/** The output ceiling of ONE wizard helper call (a settings suggestion, advice on failed checks,
+ *  starter ideas) over the API. Each needs a few lines of answer; the room is for the thinking a
+ *  current model does first — the old 700 could be spent before a word was written. It is NOT the
+ *  planning budget: a helper that runs out falls back to its fixed text. */
+export const HELPER_MAX_TOKENS = 4096;
+
+/**
+ * The completeWith() arguments of the wizard's AI helpers. No temperature (current models reject one).
+ * Over the API the budget is HELPER_MAX_TOKENS, or an LLM_MAX_TOKENS the user already set (a re-run)
+ * when that is lower — their cap holds here too. One that is set but unusable throws, as the planner
+ * refuses it: dropping it would bill a larger budget than they asked for.
+ * Pure (exported for tests).
+ */
+export function aiCallArgs({ provider, transport, model, apiKey }, maxTokens = tightestMaxTokens()) {
+  // A CLI takes no output budget (and the planner ignores LLM_MAX_TOKENS there too), so only the API
+  // transport carries — or is refused for — the cap.
+  if (transport !== 'api') return { provider, transport, model, apiKey };
+  if (maxTokens != null && !isValidMaxTokens(maxTokens)) throw new Error(INVALID_CAP);
+  return { provider, transport, model, apiKey, maxTokens: maxTokens != null ? Math.min(maxTokens, HELPER_MAX_TOKENS) : HELPER_MAX_TOKENS };
+}
+const INVALID_CAP = 'LLM_MAX_TOKENS (in the environment or in .env) is not a positive whole number of tokens — fix or remove it (planning refuses it too)';
+
+/**
+ * The output cap the wizard's LLM calls honour: the SMALLEST LLM_MAX_TOKENS in sight. There are two
+ * places to look — this process's environment (a shell export, or whatever file config.js's dotenv
+ * loaded: the launch directory's .env, or DOTENV_CONFIG_PATH's) and the settings file the wizard
+ * edits and `npm run engine` reads: ROOT/.env, or on a first run the .env.example it is about to be
+ * seeded from (`envText`, the same source the wizard writes from). They differ only when the wizard
+ * is started from another directory or with another env file, and nothing then says reliably which
+ * one the user meant. A cap is a ceiling, so the lower one never bills more than either asked for;
+ * the cost of guessing low is a helper that falls back to its fixed text.
+ * By config.js's rules: unset or blank → no cap (null), else Number. A value that is set but unusable
+ * (NaN, 0, 1.5) is returned as it parsed, from whichever place holds it, so aiCallArgs refuses it
+ * rather than run on a larger budget. `validOnly` is for the setup check, which runs before that
+ * refusal and must still stay under any ceiling it CAN read: the smallest usable cap, an unusable
+ * value in the other place notwithstanding. Exported for tests; every input is injectable.
+ */
+export function tightestMaxTokens({ env = process.env, root = ROOT, envText = readEnvFileOrExample(root).text, validOnly = false } = {}) {
+  const num = (v) => (v === undefined || v === '' ? null : Number(v));
+  const seen = [num(env.LLM_MAX_TOKENS), num(dotenvValues(envText).LLM_MAX_TOKENS)].filter((v) => v != null);
+  const usable = seen.filter(isValidMaxTokens);
+  if (!validOnly && usable.length < seen.length) return seen.find((v) => !isValidMaxTokens(v));
+  return usable.length ? Math.min(...usable) : null;
+}
+
+/**
+ * The one question asked before the wizard's first LLM call — the welcome promises a confirmation
+ * before anything costs money, and the connection check and the helpers after it are billed by the
+ * user's provider. Over the API it names the ceilings (`cap`: the user's own LLM_MAX_TOKENS where it
+ * is lower), and each call is ONE request: the wizard sends them with retries off. A CLI sets its own
+ * budget and picks its own credential — its sign-in, or an API key already in this environment (a
+ * key an earlier setup saved is still loaded here) — so the notice claims neither. Pure (exported
+ * for tests).
+ */
+export function paidLlmQuestion({ provider, transport, cap = null }) {
+  if (transport !== 'api') {
+    return `  Check the connection and let this wizard use the ${PROVIDER_CLI_BIN[provider]} CLI for suggestions? ` +
+      'That is one short check and at most three short suggestions, billed however that CLI is authenticated: ' +
+      'its own sign-in, or an API key it finds in your environment.';
+  }
+  const under = (n) => (isValidMaxTokens(cap) && cap < n ? cap : n);
+  return `  Check the connection and let this wizard use ${provider} for suggestions? Your provider bills these calls: ` +
+    `one check of up to ${under(curatedFor(provider).probeMaxTokens)} output tokens, then at most three short suggestions ` +
+    `of up to ${under(HELPER_MAX_TOKENS)} each (thinking included). Each is a single request; none is re-sent.`;
+}
+/**
+ * The cap a helper runs under: the one in force when the user said yes (`approved`), or the one the
+ * settings hold now (`current`) when that is lower. The question quoted a ceiling, so nothing changed
+ * afterwards may raise it; lowering it is always honoured, and an unusable current value still
+ * refuses the call (aiCallArgs). Pure (exported for tests).
+ */
+export function sessionCap(approved, current) {
+  if (current != null && !isValidMaxTokens(current)) return current;
+  const set = [approved, current].filter((v) => isValidMaxTokens(v));
+  return set.length ? Math.min(...set) : null;
+}
 async function ai(prompt, system) {
-  return completeWith({ ...llm, prompt, system, maxTokens: 700, temperature: 0.5 });
+  // retries: 0 — the user agreed to a fixed number of single requests (paidLlmQuestion).
+  return completeWith({ ...aiCallArgs(llm, sessionCap(llm.approvedCap, tightestMaxTokens())), prompt, system, retries: 0 });
+}
+
+/**
+ * The model question's raw answer → the id to use now and the LLM_MODEL value to save. Enter (blank)
+ * saves blank, which follows the provider's default when a later release moves it; a typed id is
+ * saved as typed — a pin, even when it equals today's default. Pure (exported for tests).
+ */
+export function modelAnswer(provider, raw) {
+  const typed = String(raw ?? '').trim();
+  return { model: typed || modelDefault(provider) || '', save: typed };
 }
 
 async function main() {
@@ -159,8 +246,15 @@ async function main() {
     for (const k of FALLBACK_KEYS) updates[k] = '';                 // clear the whole precedence chain…
     updates.LLM_PROVIDER = llm.provider;
     updates.LLM_TRANSPORT = llm.transport;
-    updates.LLM_MODEL = llm.model || '';
+    // What was TYPED, not the resolved id (see modelAnswer): Enter on the shown default saves blank,
+    // a typed id is a pin.
+    updates.LLM_MODEL = llm.modelToSave;
     if (llm.transport === 'api' && llm.apiKey) updates[PROVIDER_KEY_ENV[llm.provider]] = llm.apiKey; // …then set the chosen one
+    // An unusable LLM_MAX_TOKENS turns the AI helpers off (their menu / fixed-text fallbacks run), said
+    // once here rather than as three silent fallbacks.
+    if (aiAvailable && !NO_AI) {
+      try { aiCallArgs(llm); } catch (e) { aiAvailable = false; process.stdout.write(`  ${e.message}; the AI helpers below are skipped.\n`); }
+    }
 
     // Step 4 — Intent → preset (AI-assisted, menu fallback)
     log.step('Step 4 — Video settings');
@@ -237,21 +331,36 @@ async function configureLlm() {
       apiKey = await ask(`  Paste your ${provider} API key`);
       if (!apiKey) { process.stdout.write('  No key entered — let’s try again.\n'); continue; }
     }
-    const model = await ask('  Model id (press Enter for the default)', modelDefault(provider) || '');
+    // Asked raw (not via ask()), so Enter stays distinguishable from typing the default id.
+    const shownDefault = modelDefault(provider) || '';
+    const raw = await rl.question(`  Model id (press Enter for the default)${shownDefault ? ` [${shownDefault}]` : ''}: `);
+    const { model, save: modelToSave } = modelAnswer(provider, raw);
+    const chosen = { provider, transport, model, apiKey, modelToSave, approvedCap: null };
 
     // Live validation (skipped under --no-ai / --yes).
-    if (NO_AI || AUTO) { process.stdout.write('  (skipping the live check)\n'); return { provider, transport, model, apiKey }; }
+    if (NO_AI || AUTO) { process.stdout.write('  (skipping the live check)\n'); return chosen; }
+    // A cap the user already set holds for this paid check too — the smallest usable one, even if
+    // another place holds an unusable value (the helpers' gate below reports that one).
+    const cap = tightestMaxTokens({ validOnly: true });
+    // The first call that costs money: ask, saying what it buys. Declined → no check, and
+    // aiAvailable stays false, so every helper takes its menu / fixed-text fallback.
+    if (!(await confirm(paidLlmQuestion({ provider, transport, cap }), true))) {
+      process.stdout.write('  (skipping the live check and the AI suggestions — menus and fixed text instead)\n');
+      return chosen;
+    }
+    chosen.approvedCap = cap; // the ceiling just quoted: the calls after it may run under less, never more
     process.stdout.write('  Checking the connection… ');
     try {
-      await pingLlm({ provider, transport, model, apiKey });
+      // Re-read now: a cap lowered while the question was on screen holds for this check too.
+      await pingLlm({ provider, transport, model, apiKey, maxTokens: sessionCap(cap, tightestMaxTokens({ validOnly: true })), retries: 0 });
       process.stdout.write('OK ✅\n');
       aiAvailable = true;
-      return { provider, transport, model, apiKey };
+      return chosen;
     } catch (e) {
       process.stdout.write('failed ❌\n');
       process.stdout.write(`  ${String(e.message).split('\n')[0].slice(0, 240)}\n`);
       if (transport === 'cli') process.stdout.write(`  Tip: run \`${PROVIDER_CLI_BIN[provider]}\` once in a terminal to log in, then retry.\n`);
-      if (!(await confirm('  Try a different provider / key?', true))) return { provider, transport, model, apiKey };
+      if (!(await confirm('  Try a different provider / key?', true))) return chosen;
     }
   }
 }

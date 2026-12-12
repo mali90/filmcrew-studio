@@ -260,7 +260,7 @@ The cheapest way to run this project by the rates this app quotes from
 ```
 LLM_PROVIDER=gemini                    # any planner whose vendor already covers you
 LLM_TRANSPORT=cli                      # bills through that CLI's own sign-in
-LLM_MODEL=gemini-2.5-flash             # any id your provider lists — see the planner section below
+LLM_MODEL=gemini-4-hydrogen            # any id your provider lists — see the planner section below
 RENDER_BACKEND=seedance-2.0@segmind    # the cheapest per-second row on file (480p default)
 SEGMIND_API_KEY=paste_your_segmind_key_here
 FAL_KEY=paste_your_fal_key_here        # only the upscale (and Kling / voices) runs here
@@ -379,19 +379,42 @@ The engine uses an AI text model to write the movie plan. Three lines in `.env` 
 ```
 LLM_PROVIDER=claude        # claude | openai | gemini | copilot
 LLM_TRANSPORT=api          # api | cli
-LLM_MODEL=claude-opus-4-8  # the model id for your provider
+LLM_MODEL=claude-opus-5-5  # the model id for your provider; blank = the provider's default
 ```
 
 For Claude / OpenAI / Gemini you can use **either** an API key **or** the logged-in CLI. Copilot is
 **CLI-only**. If you install a CLI (including from the setup wizard), **open a new terminal window
 before running it** — the install adds it to your PATH via a shell startup file, so a terminal you
 already had open will say "command not found" until you reopen it. Model ids change over time — if one
-is rejected, copy whatever the provider's own models page lists.
+is rejected, copy whatever the provider's own models page lists. An older id typed into the model
+picker's **Custom…** field (or into `.env`) is not hurt by the parameters the app now leaves out —
+they are optional on every provider's API — but one whose output limit is below the default budget
+below answers every planning call with HTTP 400; the error then says to set `LLM_MAX_TOKENS` to at
+most that model's limit. The setup check sends a much smaller budget, so it cannot catch this.
+
+**Output budget, temperature and timeout (`LLM_TRANSPORT=api`).** `LLM_MAX_TOKENS` defaults per
+provider — Claude 16000, OpenAI 25000, Gemini 32768 tokens per call; set it to a whole number — and
+current models' thinking counts against it; a reply cut off at the budget fails with an error that
+names `LLM_MAX_TOKENS` and the number used, rather than handing the agents half a plan. A Claude
+reply that fills the model's context window fails too, and says to shorten the input (the brief, the
+cast profiles) — a larger budget would not help there. `LLM_TEMPERATURE` is unset by default
+and then is not sent at all: current Claude and GPT-6 models answer a temperature with HTTP 400 (the
+error says "remove LLM_TEMPERATURE"), so set it only for an older model that takes one.
+`LLM_TIMEOUT_MS` is how long one request may take: 290000 (290 s) by default, and anything above
+295000 is capped at 295 s, because Node's built-in fetch gives up waiting for the reply at 300 s. A
+request that runs out of time is not retried — the provider may already have billed it — and the
+planner stops there; a plan that needs longer should use `LLM_TRANSPORT=cli` or a faster model. Nor
+is a reply whose body breaks off after the provider answered, or that is not JSON at all: it may
+have been generated already. A 408, a 429 or a 5xx and a connection that fails before any answer
+are retried, up to twice. Neither usually means the provider ran the call, but a gateway's 502/504 or a
+connection dropped after the provider took the prompt can hide one that did — and then the retry is
+billed a second time. Every planning call bills your LLM usage at the vendor's rates.
 
 ### Claude (Anthropic)
 - **API key:** get one at https://console.anthropic.com → **API Keys**; set `LLM_PROVIDER=claude`,
-  `LLM_TRANSPORT=api`, `LLM_MODEL=claude-opus-4-8`, `ANTHROPIC_API_KEY=sk-ant-...`
-  (cheaper/faster: `claude-sonnet-4-6`).
+  `LLM_TRANSPORT=api`, `ANTHROPIC_API_KEY=sk-ant-...`, and leave `LLM_MODEL` blank to follow the
+  default (`claude-opus-5-5`) or pin one (most capable: `claude-fable-5-2`; faster, cheaper:
+  `claude-sonnet-5-5`, `claude-haiku-5-5`).
 - **CLI:** install with Anthropic's official native installer — `curl -fsSL https://claude.ai/install.sh | bash`
   (macOS/Linux/WSL) or `irm https://claude.ai/install.ps1 | iex` (Windows PowerShell); the setup wizard's
   one-click install runs this for you. Then run `claude` to log in (needs a Claude
@@ -400,13 +423,17 @@ is rejected, copy whatever the provider's own models page lists.
 
 ### OpenAI / Codex
 - **API key:** https://platform.openai.com → **API keys**; set `LLM_PROVIDER=openai`,
-  `LLM_TRANSPORT=api`, `LLM_MODEL=gpt-5.1` (or `gpt-5-mini`), `OPENAI_API_KEY=sk-...`.
+  `LLM_TRANSPORT=api`, `OPENAI_API_KEY=sk-...`, and leave `LLM_MODEL` blank to follow the default
+  (`gpt-6.2-sol`) or pin one (most capable: `gpt-6.2-astra`; faster, cheaper: `gpt-6.1-terra`,
+  `gpt-6-luna`).
 - **CLI:** `npm install -g @openai/codex`, run `codex` → "Sign in with ChatGPT"; set
   `LLM_TRANSPORT=cli`.
 
 ### Google Gemini
 - **API key:** https://aistudio.google.com → **Get API key**; set `LLM_PROVIDER=gemini`,
-  `LLM_TRANSPORT=api`, `LLM_MODEL=gemini-2.5-pro` (cheaper: `gemini-2.5-flash`), `GEMINI_API_KEY=...`.
+  `LLM_TRANSPORT=api`, `GEMINI_API_KEY=...`, and leave `LLM_MODEL` blank to follow the default
+  (`gemini-4-neon`) or pin one (most capable: `gemini-4-carbon`; faster, half the price:
+  `gemini-4-hydrogen`; previous generation: `gemini-3.8-flash`).
 - **CLI:** `npm install -g @google/gemini-cli`, run `gemini` → "Login with Google"; set
   `LLM_TRANSPORT=cli`.
 
@@ -415,8 +442,8 @@ No API-key option; needs **Node.js 22+** and an active Copilot subscription.
 1. `npm install -g @github/copilot`
 2. Run `copilot`, then `/login` (or set a fine-grained PAT with the **Copilot Requests** permission
    in `COPILOT_GITHUB_TOKEN`, `GH_TOKEN`, or `GITHUB_TOKEN`).
-3. In `.env`: `LLM_PROVIDER=copilot`, `LLM_TRANSPORT=cli`, `LLM_MODEL=claude-sonnet-4.5` (or blank for
-   Copilot's default). Copilot model ids use dots (`claude-sonnet-4.5`), unlike Anthropic's API ids.
+3. In `.env`: `LLM_PROVIDER=copilot`, `LLM_TRANSPORT=cli`, `LLM_MODEL=claude-sonnet-5.5` (or blank for
+   Copilot's default). Copilot model ids use dots (`claude-sonnet-5.5`), unlike Anthropic's API ids.
 
 > Advanced: `LLM_CLI_BIN` overrides which CLI is launched; `LLM_CLI_ARGS` passes extra args. Ignore
 > both unless you need them.

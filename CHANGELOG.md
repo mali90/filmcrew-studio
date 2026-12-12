@@ -1,5 +1,156 @@
 # Changelog
 
+## 1.5.1 — 2026-12-12
+
+### Changed
+- **The planner model list is current again.** The curated catalog in `src/lib/models.js` — the one
+  list behind the setup wizard's model question, the Settings model picker and what a blank
+  `LLM_MODEL` resolves to — now defaults Claude to `claude-opus-5-5` (alternatives
+  `claude-fable-5-2`, the most capable, then `claude-sonnet-5-5` and `claude-haiku-5-5`), OpenAI to
+  `gpt-6.2-sol` (`gpt-6.2-astra`, `gpt-6.1-terra`, `gpt-6-luna`) and Gemini to `gemini-4-neon`
+  (`gemini-4-carbon`, `gemini-4-hydrogen`, `gemini-3.8-flash`), and offers Copilot's dotted CLI ids
+  (`claude-opus-5.5`, `claude-sonnet-5.5`, `gpt-6.2-sol`, `claude-haiku-5.5`) beside its own
+  default. A default is no longer listed again among its own alternatives. `.env.example` now ships
+  `LLM_MODEL=` blank, and the CLI setup wizard writes it blank when you press Enter on the default
+  it offers, so a fresh install follows the provider's default instead of pinning an id that ages
+  out; an id you type there is saved as typed — a pin, even when it is today's default. `.env.example`
+  and [docs/PROVIDERS.md](docs/PROVIDERS.md) name the new ids. A model you already saved, or
+  type into **Custom…**, is used as before — nothing migrates. Every parameter the requests now leave
+  out is optional on every provider's API, but an older model whose output limit is below the new
+  per-provider budget (below) answers HTTP 400 until you set `LLM_MAX_TOKENS` to at most that limit.
+- **The output budget is now sized per provider, and `LLM_MAX_TOKENS` overrides it.** Current models
+  think before they answer, and the thinking counts against the same output budget as the answer, so
+  the old single default of 8192 tokens could run out before a long plan was finished. With
+  `LLM_MAX_TOKENS` unset, an API call now allows Claude 16000, OpenAI 25000 or Gemini 32768 tokens;
+  set it to use your own number for every provider. It is a ceiling: you are billed for the tokens a
+  call actually produces, thinking included, so a higher ceiling costs more only on a call that uses
+  it. OpenAI calls now send it as `max_completion_tokens` (GPT-6 has deprecated `max_tokens`), and a
+  value that is not a positive whole number (zero, negative, fractional or not a number at all) is
+  refused by name before anything is sent. A model
+  that rejects the budget as above its output limit gets an HTTP 400 that now says "set
+  LLM_MAX_TOKENS to at most <model>'s output limit" (a 400 about the input overflowing the context
+  window keeps the provider's own wording); the setup check sends a much smaller budget, so it
+  passes on such a model and the first planning call is where this shows.
+- **A temperature is sent only when you set one.** `LLM_TEMPERATURE` used to default to 0.7 and ride
+  along on every API call; it is now unset by default and, while unset, left out of the request
+  entirely for Claude, OpenAI and Gemini alike. Set it only for an older model that still takes one
+  (an explicit `0` is sent as 0); a value that is not a number is refused by name before anything is
+  sent, rather than silently dropped. The CLI transport never sent one and is unchanged.
+- **An LLM API request may now take 290 s (was 180 s), and `LLM_TIMEOUT_MS` sets it, up to 295 s.**
+  The adapters wait for the whole reply in a single response, and a thinking model writing a full
+  spec can work past three minutes before it sends a byte. A value above 295000 is capped at 295 s,
+  with a warning in the log: Node's built-in fetch gives up waiting for a reply's headers at 300 s
+  whatever the app asks for, so a longer setting could never take effect. A plan that needs longer
+  should use `LLM_TRANSPORT=cli` or a faster model. Unset, blank or anything but a positive number
+  keeps the 290 s default. The setup check does not use it: it waits at most 60 s per request.
+- **A curated pick in the model picker now says it is pinned.** Choosing one of the listed
+  alternatives used to caption it as a comparison ("Most capable than the default."), which read as
+  nonsense and left out the one thing that matters. The caption is now the hint followed by
+  "Pinned — won't follow future default changes.": a saved id stays put when a later release moves
+  the provider's default, so leave the picker on **Provider default** to follow it. A saved id that
+  happens to equal today's default is shown as its own "current default, pinned" option with the
+  same warning, instead of passing for **Provider default** (or opening as a custom id).
+- **Only the answer text is read from a reply.** Claude's reply is read from its `text` blocks only
+  (current models open it with thinking blocks), Gemini parts flagged `thought: true` are skipped,
+  and only string content is read from an OpenAI message. The requests do not ask for Gemini's
+  thought parts, so this is a safeguard: reasoning that did come back would otherwise sit in front of
+  the JSON plan the next agent has to parse.
+
+### Fixed
+- **Current Claude and GPT-6 models no longer fail every API call with HTTP 400.** They reject
+  sampling parameters, and every planning call — like the setup check and the wizard's AI helpers —
+  carried a temperature, so an API-key setup on a current model could not plan at all. None is sent
+  now unless you set `LLM_TEMPERATURE`; if you have, and the provider answers 400 about it, the error
+  says "remove LLM_TEMPERATURE — <model> rejects sampling parameters" instead of only the raw HTTP
+  body — or, when the model takes a temperature but not that value (Gemini or OpenAI outside 0–2),
+  that the value is out of range; when the provider's message says neither clearly, only that the
+  model rejected the value. Neither the HTTP layer nor the planner's "could not be parsed" re-ask
+  repeats a 400, so finding that out costs one request.
+- **A truncated, refused, blocked, unfinished or overflowing reply now says so, and why.** Over the
+  API it used to surface as an "empty completion", or as half a JSON plan handed on as if it were
+  whole. A reply
+  that stopped at the output budget now fails with an error that names the budget used and the knob
+  to raise ("stopped at the output budget (16000 tokens, thinking included) — raise
+  LLM_MAX_TOKENS"); a Claude reply that filled the model's context window
+  (`model_context_window_exceeded`) says to shorten the input — the brief, the cast profiles —
+  because a larger output budget would not help, and so does an OpenAI `length` stop that came
+  before the budget was used up (the usage figure in the reply tells a full context window from a
+  spent budget; without one the error names both fixes); a refusal (Claude's `refusal` stop, OpenAI's
+  `message.refusal`) and a blocked reply (OpenAI's `content_filter`, Gemini's safety and
+  unsupported-language finish reasons, image blocks included, and blocked prompts) each say which
+  it was; a reply that ended any other way than the provider's own "finished" says so and quotes
+  the reason — a tool-call end such as Gemini's `UNEXPECTED_TOOL_CALL` or `MALFORMED_FUNCTION_CALL`
+  (these requests send no tools), or one this app does not know — whatever text came before it;
+  and a blank reply is still "returned an empty completion". Each error carries
+  `err.reason` — `truncated`, `context`, `refused`, `blocked`, `stopped` or `empty`, and for the
+  request itself (below) `timeout`, `interrupted`, `malformed` or `unreachable` — for callers that
+  branch on it.
+  The planner stops at any of these but a blank reply instead of re-asking with "your previous reply
+  could not be parsed": the same prompt at the same budget stops the same way, so that second call
+  was only a second bill. An unparsable or blank reply still gets its one re-ask. A revision's
+  routing call follows the same rule: a router that answers without usable tags still falls back to
+  the content agent, but one that hits any of these stops the revision ("Revision router: …")
+  instead of buying an edit from an agent the feedback was never routed to.
+- **A setup that cannot plan now says so at once.** With no API key, or an `LLM_MAX_TOKENS` or
+  `LLM_TEMPERATURE` that is set but unusable, the planner sent nothing, tried again, and then
+  reported that the agent "could not return a valid spec JSON" — with the real cause at the end of
+  the line. It now stops on the first try with the setting's own message (`err.reason` `config`).
+- **An LLM API request that runs out of time, or breaks off after the provider answered, is no
+  longer sent again.** After its deadline a request used to be re-sent up to twice, each time
+  possibly re-billing a call the provider had already run; and the deadline stopped at the reply's
+  headers, so a reply that stalled mid-body could outlive it (the setup check's 60 s included). One
+  deadline now covers the request, the headers and the whole body. When it passes, the call fails
+  once with `err.reason` `timeout` and an error that says it was not retried because the provider
+  may already have billed it, and names `LLM_TIMEOUT_MS` and its 295 s ceiling. A reply whose
+  success status arrived but whose body then broke off was generated already, so it fails once too,
+  with `err.reason` `interrupted`, instead of being bought again — as does a success status whose
+  body is not a completion this app recognises (`malformed`: a reply cut short by a proxy, a captive
+  portal's page, a gateway's `{}` or a renamed field), which a re-ask could not fix either.
+  Still retried, up to twice: a 408, a 429 or a 5xx — after the wait its `Retry-After` header asks
+  for, whether that is given in seconds or as a date — and a connection that fails before any
+  answer arrives (out of attempts, that is `unreachable`). Neither usually means the
+  provider ran the call — but a gateway's 502 or 504, or a connection dropped after the provider took
+  the prompt, can hide one that did, and then the retry is billed a second time. The planner
+  re-asks after none of these: neither after a request that ran out of time, broke off or came back
+  malformed, nor after an HTTP error the retries could not clear (it used to start a second round of
+  them — six requests for one agent instead of three); only an unparsable or blank reply gets its
+  one re-ask. An HTTP error whose body never arrives keeps its status: a 401 that stalls is
+  reported as a 401, not as a request that ran out of time. None of these errors quotes your API
+  key: a body or a network error that echoes the request URL — Gemini's key rides it — has the key
+  replaced by `[redacted]`.
+- **The setup check no longer reports a valid key and model as broken.** The key check — in the web
+  app's setup wizard and Settings → Keys, and in the CLI wizard — sent a 16-token probe at
+  temperature 0, and current Claude and GPT-6 models reject the temperature outright. The probe now
+  sends no temperature and allows 1024 tokens, thinking included — or your `LLM_MAX_TOKENS`, when
+  you have set one below that: your ceiling holds for this call too. It is also exempt from the new rule
+  that an empty reply is an error: a thinking model may spend the whole probe thinking, and a
+  successful reply has already proved the key and the model id, so an empty one passes — as long as
+  it is a reply this app can read: a 2xx that is not (`{}`, a proxy's page, an answer under a
+  renamed field or an unknown kind of block) still fails, by the same rule planning applies — where
+  such a reply is `malformed` and is not asked for again. The check still spends those tokens at
+  your provider's rates, so the web app now says so under the key field before you click
+  **Validate** — "sends one short request to <provider> (up to 1,024 output tokens), billed at its
+  rates" — and sends exactly that one request, never a retry. A bad key or unknown model id still
+  fails.
+- **The CLI setup wizard's AI helpers no longer run out of budget, and the wizard asks before it
+  uses your LLM.** The settings suggestion, the plain-language advice for failed checks and the
+  starter ideas each asked for at most 700 tokens at temperature 0.5 — a temperature current models
+  reject, and a budget a thinking model can spend before it writes a word — so each quietly fell
+  back to its fixed text. They now send no temperature and allow up to 4096 output tokens each
+  (not the planning budget), or an `LLM_MAX_TOKENS` you have already set when that is lower — in
+  the environment or in the project's `.env` (on a first run, the `.env.example` it is seeded
+  from), the lower of the two when they differ. One that is set but not a positive whole number
+  turns the helpers off (with a line saying so), just as planning refuses it, rather than billing
+  a larger budget in its place. The welcome text promises a confirmation before anything costs
+  money, but the connection check and these helpers ran unasked; the wizard now asks once before
+  the check, naming the ceilings, and a "no" skips the check and uses the menus and fixed text
+  instead. What it asks for is what it sends: the check and each suggestion go out as a single
+  request, never re-sent. Each call still bills your LLM usage, thinking included.
+- **A 400 about the output budget only suggests a lower `LLM_MAX_TOKENS` when the value is the
+  problem.** The "set LLM_MAX_TOKENS to at most <model>'s output limit" hint now needs the provider
+  to say the value is over a limit; a 400 that names the field for another reason (the parameter is
+  not supported, the type is wrong) keeps the provider's own message.
+
 ## 1.5.0 — 2026-08-15
 
 ### Added
