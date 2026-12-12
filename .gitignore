@@ -12,11 +12,15 @@ voices/voices.json
 profiles/*.md
 environments/*.md
 elements/references/*
+# AI cast studio — drafts and PAID generated images (npm run cast-images / the web creator). The
+# whole directory is ignored, so no allow-list negation below can reopen anything inside it.
+elements/studio/
 !voices/README.md
 !**/.gitkeep
 # — bundled sample cast: "Wren" (clip only; users mint their own voice_id) —
 !profiles/wren.md
-!elements/references/wren-*
+# exactly the four bundled images: a saved wren-05.png, its .txt or a wren-jr-01.png stays ignored
+!elements/references/wren-0[1-4].png
 !voices/wren.mp3
 # — bundled sample environment: "Neon City" (users' own environments stay local) —
 !environments/neon-city.md

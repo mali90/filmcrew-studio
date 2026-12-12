@@ -73,6 +73,90 @@ export async function fetchRetry(url, opts = {}, { retries = 4, baseDelay = 800,
   throw lastErr ?? new Error(`fetch failed: ${url}`);
 }
 
+/** The most a queue API's answer may weigh: its JSON may carry ONE image inline (the base64 of a
+ *  64 MiB image is about 86 MiB) and nothing larger. */
+export const MAX_QUEUE_BODY_BYTES = 96 * 1024 * 1024;
+
+/**
+ * A response body as a Buffer, refused (`tooLarge`) once it passes `maxBytes` — by its declared
+ * length when there is one, and counted chunk by chunk either way — so nothing larger is ever held
+ * in memory: several cast requests run at once, beside other paid jobs.
+ */
+export async function readBodyCapped(res, maxBytes) {
+  const tooLarge = () => Object.assign(new Error(`the answer is larger than ${maxBytes} bytes`), { tooLarge: true });
+  const declared = Number(res.headers.get('content-length'));
+  if (Number.isFinite(declared) && declared > maxBytes) {
+    await res.body?.cancel().catch(() => {});
+    throw tooLarge();
+  }
+  if (!res.body) return Buffer.alloc(0);
+  const reader = res.body.getReader();
+  const chunks = [];
+  let total = 0;
+  for (;;) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    total += value.byteLength;
+    if (total > maxBytes) {
+      await reader.cancel().catch(() => {});
+      throw tooLarge();
+    }
+    chunks.push(value);
+  }
+  return Buffer.concat(chunks);
+}
+
+/**
+ * fetchRetry for a small text body (a queue API's JSON), with each attempt's timeout held until the
+ * LAST byte: fetchRetry clears its timer when the headers arrive, so a server that answers and then
+ * stalls would hold the caller — and a cancel waiting on it — forever. Same retry rule (network
+ * errors, 429 and 5xx, up to `retries` more times). An optional `deadline` (epoch ms) caps each
+ * attempt and every backoff to what is left of it, and no attempt starts once it has passed (the
+ * first included); an optional `signal` aborts the attempt in flight and the backoff, and starts
+ * nothing new. A redirect is refused: these calls carry the provider key. The body is read under
+ * `maxBytes` (readBodyCapped); a larger one throws `tooLarge` at once and is not asked for again —
+ * it is the provider's own answer. Used by the cast-image
+ * queue calls only; a POST passes neither deadline nor signal (it must never be cut off by a cancel).
+ * @returns {Promise<{status:number, ok:boolean, text:string}>}
+ */
+export async function fetchTextRetry(url, opts = {}, { retries = 4, baseDelay = 800, timeoutMs = 60000, deadline, signal, maxBytes = MAX_QUEUE_BODY_BYTES } = {}) {
+  const left = () => (deadline == null ? Infinity : deadline - Date.now());
+  let lastErr;
+  let lastGot;
+  for (let attempt = 0; attempt <= retries; attempt++) {
+    if (signal?.aborted) throw pollAborted(shortUrl(url));
+    if (left() <= 0) break;
+    const ctrl = new AbortController();
+    const stop = () => ctrl.abort();
+    const t = setTimeout(stop, Math.min(timeoutMs, left()));
+    signal?.addEventListener('abort', stop, { once: true });
+    let got;
+    try {
+      // redirect:'error' — these calls carry the provider key, and fetch keeps a custom header such as
+      // Segmind's x-api-key across a redirect to ANOTHER host. A queue API answers in place.
+      const res = await fetch(url, { ...opts, redirect: 'error', signal: ctrl.signal });
+      got = { status: res.status, ok: res.ok, text: (await readBodyCapped(res, maxBytes)).toString('utf8'), retryAfter: Number(res.headers.get('retry-after')) || 0 };
+    } catch (err) {
+      if (err?.tooLarge) throw err; // asking again gets the same body
+      lastErr = signal?.aborted ? pollAborted(shortUrl(url)) : err;
+    } finally {
+      clearTimeout(t);
+      signal?.removeEventListener('abort', stop);
+    }
+    lastGot = got;
+    const more = attempt < retries && left() > 0 && !signal?.aborted;
+    if (got && !((got.status === 429 || got.status >= 500) && more)) return { status: got.status, ok: got.ok, text: got.text };
+    if (!more) break;
+    const delay = Math.min((got?.retryAfter ?? 0) * 1000 || baseDelay * 2 ** attempt, left());
+    log.warn(`${got ? `HTTP ${got.status}` : `fetch error (${lastErr?.message})`} on ${shortUrl(url)} — retry ${attempt + 1}/${retries} in ${delay}ms`);
+    await sleepUnlessAborted(delay, signal);
+    if (left() <= 0) break; // the deadline passed while waiting: no new attempt
+  }
+  if (signal?.aborted) throw pollAborted(shortUrl(url));
+  if (lastGot) return { status: lastGot.status, ok: lastGot.ok, text: lastGot.text }; // the last answer, a 429/5xx
+  throw lastErr ?? new Error(`no time left to ask ${shortUrl(url)}: its deadline has passed`);
+}
+
 /** An error body fit for humans and manifests: validation echoes (fal returns the ENTIRE request
  *  body, base64 frames included — megabytes) are dropped, and the result is capped. */
 export function debugBody(body, maxChars = 2000) {
@@ -110,16 +194,36 @@ function shortUrl(u) {
   }
 }
 
-/** Poll `fn` until `done(result)` is truthy or timeout. */
-export async function pollUntil(fn, done, { intervalMs = 4000, timeoutMs = 1200000, label = 'job' } = {}) {
+/** The error pollUntil throws once its `signal` has aborted. */
+const pollAborted = (label) => Object.assign(new Error(`Stopped waiting for ${label}: cancelled`), { name: 'AbortError', aborted: true });
+
+/** sleep(ms) that ends early when `signal` aborts, and leaves no timer behind when it does. Without
+ *  a signal it is plain sleep(ms). */
+export function sleepUnlessAborted(ms, signal) {
+  if (!signal) return sleep(ms);
+  return new Promise((resolve) => {
+    if (signal.aborted) return resolve();
+    const onAbort = () => { clearTimeout(t); resolve(); };
+    const t = setTimeout(() => { signal.removeEventListener('abort', onAbort); resolve(); }, ms);
+    signal.addEventListener('abort', onAbort, { once: true });
+  });
+}
+
+/**
+ * Poll `fn` until `done(result)` is truthy or timeout. An optional `signal` stops it between polls
+ * (the wait included) with an AbortError, so a caller that gave up holds no timer and sends no
+ * further request; a poll already in flight runs to its own end.
+ */
+export async function pollUntil(fn, done, { intervalMs = 4000, timeoutMs = 1200000, label = 'job', signal } = {}) {
   const start = performance.now();
   // eslint-disable-next-line no-constant-condition
   while (true) {
+    if (signal?.aborted) throw pollAborted(label);
     const result = await fn();
     if (done(result)) return result;
     if (performance.now() - start > timeoutMs) {
       throw new Error(`Timed out waiting for ${label} after ${Math.round(timeoutMs / 1000)}s`);
     }
-    await sleep(intervalMs);
+    await sleepUnlessAborted(intervalMs, signal);
   }
 }

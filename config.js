@@ -251,6 +251,39 @@ export function buildConfig(env = process.env) {
       dir: env.VOICES_DIR || './voices',
     },
 
+    // ── AI cast creation: character images (npm run cast-images, and the web creator). Models and
+    //    their argument shapes live in src/lib/image-models.js, never here. ──
+    images: {
+      // '<model>@<provider>' (e.g. gpt-image-2.6-sunburst@fal) or custom@fal | custom@segmind. Blank =
+      // auto by key: Sunburst on fal, or on Segmind when that is the only key (defaultImageModel).
+      // Not validated here — normalizeImageModel refuses an unknown id, with the accepted list, where
+      // it is used, instead of crashing every entry point at import.
+      model: env.IMAGE_MODEL || '',
+      // Images in flight at once inside one batch. Each image is its OWN provider request with its own
+      // request id and ledger row, so a failure costs one image, never the batch. runBatch clamps this
+      // to 1–4 (an unreadable value stays NaN here, like every numEnv knob).
+      concurrency: numEnv('CAST_IMAGE_CONCURRENCY', 4),
+      // How long to wait for one accepted image. Past it the image is reported `abandoned` with its
+      // request id — it may still be billed, and it is fetched later with GETs only, never re-POSTed.
+      timeoutMs: numEnv('CAST_IMAGE_TIMEOUT_MS', 10 * 60 * 1000),
+      // IMAGE_MODEL=custom@<provider>: the family (gpt-image | nano-banana) picks the argument style,
+      // these name the endpoint/slug. Always priced as unknown unless the provider returns a cost.
+      custom: {
+        family: env.IMAGE_CUSTOM_FAMILY || '',
+        t2i: env.IMAGE_CUSTOM_T2I || '',
+        edit: env.IMAGE_CUSTOM_EDIT || '', // optional; without it views and edits are refused
+      },
+    },
+
+    // ── The cast studio: drafts, their paid generated images, and per-character studio history. ──
+    cast: {
+      // Deliberately NOT under elements/references: the render inventory scans references,
+      // first-frame and last-frame only, so drafts can never leak into a render. It holds PAID images,
+      // so it is gitignored as a whole (this is a public repo) and must not look like scratch (work/).
+      // Only a commit copies chosen images into elements/references.
+      studioDir: env.CAST_STUDIO_DIR || './elements/studio',
+    },
+
     // ── Final assembly (ffmpeg) ──
     video: {
       ffmpeg: env.FFMPEG_BIN || 'ffmpeg',
