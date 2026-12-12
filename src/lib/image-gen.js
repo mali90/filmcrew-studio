@@ -758,7 +758,13 @@ export async function runBatch(draftDir, batchId, opts = {}) {
     state: journal.state,
     images: items.map((it) => {
       const x = journal.images[it.imageId];
-      return { imageId: it.imageId, status: x.status, file: x.file, requestId: x.requestId, estUsd: it.estUsd ?? null, billedUsd: x.billedUsd, error: x.error };
+      // submits: what this image may have cost (0 = never sent) — when the journal could not be
+      // written to the end, this result is the only record of it.
+      // …and the receipt a later "Check again" asks the provider with (an accepted image's job).
+      return {
+        imageId: it.imageId, status: x.status, file: x.file, requestId: x.requestId, statusUrl: x.statusUrl ?? null, responseUrl: x.responseUrl ?? null,
+        submits: Number(x.submits) || 0, estUsd: it.estUsd ?? null, billedUsd: x.billedUsd, error: x.error,
+      };
     }),
     submits: entries.reduce((s, x) => s + (Number(x.submits) || 0), 0),
     estUsd: request.estUsd ?? null,

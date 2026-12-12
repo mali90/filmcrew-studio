@@ -121,6 +121,10 @@ export const api = {
    *  timestamp in the manifest — the delivered file stays on disk and stays downloadable. */
   reopen: (id: string) => post<{ reopenedAt: string; final: string }>(`/runs/${id}/reopen`),
   cancel: (id: string) => post<{ cancelled: 'queued' | 'active' | 'stale' | false }>(`/runs/${id}/cancel`),
+  /** Cancel ONE job through the queue's own route — for work that is not a run (a cast creator job,
+   *  `cast:<draft>/<job>`, which the run route would take for a run id). Pass the job's runId: unlike
+   *  the queue number (j<N>, restarted every server start) it names that one job for good. */
+  cancelQueued: (runId: string) => post<{ cancelled: unknown; jobId: string; runId: string }>(`/queue/${encodeURIComponent(runId)}/cancel`),
   dismissError: (id: string) => post<{ dismissed: boolean }>(`/runs/${id}/dismiss-error`),
   replan: (id: string) => post<{ queued: unknown }>(`/runs/${id}/plan`),
   reviseForContentPolicy: (id: string) => post<{ revisionId: string }>(`/runs/${id}/revise-content-policy`),

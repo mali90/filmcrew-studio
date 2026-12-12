@@ -20,7 +20,8 @@
 // ONE WRITER: `commit` and `discard` rewrite draft.json, so both hold the draft's writer lock across
 // read → check → write (another cast command on the draft is refused), and both refuse (409) while
 // any batch on the draft is queued or running — its images may yet be bought, and the web app may be
-// writing the same file. Do not run them on a draft the web app is working on.
+// writing the same file — or while the web app is drafting its profile (that LLM answer would never be
+// applied). Do not run them on a draft the web app is working on.
 //
 // Folders come from config: CAST_STUDIO_DIR, PROFILES_DIR and ELEMENTS_REFERENCES_DIR.
 // stdout: a JSON tail (commit: {ok, slug, files, profile, mode}); logs on stderr.
@@ -38,7 +39,7 @@ import { applyCommit, planCommit } from '../lib/cast-commit.js';
 import { defaultImageModel, normalizeImageModel } from '../lib/image-models.js';
 import { hasFalKey, hasSegmindKey } from '../lib/image-gen.js';
 import {
-  argReader, assertKnownArgs, assertNoActiveBatches, bad, failAndExit, printJson as print, shown,
+  argReader, assertKnownArgs, assertNoActiveBatches, assertNoPendingProfile, bad, failAndExit, printJson as print, shown,
 } from '../lib/cast-cli.js';
 
 const USAGE = [
@@ -114,6 +115,7 @@ async function commitLocked(draftDir) {
   const { stored, draft: folded } = await currentDraft(draftDir);
   let draft = folded;
   assertNoActiveBatches(draft, 'commit'); // jobs pending (queued OR running) → 409
+  await assertNoPendingProfile(draft, draftDir, 'commit'); // …and a web profile draft still being written
 
   if (args.hero !== undefined || args.views !== undefined) {
     const hero = text('hero') ?? draft.selection?.hero ?? null;
@@ -156,6 +158,7 @@ async function discardLocked(draftDir) {
     throw Object.assign(new Error(`this draft is ${draft.status}${draft.commit?.slug ? ` as ${draft.commit.slug}` : ''} — it cannot be discarded`), { statusCode: 409 });
   }
   assertNoActiveBatches(draft, 'discard'); // jobs pending (queued OR running) → 409
+  await assertNoPendingProfile(draft, draftDir, 'discard');
   const next = draft.status === 'discarded' ? draft : { ...draft, status: 'discarded' };
   if (changed(stored, next)) await writeDraft(draftDir, next, { now: iso() });
   log.info(`Discarded draft ${draft.id}. Its files stay in ${shown(draftDir)} — delete that folder yourself to remove them.`);

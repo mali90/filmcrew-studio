@@ -6,6 +6,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
 import os from 'node:os';
+import { spawn } from 'node:child_process';
 import { setTimeout as sleep } from 'node:timers/promises';
 import { fileURLToPath } from 'node:url';
 
@@ -23,6 +24,13 @@ const dirs = {
 const FAKE = path.join(HOST_ROOT, 'test/helpers/fake-llm.mjs');
 fs.chmodSync(FAKE, 0o755);
 
+// While `holdMints` is set, a queued voice mint starts a harmless sleeper instead of mint-voice.js, so
+// a cancel can be aimed at a job that is reliably still queued (or running) — and nothing is minted.
+let holdMints = false;
+const spawnCli = (script, args, { env, cwd } = {}) => (holdMints && script.endsWith('mint-voice.js')
+  ? spawn(process.execPath, ['-e', 'setTimeout(() => {}, 60000)'], { cwd, env, stdio: ['ignore', 'pipe', 'pipe'] })
+  : spawn(process.execPath, [script, ...args], { cwd, env, stdio: ['ignore', 'pipe', 'pipe'] }));
+
 const app = await buildApp({
   root: HOST_ROOT,
   runsDir: dirs.runs,
@@ -34,6 +42,7 @@ const app = await buildApp({
     PATH: process.env.PATH, HOME: process.env.HOME,
     LLM_PROVIDER: 'claude', LLM_TRANSPORT: 'cli', LLM_CLI_BIN: FAKE, LLM_MODEL: 'fake',
   },
+  spawnCli,
 });
 
 test.after(async () => { await app.close(); fs.rmSync(tmpRoot, { recursive: true, force: true }); });
@@ -245,10 +254,22 @@ test('voice staging: a selected clip is SAVED with the character before any mint
   assert.equal(stager.voice.clipName, 'stager.mp3');
 
   // mint-from-staged: a JSON POST (no re-upload) queues the paid mint using the saved clip
-  const mint = await post('/api/cast/voices', { name: 'Stager' });
-  assert.equal(mint.statusCode, 202, mint.body);
-  assert.ok(mint.json().queued);
-  await post('/api/runs/voice-Stager/cancel', {}).catch(() => {}); // don't let the fake mint child run on
+  holdMints = true; // the mint child is a sleeper, so the cancel below always finds it
+  try {
+    const mint = await post('/api/cast/voices', { name: 'Stager' });
+    assert.equal(mint.statusCode, 202, mint.body);
+    assert.ok(mint.json().queued);
+    // don't let the mint child run on — through the generic queue route (a mint is not a run, so the
+    // run-scoped cancel route has always 404'd here)
+    const qid = mint.json().queued.id;
+    const cancel = await post(`/api/queue/${qid}/cancel`, {});
+    assert.equal(cancel.statusCode, 200, cancel.body);
+    assert.ok(['queued', 'active'].includes(cancel.json().cancelled), `the manager's own answer: ${cancel.body}`);
+    assert.equal(cancel.json().jobId, qid);
+    assert.equal(cancel.json().runId, 'voice-Stager');
+    await waitUntil(() => !queued().some((j) => j.id === qid), 'the mint to leave the queue');
+    assert.equal((await post(`/api/queue/${qid}/cancel`, {})).statusCode, 404, 'a second cancel finds nothing to cancel');
+  } finally { holdMints = false; }
 
   // and minting from nothing is a clean 400
   await del('/api/cast/profiles/stager');
@@ -290,4 +311,190 @@ test('a character holds at most 7 reference images (Kling per-job cap) — uploa
 
   await del('/api/cast/profiles/crowd?deleteRefs=1');
   await post('/api/cast/references/loose/assign', {}).catch(() => {});
+});
+
+// ── leg A2: the generic queue cancel, and the cast studio's side of a character ──
+/** Queue a (held) mint for `name` from an uploaded clip — the multipart form of POST /api/cast/voices. */
+async function mintVoice(name) {
+  const boundary = '----kvamint';
+  const body = Buffer.concat([
+    Buffer.from(`--${boundary}\r\ncontent-disposition: form-data; name="name"\r\n\r\n${name}\r\n`),
+    Buffer.from(`--${boundary}\r\ncontent-disposition: form-data; name="clip"; filename="take.mp3"\r\ncontent-type: audio/mpeg\r\n\r\nFAKE-MP3\r\n--${boundary}--\r\n`),
+  ]);
+  return app.inject({ method: 'POST', url: '/api/cast/voices', payload: body, headers: { 'content-type': `multipart/form-data; boundary=${boundary}` } });
+}
+const queued = () => {
+  const q = app.ctx.mgr.snapshot();
+  return [...q.active, ...q.queued];
+};
+
+test('POST /api/queue/:queueId/cancel cancels a voice mint by its queue id or its exact run id — queued or running — and 404s anything it does not know', async () => {
+  holdMints = true;
+  try {
+    const first = await mintVoice('Alpha');
+    const second = await mintVoice('Beta');
+    const third = await mintVoice('Gamma');
+    for (const r of [first, second, third]) assert.equal(r.statusCode, 202, r.body);
+    await sleep(50);
+    assert.ok(queued().some((j) => j.id === first.json().queued.id), 'the first mint holds the spend lane');
+
+    // a QUEUED mint, by queue id: removed, and it never starts
+    const byId = await post(`/api/queue/${second.json().queued.id}/cancel`, {});
+    assert.equal(byId.statusCode, 200, byId.body);
+    assert.ok(byId.json().cancelled);
+    assert.ok(!queued().some((j) => j.id === second.json().queued.id), 'gone from the queue');
+
+    // a QUEUED mint, by its exact run id
+    const byRun = await post(`/api/queue/${encodeURIComponent('voice-Gamma')}/cancel`, {});
+    assert.equal(byRun.statusCode, 200, byRun.body);
+    assert.ok(byRun.json().cancelled);
+    assert.ok(!queued().some((j) => j.runId === 'voice-Gamma'));
+
+    // the RUNNING mint, by queue id: its child is stopped
+    const active = await post(`/api/queue/${first.json().queued.id}/cancel`, {});
+    assert.equal(active.statusCode, 200, active.body);
+    assert.ok(active.json().cancelled);
+    await waitUntil(() => !queued().some((j) => j.id === first.json().queued.id), 'the running mint to stop');
+
+    for (const id of ['j999999', 'voice-Nobody', 'voice-Alpha', encodeURIComponent('cast:20261212-100000-a3f9/b001'), '..%2f..']) {
+      const r = await post(`/api/queue/${id}/cancel`, {});
+      assert.equal(r.statusCode, 404, `${id} → ${r.statusCode} ${r.body}`);
+    }
+    const map = fs.existsSync(path.join(dirs.voices, 'voices.json')) ? JSON.parse(fs.readFileSync(path.join(dirs.voices, 'voices.json'), 'utf8')) : {};
+    for (const k of ['alpha', 'beta', 'gamma']) assert.ok(!map[k]?.voice_id, `${k}: nothing was minted`);
+  } finally { holdMints = false; }
+});
+
+async function waitUntil(fn, what, timeoutMs = 10000) {
+  const t0 = Date.now();
+  while (!fn()) {
+    if (Date.now() - t0 > timeoutMs) assert.fail(`timed out waiting for ${what}`);
+    await sleep(25);
+  }
+}
+
+test('POST /api/queue/:queueId/cancel takes no body — a cancel sent with options is a 400 that cancels NOTHING', async () => {
+  holdMints = true;
+  try {
+    const mint = await mintVoice('Delta');
+    assert.equal(mint.statusCode, 202, mint.body);
+    const qid = mint.json().queued.id;
+    await sleep(50);
+    for (const payload of [{ force: true }, ['all'], { runId: 'voice-Delta' }]) {
+      const r = await app.inject({ method: 'POST', url: `/api/queue/${qid}/cancel`, payload });
+      assert.equal(r.statusCode, 400, `${JSON.stringify(payload)} → ${r.statusCode} ${r.body}`);
+      assert.ok(queued().some((j) => j.id === qid), `${JSON.stringify(payload)}: the job is untouched`);
+    }
+    // the control: the same cancel, empty, goes through
+    const ok = await post(`/api/queue/${qid}/cancel`, {});
+    assert.equal(ok.statusCode, 200, ok.body);
+    await waitUntil(() => !queued().some((j) => j.id === qid), 'the mint to leave the queue');
+  } finally { holdMints = false; }
+});
+
+test('deleting a character also removes its studio character file and the drafts it was SAVED from — never an open draft, another character\'s, or anything a draftIds entry points outside the studio', async () => {
+  const cd = await import(path.join(HOST_ROOT, 'src/lib/cast-draft.js'));
+  const studio = path.join(dirs.elements, 'studio'); // buildApp's default castStudioDir
+  const chars = path.join(studio, 'characters');
+  const make = async (name, status, slug) => {
+    const { draft, draftDir } = await cd.createDraft(studio, { kind: 'scratch', brief: { name, description: 'x', look: '', style: '3d-animated' }, model: 'gpt-image-2.6-sunburst@fal' });
+    if (status !== 'open') {
+      await cd.writeDraft(draftDir, { ...draft, status, commit: { slug, name, mode: 'create', files: [], profileFile: null, startedAt: draft.createdAt, committedAt: draft.createdAt } });
+    }
+    return { id: draft.id, dir: draftDir };
+  };
+  const saved = await make('Dora', 'committed', 'dora');
+  const savedAgain = await make('Dora', 'committed', 'dora');
+  const stillOpen = await make('Dora', 'open');
+  const otherSaved = await make('Eli', 'committed', 'eli');
+  fs.mkdirSync(chars, { recursive: true });
+  const outsideVictim = path.join(dirs.profiles, 'victim.md');
+  fs.writeFileSync(outsideVictim, '# Victim\n');
+  fs.writeFileSync(path.join(chars, 'dora.json'), JSON.stringify({
+    v: 1, slug: 'dora', name: 'Dora', refs: [],
+    draftIds: [saved.id, savedAgain.id, stillOpen.id, '../../../profiles', '..', otherSaved.id],
+  }));
+  fs.writeFileSync(path.join(chars, 'eli.json'), JSON.stringify({ v: 1, slug: 'eli', name: 'Eli', refs: [], draftIds: [otherSaved.id] }));
+  assert.equal((await post('/api/cast/profiles', { name: 'Dora' })).statusCode, 201);
+  assert.equal((await post('/api/cast/profiles', { name: 'Eli' })).statusCode, 201);
+
+  const res = await del('/api/cast/profiles/dora?draftImages=0'); // its drafts hold no image: 0 to confirm
+  assert.equal(res.statusCode, 200, res.body);
+  assert.equal(res.json().draftsDeleted, 2, 'the two drafts Dora was saved from');
+  assert.ok(!fs.existsSync(path.join(chars, 'dora.json')), 'the studio history file goes with the character');
+  assert.ok(!fs.existsSync(saved.dir) && !fs.existsSync(savedAgain.dir), 'the drafts Dora was saved from go too');
+  assert.ok(fs.existsSync(path.join(stillOpen.dir, 'draft.json')), 'an OPEN draft is never deleted with a character');
+  assert.ok(fs.existsSync(path.join(otherSaved.dir, 'draft.json')), 'a draft another character was saved from is never deleted (its commit names eli)');
+  assert.ok(fs.existsSync(path.join(chars, 'eli.json')), 'another character\'s studio file is untouched');
+  assert.ok(fs.existsSync(outsideVictim), 'a draftIds entry that walks out of the studio is never followed');
+  assert.ok(fs.existsSync(path.join(dirs.profiles, 'eli.md')));
+
+  // Eli's own delete takes Eli's saved draft (the earlier delete of the-keeper, who has no studio file
+  // at all, already showed a character made by hand deletes exactly as before)
+  const eli = await del('/api/cast/profiles/eli?draftImages=0');
+  assert.equal(eli.statusCode, 200, eli.body);
+  assert.ok(!fs.existsSync(otherSaved.dir) && !fs.existsSync(path.join(chars, 'eli.json')));
+  assert.ok(fs.existsSync(path.join(stillOpen.dir, 'draft.json')), 'the open draft outlives both characters');
+  fs.rmSync(outsideVictim, { force: true });
+});
+
+test('a saved draft a terminal command holds, or one with a batch still pending, makes the character delete a 409 — and NOTHING is deleted', async () => {
+  const cd = await import(path.join(HOST_ROOT, 'src/lib/cast-draft.js'));
+  const studio = path.join(dirs.elements, 'studio');
+  const chars = path.join(studio, 'characters');
+  fs.mkdirSync(chars, { recursive: true });
+  const saved = async (name, slug, extra = {}) => {
+    const { draft, draftDir } = await cd.createDraft(studio, { kind: 'scratch', brief: { name, description: 'x', look: '', style: '3d-animated' }, model: 'gpt-image-2.6-sunburst@fal' });
+    await cd.writeDraft(draftDir, { ...draft, status: 'committed', commit: { slug, name, mode: 'create', files: [], profileFile: null, startedAt: draft.createdAt, committedAt: draft.createdAt }, ...extra });
+    fs.writeFileSync(path.join(chars, `${slug}.json`), JSON.stringify({ v: 1, slug, name, refs: [], draftIds: [draft.id] }));
+    assert.equal((await post('/api/cast/profiles', { name })).statusCode, 201);
+    return { id: draft.id, dir: draftDir, profile: path.join(dirs.profiles, `${slug}.md`), charFile: path.join(chars, `${slug}.json`) };
+  };
+  const untouched = (c, what) => {
+    assert.ok(fs.existsSync(c.profile), `${what}: the profile is still there`);
+    assert.ok(fs.existsSync(path.join(c.dir, 'draft.json')), `${what}: the saved draft is still there`);
+    assert.ok(fs.existsSync(c.charFile), `${what}: the studio file is still there`);
+  };
+
+  // 1. A terminal command holds the saved draft's writer lock.
+  const locked = await saved('Gus', 'gus');
+  const lock = path.join(locked.dir, '.writer.lock');
+  fs.mkdirSync(lock);
+  fs.writeFileSync(path.join(lock, 'owner.json'), JSON.stringify({ pid: process.pid, startedAt: new Date().toISOString(), command: 'cast-images' }));
+  try {
+    const r = await del('/api/cast/profiles/gus?deleteRefs=1&draftImages=0');
+    assert.equal(r.statusCode, 409, r.body);
+    assert.match(r.json().error, /already working on/);
+    for (const p of new Set([tmpRoot, fs.realpathSync(tmpRoot)])) assert.ok(!r.body.includes(p), `no absolute path in the refusal: ${r.body}`);
+    assert.ok(r.json().error.includes(`<studio>/drafts/${locked.id}/.writer.lock`), 'it names the lock to delete, studio-relative');
+    untouched(locked, 'a held lock');
+    assert.ok(fs.existsSync(path.join(lock, 'owner.json')), 'the lock is never broken');
+  } finally { fs.rmSync(lock, { recursive: true, force: true }); }
+  assert.equal((await del('/api/cast/profiles/gus?draftImages=0')).statusCode, 200, 'with the lock gone, it deletes');
+  assert.ok(!fs.existsSync(locked.dir) && !fs.existsSync(locked.charFile));
+
+  // 2. A "Check again" batch is still pending on the saved draft (a live process holds it).
+  const busy = await saved('Hal', 'hal', {
+    seq: { image: 0, batch: 1, profile: 0 },
+    batches: [{ id: 'b001', kind: 'retrieve', state: 'running', pid: process.pid, model: 'gpt-image-2.6-sunburst@fal', provider: 'fal', imageIds: [], createdAt: new Date().toISOString() }],
+  });
+  const r2 = await del('/api/cast/profiles/hal?draftImages=0');
+  assert.equal(r2.statusCode, 409, r2.body);
+  assert.match(r2.json().error, /still pending/);
+  untouched(busy, 'a pending batch');
+  // what the delete answers once nothing is pending (as GET lists it: deleted, with its draft)
+  const d = JSON.parse(fs.readFileSync(path.join(busy.dir, 'draft.json'), 'utf8'));
+  await cd.writeDraft(busy.dir, { ...d, batches: [{ ...d.batches[0], state: 'done', endedAt: new Date().toISOString() }] });
+  const ok = await del('/api/cast/profiles/hal?draftImages=0');
+  assert.equal(ok.statusCode, 200, ok.body);
+  assert.equal(ok.json().draftsDeleted, 1);
+  assert.ok(!fs.existsSync(busy.dir) && !fs.existsSync(busy.charFile) && !fs.existsSync(busy.profile));
+});
+
+test('"new" is a reserved character name (it is the creator\'s route) — refused on create, nothing written', async () => {
+  for (const name of ['new', 'New', ' NEW ']) {
+    const r = await post('/api/cast/profiles', { name, description: 'x' });
+    assert.equal(r.statusCode, 400, `${JSON.stringify(name)} → ${r.statusCode} ${r.body}`);
+  }
+  assert.ok(!fs.existsSync(path.join(dirs.profiles, 'new.md')));
 });

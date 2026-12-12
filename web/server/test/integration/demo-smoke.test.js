@@ -127,6 +127,29 @@ test('the demo serves both provider mocks and lets e2e arm the Segmind one', asy
       body: JSON.stringify({ insufficientCredits: false, processingHits: 0 }),
     });
     assert.equal((await back.json()).opts.insufficientCredits, false);
+
+    // The cast creator's side (leg A2): its own counter, read without moving it, and its own switch,
+    // which takes image knobs only and refuses anything else as a whole — through the app's {error,
+    // hint} handler, with neither mock touched.
+    const imageSubmits = async () => (await fetch(`http://127.0.0.1:${port}/__demo/image-submits`)).json();
+    assert.deepEqual(await imageSubmits(), { fal: 0, segmind: 0 });
+    assert.deepEqual(await imageSubmits(), { fal: 0, segmind: 0 }, 'reading the count never moves it');
+    const imageOpts = (body) => fetch(`http://127.0.0.1:${port}/__demo/image-opts`, {
+      method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body),
+    });
+    const armed = await imageOpts({ fal: { imageRefusal: 'nsfw' }, segmind: { imageShape: 'images' } });
+    assert.equal(armed.status, 200);
+    const armedOpts = await armed.json();
+    assert.equal(armedOpts.fal.imageRefusal, 'nsfw');
+    assert.equal(armedOpts.segmind.imageShape, 'images');
+    const refused = await imageOpts({ fal: { imageRefusal: false, validationFail: true } });
+    assert.equal(refused.status, 400, 'a render knob is not armed through the image switch');
+    assert.match((await refused.json()).error, /validationFail/);
+    const after = await (await imageOpts({})).json();
+    assert.equal(after.fal.imageRefusal, 'nsfw', 'the refused body changed nothing — not even its image key');
+    assert.ok(!after.fal.validationFail, 'and armed no render failure mode');
+    const reset = await imageOpts({ fal: { imageRefusal: null }, segmind: { imageShape: null } });
+    assert.equal(reset.status, 200);
   } finally {
     child.kill('SIGTERM');
     await new Promise((r) => child.on('exit', r));

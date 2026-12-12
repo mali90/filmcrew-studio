@@ -43,7 +43,7 @@ const childEnv = {
 const envRoot = path.join(tmpRoot, 'envroot');
 fs.mkdirSync(envRoot, { recursive: true });
 fs.writeFileSync(path.join(envRoot, '.env'), '# isolated test env — the dev repo .env must never leak into assertions\n');
-const app = await buildApp({ root: HOST_ROOT, runsDir, outDir, childEnv, envRoot });
+const app = await buildApp({ root: HOST_ROOT, castStudioDir: path.join(tmpRoot, 'studio'), runsDir, outDir, childEnv, envRoot });
 await app.listen({ port: 0, host: '127.0.0.1' }); // SSE tests need a real socket
 const base = `http://127.0.0.1:${app.server.address().port}`;
 

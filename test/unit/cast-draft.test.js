@@ -1219,3 +1219,42 @@ test('writeRequest refuses a batches folder that links out of the draft (409): n
     assert.deepEqual(fs.readdirSync(outside), [], 'not the request, not a temp file');
   } finally { fs.rmSync(outside, { recursive: true, force: true }); }
 });
+
+// ── a web profile job's journal (leg A2) ────────────────────────────────────
+// The web profile job's own record: claimed once (exclusive), ended once, read only as the draft's own
+// small regular file — and profileJobStatus judges a pending job by its WORKER, never only by the
+// server that queued it (a child can outlive its server and still write its answer).
+test('profile journal: claimed once, ended atomically, read only as the draft\'s own file of a journal\'s size', P, async () => {
+  const { draft, draftDir } = await newDraft();
+  const entry = { v: 1, jobId: `cast:${draft.id}/p1`, pid: 4242, state: 'running' };
+  assert.equal(await cd.readProfileJournal(draftDir, 'p1'), null, 'none yet');
+  assert.equal(await cd.claimProfileJournal(draftDir, 'p1', entry), true);
+  assert.equal(await cd.claimProfileJournal(draftDir, 'p1', { ...entry, pid: 1 }), false, 'a job is claimed once');
+  assert.deepEqual(await cd.readProfileJournal(draftDir, 'p1'), entry);
+  await cd.writeProfileJournal(draftDir, 'p1', { ...entry, state: 'done', file: 'profile/draft-1.md' });
+  assert.equal((await cd.readProfileJournal(draftDir, 'p1')).state, 'done');
+  for (const bad of ['1', 'p', '../p1', 'p1/../x', 'q1']) await refuses(() => cd.readProfileJournal(draftDir, bad), status(400));
+  // A journal that links out of the draft is no record of this job; nor is a file of no journal's size.
+  const outside = path.join(STUDIO, `outside-journal-${draft.id}.json`);
+  fs.writeFileSync(outside, JSON.stringify({ state: 'done', file: 'profile/draft-1.md' }));
+  fs.symlinkSync(outside, path.join(draftDir, 'profile', 'p2.journal.json'));
+  await refuses(() => cd.readProfileJournal(draftDir, 'p2'), (e) => e.notInDraft === true);
+  fs.writeFileSync(path.join(draftDir, 'profile', 'p3.journal.json'), `{"x":"${'y'.repeat(70 * 1024)}"}`);
+  await refuses(() => cd.readProfileJournal(draftDir, 'p3'), /not a profile job's journal/);
+});
+
+test('profileJobStatus: the worker decides — its journal\'s pid once claimed, the pid recorded at its start before that, the queuing server only before it ever started', P, () => {
+  const live = new Set([10, 20]);
+  const o = { workerAlive: (pid) => live.has(pid), serverAlive: (pid) => live.has(pid) };
+  const st = (profile, journal) => cd.profileJobStatus(profile, journal, o);
+  assert.equal(st({ serverPid: 99 }, { state: 'done', pid: 99 }), 'ended');
+  assert.equal(st({ serverPid: 99 }, { state: 'failed', pid: 10 }), 'ended', 'an ended journal is ended, whoever is alive');
+  assert.equal(st({ serverPid: 99 }, { state: 'running', pid: 10 }), 'running', 'a live worker of a DEAD server is still running');
+  assert.equal(st({ serverPid: 10 }, { state: 'running', pid: 99 }), 'lost', 'a dead worker of a live server is lost');
+  assert.equal(st({ serverPid: 99, pid: 20 }, null), 'running', 'started, not claimed yet: its recorded pid');
+  assert.equal(st({ serverPid: 10 }, null), 'queued');
+  assert.equal(st({ serverPid: 99, pid: 98 }, null), 'never-started');
+  assert.equal(st({}, null), 'never-started');
+  assert.equal(st({ serverPid: 99 }, { unreadable: true }), 'unknown', 'a journal that cannot be read says nothing about its worker');
+  assert.equal(st({ serverPid: 99, pid: 20 }, { unreadable: true }), 'running');
+});

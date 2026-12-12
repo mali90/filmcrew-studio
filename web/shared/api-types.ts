@@ -22,7 +22,10 @@ export type RunStatus = 'planning' | 'plan-ready' | 'rendering' | 'attention' | 
  *  wire — 'auto' is a config value, never a payload one (the server 400s anything else). */
 export type UpscaleProvider = 'fal' | 'segmind';
 export type Phase = 'plan' | 'render' | 'review' | 'deliver';
-export type ActionKind = 'plan' | 'revise' | 'render' | 'probe' | 'render-job' | 'assemble' | 'upscale' | 'mint-voice';
+export type ActionKind = 'plan' | 'revise' | 'render' | 'probe' | 'render-job' | 'assemble' | 'upscale' | 'mint-voice'
+  // The cast creator's jobs (runId `cast:<draftId>/<job>` — never a run): image batches on the `cast`
+  // lane, and a profile draft (an LLM call) on the `plan` lane.
+  | 'cast-looks' | 'cast-views' | 'cast-edit' | 'cast-retrieve' | 'cast-profile';
 
 export interface AgentProgress { done: number; total: 8; qcCycles: number }
 
@@ -206,7 +209,7 @@ export type RunEvent =
   | { type: 'done'; kind: ActionKind; result: unknown }
   | { type: 'error'; kind: ActionKind; message: string };
 
-export interface QueueItem { id: string; runId: string; lane: 'plan' | 'spend' | 'free'; kind: ActionKind; startedAt: string | null }
+export interface QueueItem { id: string; runId: string; lane: 'plan' | 'spend' | 'free' | 'cast'; kind: ActionKind; startedAt: string | null }
 export type GlobalEvent =
   | { type: 'snapshot'; queue: { active: QueueItem[]; queued: QueueItem[] } }
   | { type: 'queue'; active: QueueItem[]; queued: QueueItem[] }

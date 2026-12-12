@@ -1,6 +1,7 @@
 // SSE. One stream per run (snapshot first, then live events; Last-Event-ID resumes LOG lines from
 // the ring buffer — all other state is covered by the snapshot, so a reconnecting client is never
-// wrong, only briefly stale) and one global stream (queue + run status changes).
+// wrong, only briefly stale) and one global stream (queue + run status changes, and the cast
+// creator's draft status and job ends). A cast draft's own stream lives in routes/cast-drafts.js.
 import { isRunId } from '../lib/paths.js';
 import { listArtifacts } from '../lib/artifact-watch.js';
 
@@ -43,12 +44,16 @@ export function registerEventRoutes(app) {
     req.raw.on('close', () => { clearInterval(keepAlive); unsub(); });
   });
 
+  // Global status changes, forwarded as they are: queue snapshots, run status, and the cast
+  // creator's draft status and job ends. A cast draft's own channel (`cast:<draftId>`) is NOT a run:
+  // wrapping its events as run-activity would hand the UI a "run id" that no run route knows.
+  const FORWARDED = new Set(['queue', 'run-status', 'cast-status', 'job-status']);
   app.get('/api/events', (req, reply) => {
     sseHead(reply);
     send(reply, { type: 'snapshot', queue: mgr.snapshot() });
     const unsub = bus.subscribe('*', (evt, channel) => {
-      if (evt.type === 'queue' || evt.type === 'run-status') send(reply, evt);
-      else if (channel !== '*') send(reply, { type: 'run-activity', runId: channel, eventType: evt.type });
+      if (FORWARDED.has(evt.type)) send(reply, evt);
+      else if (channel !== '*' && !String(channel).startsWith('cast:')) send(reply, { type: 'run-activity', runId: channel, eventType: evt.type });
     });
     const keepAlive = setInterval(() => reply.raw.write(': keep-alive\n\n'), 15000);
     keepAlive.unref?.();

@@ -1,5 +1,5 @@
 {
-  "_note": "Ballpark per-second USD rates used for the UI's cost ESTIMATES only \u2014 nothing here is billed. Verified against fal.ai's model pages (July 2026) and segmind.com's (August 2026); edit freely when a vendor's prices move. Every figure the UI shows from these is labeled 'estimate'.",
+  "_note": "Ballpark per-second USD rates used for the UI's cost ESTIMATES only \u2014 nothing here is billed. Verified against fal.ai's model pages (July 2026) and segmind.com's (August 2026); edit freely when a vendor's prices move. Every figure the UI shows from these is labeled 'estimate'. The cast creator's per-IMAGE rows (perImageUsd, keyed by image model id, never by a render backend) were checked against fal.ai's and segmind.com's pages on 2026-12-11.",
   "kling": {
     "perSecondUsd": 0.112,
     "audioOffPerSecondUsd": 0.084,
@@ -57,8 +57,48 @@
     "perSecondUsd": 0.125,
     "_source": "segmind.com/models/topaz-video-upscale/pricing (checked 2026-08-10): $0.125 per second, FLAT, billed on the INPUT video's duration — which is exactly what estimateUpscale sums (one Topaz job per sub-HD clip). The page publishes this single rate and NO per-target-resolution breakdown, so 720p/1080p/4k targets are deliberately not priced differently here; a per-resolution map would be invented, not sourced. UPSCALE_TARGET_RESOLUTION therefore changes what you get, not what this estimate says."
   },
-  "_unpriced": "Rows shaped {\"perSecondUsd\": null} are a KNOWN UNKNOWN, not a free tier and not a typo: the model renders, it bills, and the vendor simply does not publish a per-second rate. The estimator answers totalUsd:null + an unknownPrice hint for these instead of throwing or borrowing a sibling's rate — an invented figure on a paid button is worse than no figure. Each row is INDEPENDENT (never an $alias of another): filling one in must never silently price the others. NO SHIPPED VENDOR ROW IS CURRENTLY UNPRICED — Segmind's three rates landed 2026-08-10. The path is still live and still correct for the next vendor that publishes nothing, so the synthetic rows below keep it exercised; see _fixtures.",
-  "_fixtures": "SYNTHETIC rows for a vendor that does not exist. They exist so the unknown-price path (estimator's null branch, the UI's amber \"Price not set\" note, the ledger's unpriced flag) stays covered WITHOUT depending on a real vendor staying unpriced — the last time that coupling existed, pricing Segmind broke seven test files. Never point a registry backend at 'examplevendor', and never delete these to 'clean up': the coverage goes with them. Marked _fixture so the no-_todo guard in estimator-providers.test.js can tell 'unpriced on purpose, forever' from 'shipped before anyone looked the rate up'.",
+  "gpt-image-2.6-sunburst@fal": {
+    "perImageUsd": { "square": 0.0527, "portrait": 0.0412 },
+    "perInputImageUsd": null,
+    "billedCostReturned": false,
+    "_source": "fal.ai/models/openai/gpt-image-2.6/sunburst/text-to-image (checked 2026-12-11) bills OpenAI's token rates: $30 per million image-OUTPUT tokens ($8/M image input, $5/M text input). Output tokens per image at high quality, from the developers.openai.com image-generation cost calculator (checked 2026-12-11): 1,756 at 1024x1024 and 1,372 at 1024x1536. So square = 1,756 × $30/M = $0.05268 → $0.0527 and portrait = 1,372 × $30/M = $0.04116 → $0.0412, each rounded UP to $0.0001 (fal rounds a request's total up to that same step). Not modelled: input-image tokens on edits (the reference image) and the prompt's own text-input tokens. fal's GPT Image response carries no cost, so this estimate is the only figure these images ever get."
+  },
+  "gpt-image-2.6-flare@fal": {
+    "perImageUsd": { "square": 0.0527, "portrait": 0.0412 },
+    "perInputImageUsd": null,
+    "billedCostReturned": false,
+    "_source": "fal.ai/models/openai/gpt-image-2.6/flare/text-to-image (checked 2026-12-11) bills the same OpenAI token rates as Sunburst: $30 per million image-OUTPUT tokens ($8/M image input, $5/M text input). Output tokens per image at high quality, from the developers.openai.com image-generation cost calculator (checked 2026-12-11): 1,756 at 1024x1024 and 1,372 at 1024x1536. So square = 1,756 × $30/M = $0.05268 → $0.0527 and portrait = 1,372 × $30/M = $0.04116 → $0.0412, each rounded UP to $0.0001 (fal rounds a request's total up to that same step). Not modelled: input-image tokens on edits (the reference image) and the prompt's own text-input tokens. fal's GPT Image response carries no cost, so this estimate is the only figure these images ever get. Independent of the Sunburst row (never an $alias): repricing one must not reprice the other."
+  },
+  "gpt-image-2.6-sunburst@segmind": {
+    "perImageUsd": { "square": 0.0555, "portrait": 0.0434 },
+    "perInputImageUsd": null,
+    "billedCostReturned": true,
+    "_source": "segmind.com/models/gpt-image-2.6-sunburst/pricing (checked 2026-12-11): $31.5789 per million OUTPUT tokens ($8.42104/M image input, $5.26315/M text input). Output tokens per image at high quality as in the fal rows (developers.openai.com cost calculator, checked 2026-12-11). Square = 1,756 × $31.5789/M = $0.05545 → $0.0555, rounded UP — the page's own output line for its typical 1024x1024 request. Portrait = 1,372 × $31.5789/M = $0.043326 → $0.0434, rounded UP like every row (an estimate may over-quote by a fraction of a cent, never under-quote). Not modelled: input-image tokens on edits (the reference image) and the prompt's own text-input tokens (the page's typical request adds 250 of them at $5.26315/M, $0.0013). Segmind reports what each call cost (metrics.cost), and that billed figure replaces this estimate."
+  },
+  "gpt-image-2.6-flare@segmind": {
+    "perImageUsd": { "square": 0.0555, "portrait": 0.0434 },
+    "perInputImageUsd": null,
+    "billedCostReturned": true,
+    "_source": "segmind.com/models/gpt-image-2.6-flare/pricing (checked 2026-12-11): $31.5789 per million OUTPUT tokens ($8.42104/M image input, $5.26315/M text input) — the same rates as Sunburst. Output tokens per image at high quality as in the fal rows (developers.openai.com cost calculator, checked 2026-12-11). Square = 1,756 × $31.5789/M = $0.05545 → $0.0555, rounded UP — the page's own output line for its typical 1024x1024 request. Portrait = 1,372 × $31.5789/M = $0.043326 → $0.0434, rounded UP like every row (an estimate may over-quote by a fraction of a cent, never under-quote). Not modelled: input-image tokens on edits (the reference image) and the prompt's own text-input tokens (the page's typical request adds 150 of them at $5.26315/M, $0.0008). Segmind reports what each call cost (metrics.cost), and that billed figure replaces this estimate."
+  },
+  "nano-banana-3@fal": {
+    "perImageUsd": { "square": 0.0414, "portrait": 0.0414 },
+    "perInputImageUsd": null,
+    "billedCostReturned": true,
+    "_source": "fal.ai/models/google/nano-banana-3 (checked 2026-12-11) bills by token: $35.294 per million image-OUTPUT tokens, $8.823/M output text and reasoning tokens, $1.764/M input text and image tokens. A 1K image is about 1,120 image-output tokens ($0.0395) plus the model's reasoning; $0.0414 is fal's own usage example for one 1K image with thinking, rounded UP to $0.0001. Both shapes are sent at resolution 1K (1:1 and 2:3), so they share the figure. Not modelled: input-image tokens on edits (the reference image) beyond that example. The response carries usage.cost, and that billed figure replaces this estimate."
+  },
+  "nano-banana-3@segmind": {
+    "perImageUsd": { "square": 0.0393, "portrait": 0.0393 },
+    "perInputImageUsd": null,
+    "billedCostReturned": true,
+    "_source": "segmind.com/models/nano-banana-3/pricing (checked 2026-12-11): $31.746 per million image-OUTPUT tokens, $7.9365/M text output, $1.5873/M input. The page prices its typical 1K request at $0.0392, but its own lines sum to more: 300 input tokens ($0.000476) + 1,120 image-output tokens ($0.035556) + 400 text-output tokens ($0.003175) = $0.039206 → $0.0393, rounded UP like every row (an estimate may over-quote by a fraction of a cent, never under-quote). Both shapes are sent at output_resolution 1K (1:1 and 2:3), so they share the figure. Not modelled: input-image tokens on edits (the reference image). Segmind reports what each call cost (metrics.cost), and that billed figure replaces this estimate."
+  },
+  "_unpriced": "Rows shaped {\"perSecondUsd\": null} are a KNOWN UNKNOWN, not a free tier and not a typo: the model renders, it bills, and the vendor simply does not publish a per-second rate. The estimator answers totalUsd:null + an unknownPrice hint for these instead of throwing or borrowing a sibling's rate — an invented figure on a paid button is worse than no figure. Each row is INDEPENDENT (never an $alias of another): filling one in must never silently price the others. NO SHIPPED VENDOR ROW IS CURRENTLY UNPRICED — Segmind's three rates landed 2026-08-10. The path is still live and still correct for the next vendor that publishes nothing, so the synthetic rows below keep it exercised; see _fixtures. The same holds for images: a row shaped {\"perImageUsd\": null} (or one missing a shape, and every custom@* image model, which has no row of its own by design) makes estimateImages answer totalUsd:null + unknownPrice — never $0, because the image still bills. Every shipped image row is priced; the image fixture below keeps that path exercised.",
+  "_fixtures": "SYNTHETIC rows for a vendor that does not exist. They exist so the unknown-price path (estimator's null branch, the UI's amber \"Price not set\" note, the ledger's unpriced flag) stays covered WITHOUT depending on a real vendor staying unpriced — the last time that coupling existed, pricing Segmind broke seven test files. Never point a registry backend or a registry image model at 'examplevendor', and never delete these to 'clean up': the coverage goes with them. Marked _fixture so the no-_todo guards (estimator-providers.test.js for render rows, estimator-images.test.js for image rows) can tell 'unpriced on purpose, forever' from 'shipped before anyone looked the rate up'. seedance-2.0@examplevendor and topaz@examplevendor cover the render and upscale estimators; image@examplevendor covers estimateImages.",
+  "image@examplevendor": {
+    "perImageUsd": null,
+    "_fixture": "Synthetic. Drives estimateImages' unpriced branch (totalUsd null + unknownPrice, never 0). See _fixtures."
+  },
   "seedance-2.0@examplevendor": {
     "perSecondUsd": null,
     "_fixture": "Synthetic. Drives estimateRender's unpriced branch. See _fixtures."

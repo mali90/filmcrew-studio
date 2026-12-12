@@ -4,14 +4,18 @@
 // cast-commit.js, nor for the web server.
 //
 // ONE WRITER PER draft.json. Standalone CLIs serialise on the draft's writer lock (cast-draft.js,
-// withDraftLock), held across read → check → write. The web server serialises its own writes
-// in-process, which another process cannot see; so a standalone write also refuses any draft that
-// still has a batch queued or running (assertNoActiveBatches). A draft open in the web app is the web
-// app's to change.
+// withDraftLock), held across read → check → write. The web server takes that same lock around each
+// of its own short write sections, but its JOBS run without it (`cast-images --batch` and
+// `cast-profile --server` never write draft.json); so a standalone write also refuses any draft that
+// still has a batch queued or running (assertNoActiveBatches), and a save or discard refuses one whose
+// web profile draft is still being written (assertNoPendingProfile). A draft open in the web app is the
+// web app's to change.
 import fs from 'node:fs';
 import path from 'node:path';
 import { resolvePath } from '../../config.js';
-import { ACTIVE_BATCH_STATES, DRAFT_ID_RE, draftDirFor, isPidAlive, readRequest } from './cast-draft.js';
+import {
+  ACTIVE_BATCH_STATES, DRAFT_ID_RE, PROFILE_JOB_RE, draftDirFor, isPidAlive, profileJobStatus, readProfileJournal, readRequest,
+} from './cast-draft.js';
 
 /** A refusal before anything is sent or written: the CLI prints the message (and hint) and exits 1. */
 export const bad = (message, hint) => Object.assign(new Error(message), { statusCode: 400, ...(hint ? { hint } : {}) });
@@ -88,6 +92,56 @@ export function assertNoActiveBatches(draft, what) {
   });
 }
 
+/**
+ * The same guard for the web app's profile draft (`cast-profile --server`, which holds no lock): a
+ * save or a discard while it may still write its answer would never apply that paid LLM answer. Judged
+ * by the WORKER (profileJobStatus over the job's own journal): pending while its worker is alive —
+ * the child can outlive the server that queued it — or while it still waits in a live server's queue.
+ * A job that FINISHED with an answer the web app has not recorded yet refuses too: recording it is the
+ * web app's (it sets the person's replaced edit aside, so that a save reads the new answer — a save
+ * from here would read the old edit and save that). A job whose worker is gone without an answer, or
+ * that stopped on an error, refuses nothing. A journal that cannot be read refuses too: nothing then
+ * says the job has stopped.
+ * @param {object} draft
+ * @param {string} draftDir
+ * @param {string} what  the action refused, for the message and hint ("commit", "discard",
+ *   "draft another profile": a standalone cast-profile would race the web job's paid answer)
+ */
+export async function assertNoPendingProfile(draft, draftDir, what) {
+  const p = draft.profile;
+  if (!p || !['queued', 'running'].includes(p.state)) return;
+  const job = typeof p.jobId === 'string' && p.jobId.startsWith(`cast:${draft.id}/`) ? p.jobId.slice(`cast:${draft.id}/`.length) : null;
+  const read = async () => {
+    if (!job || !PROFILE_JOB_RE.test(job)) return null;
+    try { return await readProfileJournal(draftDir, job); } catch { return { unreadable: true }; }
+  };
+  const judge = (j) => profileJobStatus(p, j, { serverAlive: (pid) => pid !== process.pid && isPidAlive(pid) });
+  let journal = await read();
+  let status = judge(journal);
+  // A worker seen dead may have ended its journal just before it exited: read the record again.
+  if (status === 'lost' || status === 'never-started') {
+    journal = await read();
+    status = judge(journal);
+  }
+  if (status === 'ended' && journal?.state === 'done') {
+    throw Object.assign(new Error(`the web app drafted a profile for this draft${p.jobId ? ` (${p.jobId})` : ''} and has not recorded it yet — it must record that paid LLM answer before you ${what} from here`), {
+      statusCode: 409,
+      hint: `start the web app (it records the answer when it starts) or open the draft there, then ${what}. A draft the web app is working on is the web app's to change: one writer per draft.`,
+    });
+  }
+  if (status === 'unknown') {
+    throw Object.assign(new Error(`the web app's profile draft for this draft${p.jobId ? ` (${p.jobId})` : ''} has a record that cannot be read (profile/${job}.journal.json) — whether it is still being written is unknown`), {
+      statusCode: 409,
+      hint: `if no cast-profile is running, delete that file, then ${what}. A draft the web app is working on is the web app's to change: one writer per draft.`,
+    });
+  }
+  if (status !== 'running' && status !== 'queued') return;
+  throw Object.assign(new Error(`a profile draft is still being written for this draft in the web app${p.jobId ? ` (${p.jobId})` : ''} — its paid LLM answer must land before you ${what}`), {
+    statusCode: 409,
+    hint: `wait for it to finish, then ${what}. A draft the web app is working on is the web app's to change: one writer per draft.`,
+  });
+}
+
 // ── batch ids ───────────────────────────────────────────────────────────────
 // Standalone writers serialise on the draft's writer lock (cast-draft.js, withDraftLock). The
 // request file of a new batch is still created exclusively before draft.json lists it: it is the
@@ -136,5 +190,5 @@ export function failAndExit(log, e) {
 }
 
 export default {
-  bad, shown, printJson, assertKnownArgs, argReader, assertNoActiveBatches, skipDeadRequests, draftBusy, failAndExit,
+  bad, shown, printJson, assertKnownArgs, argReader, assertNoActiveBatches, assertNoPendingProfile, skipDeadRequests, draftBusy, failAndExit,
 };

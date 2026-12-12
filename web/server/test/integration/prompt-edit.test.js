@@ -45,7 +45,7 @@ const childEnv = {
   VIDEO_WIDTH: '128', VIDEO_HEIGHT: '128', VIDEO_FPS: '15', VIDEO_INTERPOLATE: 'false',
 };
 
-const app = await buildApp({ root: HOST_ROOT, runsDir, outDir, childEnv, envRoot });
+const app = await buildApp({ root: HOST_ROOT, castStudioDir: path.join(tmpRoot, 'studio'), runsDir, outDir, childEnv, envRoot });
 test.after(async () => { await app.close(); await fal.close(); fs.rmSync(tmpRoot, { recursive: true, force: true }); });
 
 const get = (url) => app.inject({ method: 'GET', url });
@@ -255,7 +255,7 @@ test('with no cap set, the view has no denominator and a ~20 KB edit rides the w
   fs.writeFileSync(path.join(bareEnvRoot, '.env'), '# deliberately no SEEDANCE_PROMPT_MAX_BYTES — uncapped is the shipped default\n');
   const bareRunsDir = path.join(tmpRoot, 'runs-uncapped'); // its own service: recover() scans a runs dir
   const { SEEDANCE_PROMPT_MAX_BYTES: _capped, ...bareChildEnv } = childEnv;
-  const bare = await buildApp({ root: HOST_ROOT, runsDir: bareRunsDir, outDir, childEnv: bareChildEnv, envRoot: bareEnvRoot });
+  const bare = await buildApp({ root: HOST_ROOT, castStudioDir: path.join(tmpRoot, 'studio-uncapped'), runsDir: bareRunsDir, outDir, childEnv: bareChildEnv, envRoot: bareEnvRoot });
   try {
     const inject = (method, url, payload) => bare.inject({ method, url, payload });
     const { runId } = (await inject('POST', '/api/runs', { idea: 'a lighthouse keeper on his last night', backend: 'seedance', aspect: '9:16', durationS: null })).json();

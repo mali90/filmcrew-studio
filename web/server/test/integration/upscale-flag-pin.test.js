@@ -538,6 +538,17 @@ const EXEMPT = new Map([
   ['web/server/routes/cast.js → enqueue(src/cli/mint-voice.js)',
     'mint-voice mints a Kling voice_id from an uploaded clip. It never reaches finishRender, so there is no clip '
     + 'in it for the flag to upscale. Its own price is quoted as VOICE_MINT_USD.'],
+  ['web/server/lib/cast-service.js → enqueue(src/cli/cast-images.js)',
+    'cast-images --batch runs ONE immutable image work order — a request file the service planned, priced '
+    + '(estimateImages\' own IMAGE_PRICES) and wrote before queueing, for a batch a person clicked — against fal '
+    + 'or Segmind. Its only spend is image-model requests; it makes still images and never reaches finishRender, '
+    + 'so there is no clip for the flag to upscale. Its env is deliberately the plain child env, not env(runId): '
+    + 'that would hand it RUNS_DIR/OUT_DIR and render-resolution pins that mean nothing to a draft.'],
+  ['web/server/lib/cast-service.js → enqueue(src/cli/cast-profile.js)',
+    'cast-profile --server drafts a character\'s profile text with ONE call to the person\'s own LLM, from the '
+    + 'draft\'s description alone, and writes one Markdown file into the draft. LLM cost only: no image or render '
+    + 'request, no fal or Segmind call, and it never reaches finishRender, so there is no clip for the flag to '
+    + 'upscale. Plain child env for the same reason as cast-images: env(runId) is a run\'s, and a draft is not one.'],
   ['web/server/routes/actions.js → spawn(\'open\')',
     '"Reveal in Finder" — macOS `open -R` on a path the server already resolved. It starts no node and reads no '
     + '.env; the env it is not given is the point.'],

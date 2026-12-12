@@ -272,34 +272,50 @@ export function capProfile(text, max = MAX_PROFILE_CHARS) {
 /**
  * The profile a create-mode commit writes: profile/edited.md, else the highest-numbered
  * profile/draft-N.md ON DISK (a standalone cast-profile run writes the file before anyone folds it
- * into draft.json), else the Wren-style template. Blank files are skipped.
+ * into draft.json), else the Wren-style template. Blank files are skipped. Exported so the web studio
+ * shows (and a save confirms) exactly this text: `text` is what is written, `raw` the file as it is.
+ * @param {string} draftDir
+ * @param {string} name
+ * @param {{maxBytes?:number, skipEdited?:boolean}} [o]  maxBytes: refuse a larger file instead of
+ *   reading it (a reader's limit; the commit reads without one); skipEdited: read as if edited.md were
+ *   already set aside (the web studio's redraft that replaced an edit, not yet on disk)
+ * @returns {Promise<{source:string, text:string, raw:string}>}
  */
-async function profileFor(draftDir, name) {
+export async function profileFor(draftDir, name, { maxBytes = Infinity, skipEdited = false } = {}) {
   const dir = path.join(draftDir, 'profile');
   // Only this draft's own files, never what a link in it points at (draftOwnFile): the text read here
   // becomes the character's profile, which every later plan sends to the LLM. A profile file — or the
   // whole profile folder — that links out of the draft (a shared or copied one) is refused, not skipped:
   // quietly saving the template instead would hide that the edit was never read.
   const own = async (file) => {
+    let h;
     try {
-      return await fs.promises.readFile(await draftOwnFile(draftDir, `profile/${file}`, 'profile'), 'utf8');
+      h = await fs.promises.open(await draftOwnFile(draftDir, `profile/${file}`, 'profile'), 'r');
     } catch (e) {
       if (e.code === 'ENOENT' || e.code === 'ENOTDIR') return null;
       if (e.notInDraft) throw refuse(400, `${e.message} — it cannot be saved as the profile`, 'replace it with a real file inside the draft, or delete it');
       throw e;
     }
+    try {
+      const { size } = await h.stat();
+      if (size > maxBytes) throw refuse(409, `profile/${file} is ${size} bytes — far past any profile (a save keeps ${MAX_PROFILE_CHARS} characters)`, 'shorten it, or delete it');
+      return await h.readFile('utf8');
+    } finally {
+      await h.close();
+    }
   };
-  const edited = await own('edited.md');
-  if (edited?.trim()) return { source: 'profile/edited.md', text: capProfile(edited) };
+  const edited = skipEdited ? null : await own('edited.md');
+  if (edited?.trim()) return { source: 'profile/edited.md', text: capProfile(edited), raw: edited };
   const drafts = (await listDir(dir))
     .map((f) => /^draft-(\d+)\.md$/.exec(f))
     .filter(Boolean)
     .sort((a, b) => Number(b[1]) - Number(a[1]));
   for (const [file] of drafts) {
     const text = await own(file);
-    if (text?.trim()) return { source: `profile/${file}`, text: capProfile(text) };
+    if (text?.trim()) return { source: `profile/${file}`, text: capProfile(text), raw: text };
   }
-  return { source: 'template', text: capProfile(profileTemplate(name)) };
+  const template = profileTemplate(name);
+  return { source: 'template', text: capProfile(template), raw: template };
 }
 
 // ── what is being saved ─────────────────────────────────────────────────────
@@ -625,7 +641,11 @@ export async function planCommit({ draft, draftDir, refsDir, profilesDir, roster
     if (side && !named().has(side.file)) conflicts.push(side);
   }
 
-  const profile = mode === 'create' ? { to: path.join(dirs.profilesDir, `${slug}.md`), ...(await profileFor(dirs.draftDir, name)) } : null;
+  let profile = null;
+  if (mode === 'create') {
+    const { source, text } = await profileFor(dirs.draftDir, name);
+    profile = { to: path.join(dirs.profilesDir, `${slug}.md`), source, text };
+  }
 
   return {
     slug, name, mode, draftId: draft.id, ...dirs, characterFile: path.join(dirs.charactersDir, `${slug}.json`),
@@ -848,4 +868,4 @@ export async function writeCharacterMeta(charactersDir, meta, { now, merge = tru
   return next;
 }
 
-export default { SAFE_NAME, MAX_PROFILE_CHARS, capProfile, characterSlug, assertNameFree, planCommit, applyCommit, writeCharacterMeta };
+export default { SAFE_NAME, MAX_PROFILE_CHARS, capProfile, profileFor, characterSlug, assertNameFree, planCommit, applyCommit, writeCharacterMeta };

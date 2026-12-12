@@ -1,7 +1,7 @@
 // Cast: character profiles (profiles/<slug>.md), reference images (elements/references/), and
 // voices (list + mint). Characters are DISK conventions the engine already understands — a ref is
 // linked by filename prefix (<slug>-*.png), a voice by its slug key — so the web UI and CLI users
-// produce identical artifacts. All paths come from app.ctx (profilesDir/elementsRoot/voicesFile),
+// produce identical artifacts. All paths come from app.ctx (profilesDir/refsDir/voicesFile),
 // so the demo server and tests isolate their cast workspace completely. Guidance copy (frontal
 // face, 5–30s clips) lives in the UI.
 import fs from 'node:fs';
@@ -15,17 +15,27 @@ const SAFE_NAME = /^[A-Za-z0-9][A-Za-z0-9 ._-]{0,63}$/;
 // them in one render, so 7 is the honest per-character ceiling (guidance stays 1–4 clean images).
 const MAX_CHAR_REFS = 7;
 const SLUG_FILE = /^[a-z0-9][a-z0-9-]{0,63}$/;
+// `/cast/new` is the character creator's address, so a character called "new" could never be opened
+// (the save refuses the same slug: src/lib/cast-commit.js RESERVED_SLUGS).
+const RESERVED_SLUGS = new Set(['new']);
 const IMAGE_EXT = /\.(png|jpe?g|webp)$/i;
 const CLIP_EXT = /\.(mp3|wav|mp4|mov)$/i;
 
 export async function registerCastRoutes(app) {
-  const { root, childEnv, profilesDir, elementsRoot, voicesFile, mgr } = app.ctx;
+  // refsDir is app.js's: ELEMENTS_REFERENCES_DIR when the install sets one, else <elementsRoot>/references.
+  const { root, childEnv, profilesDir, elementsRoot, refsDir, voicesFile, mgr, castSvc } = app.ctx;
   const host = async (rel) => import(path.join(root, 'src/lib', rel));
-  const refsDir = path.join(elementsRoot, 'references');
+  /** A reference's media URL: under elementsRoot as always; a references folder set elsewhere is served
+   *  by its own media root (routes/media.js). */
+  const refUrl = (abs) => {
+    const rel = path.relative(elementsRoot, abs);
+    const [base, r] = !rel.startsWith('..') && !path.isAbsolute(rel) ? ['elements', rel] : ['references', path.relative(refsDir, abs)];
+    return `/api/media/${base}/${r.split(path.sep).map(encodeURIComponent).join('/')}`;
+  };
 
   // ——— shared local scans (ctx paths, no host-config coupling) ———
 
-  /** Reference images under <elementsRoot>/references, shaped like the host inventory. */
+  /** Reference images in refsDir, shaped like the host inventory. */
   const scanRefs = async () => {
     const { slug } = await host('util.js');
     let files = [];
@@ -34,14 +44,13 @@ export async function registerCastRoutes(app) {
       const abs = path.join(refsDir, f);
       let description = '';
       try { description = fs.readFileSync(abs.replace(IMAGE_EXT, '.txt'), 'utf8').trim().split('\n')[0]; } catch { /* optional */ }
-      const rel = path.relative(elementsRoot, abs);
       return {
         id: slug(path.basename(f, path.extname(f))),
         type: 'reference',
         file: path.relative(root, abs),
         abs,
         description,
-        url: `/api/media/elements/${rel.split(path.sep).map(encodeURIComponent).join('/')}`,
+        url: refUrl(abs),
       };
     });
   };
@@ -315,6 +324,9 @@ export async function registerCastRoutes(app) {
     }
     const cslug = slug(name);
     if (!cslug) throw Object.assign(new Error('that name has no usable characters'), { statusCode: 400, hint: 'use letters or numbers' });
+    if (RESERVED_SLUGS.has(cslug)) {
+      throw Object.assign(new Error(`"${name}" is a reserved name — /cast/${cslug} is the character creator`), { statusCode: 400, hint: 'pick another name' });
+    }
     const file = profilePath(cslug);
     if (fs.existsSync(file)) throw Object.assign(new Error(`"${name}" already exists`), { statusCode: 409, hint: 'edit the existing character, or pick another name' });
     fs.mkdirSync(profilesDir, { recursive: true });
@@ -332,26 +344,44 @@ export async function registerCastRoutes(app) {
     return { slug: req.params.slug };
   });
 
+  // A character made in the creator also has a studio file (<castStudioDir>/characters/<slug>.json),
+  // which goes with it, and the drafts it was saved from — which hold PAID images (the looks and views
+  // never chosen exist only there). Those go too only when the request confirms how many images that
+  // is: ?draftImages=<n>, the count GET …/drafts below gave the person (another number is a 409 that
+  // names the scope and deletes NOTHING). Without it the drafts stay, each deletable on its own. The
+  // cast service holds those drafts (their mutex and writer lock) and the studio-wide save lock across
+  // the whole delete, so a draft a terminal command holds, one with work still pending, or a save
+  // under way is a 409 and NOTHING is deleted — the profile included. A character made by hand has
+  // neither, and deletes as before.
+  app.get('/api/cast/profiles/:slug/drafts', async (req) => {
+    profilePath(req.params.slug); // the id rule, as the delete applies it
+    return castSvc.characterDrafts(req.params.slug);
+  });
   app.delete('/api/cast/profiles/:slug', async (req) => {
     const file = profilePath(req.params.slug);
     if (!fs.existsSync(file)) throw Object.assign(new Error('no such character'), { statusCode: 404, hint: 'GET /api/cast/characters lists them' });
-    fs.rmSync(file);
     // refs/voice are UNLINKED (they fall back to the Unassigned pool), never deleted — unless asked.
     let refsDeleted = 0;
-    if (req.query?.deleteRefs === '1') {
-      // Read AFTER the profile is gone, so the roster is the characters that remain — and the one
-      // being deleted still owns its own prefix (refBelongsTo counts the subject as known). Deleting
-      // "ann" therefore takes ann-01 and leaves ann-marie-01 with the character who still exists.
-      const { linked: refLinked } = await ownership();
-      for (const e of await scanRefs()) {
-        if (refLinked(e.id, req.params.slug)) {
-          fs.rmSync(e.abs, { force: true });
-          fs.rmSync(e.abs.replace(IMAGE_EXT, '.txt'), { force: true });
-          refsDeleted++;
+    const { draftsDeleted, draftImages, draftsKept } = await castSvc.deleteCharacter(req.params.slug, async () => {
+      if (req.query?.deleteRefs === '1') {
+        // The references FIRST, the profile LAST: a removal that fails half way leaves the character
+        // — and so this delete — there to run again (the profile gone first would make a retry a 404,
+        // with references and the studio history left behind). The one being deleted owns its own
+        // prefix whether or not its profile is in the roster (refBelongsTo counts the subject as
+        // known), so the answer is the same either way: deleting "ann" takes ann-01 and leaves
+        // ann-marie-01 with the character who still exists.
+        const { linked: refLinked } = await ownership();
+        for (const e of await scanRefs()) {
+          if (refLinked(e.id, req.params.slug)) {
+            fs.rmSync(e.abs, { force: true });
+            fs.rmSync(e.abs.replace(IMAGE_EXT, '.txt'), { force: true });
+            refsDeleted++;
+          }
         }
       }
-    }
-    return { deleted: req.params.slug, refsDeleted };
+      fs.rmSync(file);
+    }, { draftImages: req.query?.draftImages });
+    return { deleted: req.params.slug, refsDeleted, draftsDeleted, draftImages, draftsKept };
   });
 
   // Legacy read-only profiles listing (kept for API compatibility; the UI now uses /characters).

@@ -53,7 +53,7 @@ const childEnv = {
 const envRoot = path.join(tmpRoot, 'envroot');
 fs.mkdirSync(envRoot, { recursive: true });
 fs.writeFileSync(path.join(envRoot, '.env'), '# isolated test env — the dev repo .env must never leak into assertions\n');
-const app = await buildApp({ root: HOST_ROOT, runsDir, outDir, childEnv, envRoot });
+const app = await buildApp({ root: HOST_ROOT, castStudioDir: path.join(tmpRoot, 'studio'), runsDir, outDir, childEnv, envRoot });
 
 test.after(async () => { await app.close(); await fal.close(); await sg.close(); fs.rmSync(tmpRoot, { recursive: true, force: true }); });
 
@@ -279,6 +279,7 @@ test('a delivered final records the short side measured off the file that was wr
 const typoRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'kva-approve-typo-'));
 const typoApp = await buildApp({
   root: HOST_ROOT,
+  castStudioDir: path.join(typoRoot, 'studio'), // isolated: cast recovery writes at boot
   runsDir: path.join(typoRoot, 'runs'),
   outDir: path.join(typoRoot, 'out'),
   childEnv: { ...childEnv, UPSCALE_PROVIDER: 'topaz-on-a-potato' },
@@ -319,6 +320,7 @@ const gapEnvFile = path.join(gapEnvRoot, '.env');
 let editInTheGap = null; // the .env the finalize child is spawned into (null ⇒ leave the file alone)
 const gapApp = await buildApp({
   root: HOST_ROOT,
+  castStudioDir: path.join(gapRoot, 'studio'), // isolated: cast recovery writes at boot
   runsDir: path.join(gapRoot, 'runs'),
   outDir: path.join(gapRoot, 'out'),
   childEnv,
@@ -434,6 +436,7 @@ const longClipBytes = await (async () => {
 const longFal = await startFalServer({ videoBytes: longClipBytes });
 const longApp = await buildApp({
   root: HOST_ROOT,
+  castStudioDir: path.join(longRoot, 'studio'), // isolated: cast recovery writes at boot
   runsDir: path.join(longRoot, 'runs'),
   outDir: path.join(longRoot, 'out'),
   childEnv: {

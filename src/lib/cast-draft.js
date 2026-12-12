@@ -184,8 +184,9 @@ export const draftImagePath = (draftDir, rel) => draftOwnFile(draftDir, rel, 'im
 // read it and write it back lose one another's change: a stale "open" written over a discard, a
 // discard written over a batch that is being paid for. Every standalone command that rewrites a draft
 // (or a character's references) therefore holds this lock across its read → check → write. The web
-// server serialises its own writes in-process; `cast-images --batch`, which it spawns, never writes
-// draft.json and takes no lock (the server holds none for it to wait on).
+// server takes the same lock around each of its own short read → check → write sections (and orders
+// its writes in-process as well), but never across a child's run: `cast-images --batch` and
+// `cast-profile --server`, which it spawns, never write draft.json and take no lock.
 const LOCK_NAME = '.writer.lock';
 
 /** The refusal of a lock someone holds: who, since when, whether they still run, and the way out. */
@@ -722,6 +723,96 @@ export async function writeJournal(draftDir, bid, journal) {
   return file;
 }
 
+// ── a web profile job's journal ─────────────────────────────────────────────
+// The web app drafts a profile with `cast-profile --server --job p<N>`, which holds no lock and never
+// writes draft.json. Its own record of the job is profile/p<N>.journal.json, written by that child
+// alone: claimed (exclusive create, with the WORKER's pid) after its pre-LLM checks and before the LLM
+// is called, then ended once with the file it wrote or the error it stopped on. It is what says the
+// job is still running (its pid, not the pid of the server that queued it — a child can outlive its
+// server) and which profile/draft-N.md is ITS answer (never "the newest file in the folder", which a
+// terminal's own run may have written).
+
+/** The job part of a web profile job id (`cast:<draftId>/p<N>`). */
+export const PROFILE_JOB_RE = /^p\d{1,6}$/;
+/** A journal is a few hundred bytes; anything past this is not one (and is never read whole). */
+const PROFILE_JOURNAL_MAX = 64 * 1024;
+
+function profileJournalFile(draftDir, job) {
+  if (typeof job !== 'string' || !PROFILE_JOB_RE.test(job)) throw refuse(400, `not a profile job: ${JSON.stringify(job)}`, 'profile jobs look like p1');
+  return path.join(draftDir, 'profile', `${job}.journal.json`);
+}
+
+/**
+ * Claim a profile job: create its journal only if none exists (placeExclusive). False when one does —
+ * the job already ran, or another worker holds it.
+ */
+export async function claimProfileJournal(draftDir, job, entry) {
+  return writeExclusive(profileJournalFile(draftDir, job), `${JSON.stringify(entry, null, 2)}\n`);
+}
+
+/** Replace a claimed profile job's journal atomically (its end). */
+export async function writeProfileJournal(draftDir, job, entry) {
+  const file = profileJournalFile(draftDir, job);
+  await writeJsonAtomic(file, entry);
+  return file;
+}
+
+/**
+ * A profile job's journal, or null when the job never claimed one. Only the draft's own regular file
+ * (draftOwnFile — a link out of the draft is no record of this job) of a journal's size; anything
+ * else throws, and callers treat it as a record that cannot be read.
+ */
+export async function readProfileJournal(draftDir, job) {
+  const file = profileJournalFile(draftDir, job);
+  let real;
+  try {
+    real = await draftOwnFile(draftDir, path.relative(draftDir, file).split(path.sep).join('/'), 'profile');
+  } catch (e) {
+    if (e.code === 'ENOENT' || e.code === 'ENOTDIR') return null;
+    throw e;
+  }
+  const h = await fs.promises.open(real, 'r');
+  try {
+    const { size } = await h.stat();
+    if (size > PROFILE_JOURNAL_MAX) throw new Error(`${path.basename(file)} is ${size} bytes — not a profile job's journal`);
+    const j = JSON.parse(await h.readFile('utf8'));
+    if (!j || typeof j !== 'object' || Array.isArray(j)) throw new Error(`${path.basename(file)} is not a journal`);
+    return j;
+  } finally {
+    await h.close();
+  }
+}
+
+/** A profile journal's ending states: the child wrote its answer, or stopped after claiming. */
+export const PROFILE_JOURNAL_ENDS = Object.freeze(['done', 'failed']);
+
+/**
+ * Where a PENDING web profile job stands, judged by its worker. `journal` is readProfileJournal's
+ * answer (undefined/null: none):
+ *   'ended'         the journal says done or failed — its answer (or its error) is on disk
+ *   'running'       its worker is alive: the journal's own pid once claimed, else the pid the server
+ *                   recorded when the child started (it may be in its pre-LLM checks) — it may still
+ *                   write its answer, so nobody else may settle it
+ *   'lost'          claimed, and its worker is gone: the LLM may have been called, nobody will record it
+ *   'queued'        never started, and the server that queued it is alive: still in that server's queue
+ *   'never-started' never claimed, no worker, no live queue: the LLM was not called (the claim comes first)
+ *   'unknown'       the journal exists but cannot be read ({unreadable:true}) and no worker pid says the
+ *                   job is alive: whether it is still drafting is unknown — treat it as pending
+ * @param {object} profile  draft.profile ({pid?, serverPid?})
+ * @param {object|null|undefined} journal
+ * @param {{workerAlive?:(pid:number)=>boolean, serverAlive?:(pid:number)=>boolean}} [o]
+ */
+export function profileJobStatus(profile, journal, { workerAlive = isPidAlive, serverAlive = isPidAlive } = {}) {
+  const live = (pid, check) => Number.isInteger(pid) && pid > 0 && check(pid);
+  if (journal?.unreadable) return live(profile?.pid, workerAlive) ? 'running' : 'unknown';
+  if (journal) {
+    if (PROFILE_JOURNAL_ENDS.includes(journal.state)) return 'ended';
+    return live(journal.pid, workerAlive) ? 'running' : 'lost';
+  }
+  if (live(profile?.pid, workerAlive)) return 'running';
+  return live(profile?.serverPid, serverAlive) ? 'queued' : 'never-started';
+}
+
 // ── selection ───────────────────────────────────────────────────────────────
 /**
  * Validate the hero + views (+ one-line sidecar descriptions) a commit will save. Pure; returns the
@@ -822,6 +913,13 @@ function settleImage(img, batchState) {
   }
 }
 
+/** A journal entry that already says how its image ended (a `not-sent` too: it was never sent). */
+const settledEntry = (je) => OUTCOMES.has(je?.status) || je?.status === 'not-sent';
+/** Whether a batch's evidence (a tail's outcome, recorded by the server) settles this image: an end
+ *  its journal does not have — `not-sent` only for a generation (a check sends nothing anyway). */
+const fromEvidence = (e, je, retrieve) => !!e && typeof e === 'object' && !settledEntry(je)
+  && (OUTCOMES.has(e.status) || (!retrieve && e.status === 'not-sent'));
+
 const isUnconfirmed = (img) => img.status === 'abandoned' || (img.status === 'failed' && img.error?.kind === 'ambiguous');
 /** Every submit that may have created a job: done, refused, ambiguous and abandoned alike. */
 const wasSent = (img) => (Number(img.provenance?.submits) || 0) > 0 && img.status !== 'not-sent';
@@ -915,7 +1013,11 @@ export async function foldJournals(draft, draftDir, { isAlive = isPidAlive, now 
     if (journal && (journal.batchId == null || journal.batchId === batch.id)) {
       const pid = pidOf(journal, batch);
       let state = stateOf(journal, batch);
-      if (!TERMINAL.has(state) && ownerDead) state = 'interrupted';
+      // A batch whose last journal write failed reported its outcomes in its stdout tail instead, and
+      // the server recorded them on the batch (`evidence`, validated there): its end state stands in
+      // for the journal's unfinished one.
+      const ev = batch.evidence && typeof batch.evidence === 'object' ? batch.evidence : null;
+      if (!TERMINAL.has(state) && ownerDead) state = TERMINAL.has(ev?.state) ? ev.state : 'interrupted';
       // Once recorded as ended, a batch stays ended: its unfinished journal names a pid the OS may
       // since have reused, and must not bring it back to life (commit and discard would wait on it).
       if (!TERMINAL.has(state) && TERMINAL.has(batch.state)) state = batch.state;
@@ -929,9 +1031,19 @@ export async function foldJournals(draft, draftDir, { isAlive = isPidAlive, now 
       for (const img of imgs) {
         const je = journal.images?.[img.id];
         if (je && typeof je === 'object') foldImage(img, je, { retrieve });
+        // …and an image its journal left without an outcome takes the evidence's: a paid, downloaded
+        // image is never shown abandoned because one write failed, nor one provably never sent (a
+        // cancel between the pre-POST write and the POST: `not-sent`, 0 submits) as possibly billed.
+        // An outcome the journal holds wins.
+        const e = ev?.images?.[img.id];
+        if (fromEvidence(e, je, retrieve)) foldImage(img, e, { retrieve });
       }
-      const bills = Object.entries(journal.images ?? {})
-        .filter(([id]) => batch.imageIds?.includes(id)).map(([, je]) => je?.billedUsd).filter(money);
+      const outcomeOf = (id) => {
+        const je = journal.images?.[id];
+        const e = ev?.images?.[id];
+        return fromEvidence(e, je, retrieve) ? e : je;
+      };
+      const bills = (batch.imageIds ?? []).map((id) => outcomeOf(id)?.billedUsd).filter(money);
       batch.billedUsd = bills.length ? sumUsd(bills) : money(journal.billedUsd) ? journal.billedUsd : null;
     } else if (!journal && ownerDead && ACTIVE_STATES.has(batch.state)) {
       batch.state = 'interrupted';
@@ -1048,4 +1160,5 @@ export default {
   DRAFT_KINDS, BATCH_KINDS, ACTIVE_BATCH_STATES, TERMINAL_BATCH_STATES, SAFE_NAME,
   draftDirFor, createDraft, readDraft, writeDraft, listDrafts, planBatch, writeRequest, readRequest, withLock, withDraftLock, draftImagePath, draftOwnFile,
   readJournal, writeJournal, setSelection, isPidAlive, foldJournals, ledgerTotals, draftView,
+  PROFILE_JOB_RE, PROFILE_JOURNAL_ENDS, claimProfileJournal, writeProfileJournal, readProfileJournal, profileJobStatus,
 };

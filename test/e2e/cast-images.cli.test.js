@@ -59,7 +59,10 @@ const sumSubmits = (d, bid) => d.ledger.filter((r) => r.batchId === bid).reduce(
 const repoDrafts = () => { try { return fs.readdirSync(path.join(ROOT, 'elements/studio/drafts')).length; } catch { return 0; } };
 const studioDrafts = () => { try { return fs.readdirSync(path.join(STUDIO, 'drafts')).sort(); } catch { return []; } };
 const TAIL_KEYS = ['ok', 'draftId', 'batchId', 'state', 'images', 'submits', 'estUsd', 'billedUsd', 'journal'];
-const TAIL_IMAGE_KEYS = ['imageId', 'status', 'file', 'requestId', 'estUsd', 'billedUsd', 'error'];
+// `submits`, `statusUrl`, `responseUrl` (leg A2): the tail is the only record when the journal could not
+// be written to the end — an image never sent (0) must not be counted as possibly billed, and an
+// accepted one must stay retrievable by its own receipt.
+const TAIL_IMAGE_KEYS = ['imageId', 'status', 'file', 'requestId', 'statusUrl', 'responseUrl', 'submits', 'estUsd', 'billedUsd', 'error'];
 
 test('--new with every default: 4 looks on the fal default, exactly the A.3 tail, ▶/◆ lines, one ledger row, an honest unknown price', P, async () => {
   const before = falPosts(fal, T2I).length;
@@ -489,7 +492,8 @@ test('two standalone runs started together on one idle draft: exactly one is ref
   ]);
   assert.deepEqual([a.code, b.code].sort(), [0, 1], `${a.stderr}\n---\n${b.stderr}`);
   const [win, lose, kind, n] = a.code === 0 ? [a, b, 'more', 2] : [b, a, 'edit', 1];
-  assert.match(lose.stderr, /already working on draft|another writer holds batch id|is still pending/);
+  // …or the lock's third refusal: the loser looked between the winner's mkdir and its owner file.
+  assert.match(lose.stderr, /already working on draft|may be starting on draft|another writer holds batch id|is still pending/);
   const tail = jsonTail(win.stdout);
   assert.equal(tail.batchId, 'b002');
   assert.equal(tail.state, 'done');

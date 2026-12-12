@@ -271,12 +271,29 @@ export function registerSetupRoutes(app) {
       resolution, // the DEFAULT backend's effective tier — what its next render will actually use
       resolutions: Object.fromEntries(Object.keys(RENDER_MODELS).map((m) => [m, effectiveFor(m)])),
       seedanceResolution: envGet('SEEDANCE_RESOLUTION') || '480p', // legacy field — old readers keep working
+      // The cast creator's image model as SAVED (null = the default for the keys on file). Read the
+      // child's way, like the render defaults: it is the model a new draft will be created with.
+      imageModel: envGet('IMAGE_MODEL').trim() || null,
     };
   });
 
   app.post('/api/settings/defaults', async (req) => {
-    const { backend, aspect, resolution, seedanceResolution } = req.body ?? {};
+    const { backend, aspect, resolution, seedanceResolution, imageModel } = req.body ?? {};
     const updates = {};
+    if (imageModel !== undefined) {
+      // Validated against the image registry before anything is written: a model id the children
+      // cannot run would only fail later, on the first paid click. '' clears it (back to the default
+      // for the keys on file). The registry is config-free, so importing it is the allowed pattern.
+      if (imageModel === '') updates.IMAGE_MODEL = '';
+      else {
+        const { normalizeImageModel } = await import(path.join(root, 'src/lib/image-models.js'));
+        try {
+          updates.IMAGE_MODEL = normalizeImageModel(imageModel).id;
+        } catch (e) {
+          throw Object.assign(new Error(e.message), { statusCode: 400, hint: 'pick one of the listed image models, or send "" for the default — nothing was saved' });
+        }
+      }
+    }
     if (backend !== undefined) updates.RENDER_BACKEND = backend === 'kling' ? '' : String(backend);
     if (aspect !== undefined) updates.KLING_ASPECT = String(aspect);
     if (resolution !== undefined) {

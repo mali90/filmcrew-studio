@@ -304,6 +304,92 @@ test('commit and discard refuse while a batch is QUEUED (exit 1, nothing written
   assert.equal(after.ledger.filter((r) => r.batchId === request.batchId).reduce((s, r) => s + (r.submits || 0), 0), 0, 'no charge');
 });
 
+// The web app drafts a profile with `cast-profile --server`, which holds no lock: draft.json records
+// the job (queued or running) with the pid of the server that queued it. A save from here under it
+// would never apply that paid LLM answer, and a discard would strand it.
+test('commit and discard refuse while the web app is drafting the profile (exit 1, nothing written) — judged by the WORKER: a live child of a dead server still blocks; a dead worker no longer does', P, async () => {
+  const cd = await import('../../src/lib/cast-draft.js');
+  const { dir } = await seededDraft('Wes', 1);
+  const d = await cd.readDraft(dir);
+  const pendingProfile = (serverPid) => ({ ...d, seq: { ...d.seq, profile: 1 }, profile: { ...d.profile, state: 'running', jobId: `cast:${d.id}/p1`, serverPid, error: null } });
+  await cd.writeDraft(dir, pendingProfile(process.pid)); // this test process: a live server
+  const bytes = fs.readFileSync(path.join(dir, 'draft.json'));
+  const refs0 = listing(REFS);
+  const profiles0 = listing(PROFILES);
+  for (const args of [['commit', '--draft', dir, '--hero', 'i001'], ['discard', '--draft', dir]]) {
+    const { code, stderr } = await runCli(SCRIPT, args, { env: env() });
+    assert.equal(code, 1, `${args[0]}: ${stderr}`);
+    assert.match(stderr, /profile draft is still being written for this draft in the web app/, `${args[0]} says why`);
+    assert.deepEqual(fs.readFileSync(path.join(dir, 'draft.json')), bytes, `${args[0]}: draft.json untouched`);
+  }
+  assert.deepEqual(listing(REFS), refs0, 'no reference written');
+  assert.deepEqual(listing(PROFILES), profiles0, 'no profile written');
+
+  // The server that queued it is gone — but its CHILD outlived it and is still calling the LLM: the
+  // job's journal names a live worker (this test process stands in for it). Its answer may still
+  // land, so the save and the discard still wait — the queuing server's pid says nothing about it.
+  const DEAD = 2 ** 22 + 12345;
+  await cd.writeDraft(dir, pendingProfile(DEAD));
+  const journal = path.join(dir, 'profile', 'p1.journal.json');
+  fs.mkdirSync(path.dirname(journal), { recursive: true });
+  const claim = (pid, state = 'running') => fs.writeFileSync(journal, `${JSON.stringify({ v: 1, jobId: `cast:${d.id}/p1`, draftId: d.id, pid, state, startedAt: new Date().toISOString(), endedAt: null })}\n`);
+  claim(process.pid);
+  const bytes2 = fs.readFileSync(path.join(dir, 'draft.json'));
+  for (const args of [['commit', '--draft', dir, '--hero', 'i001'], ['discard', '--draft', dir]]) {
+    const { code, stderr } = await runCli(SCRIPT, args, { env: env() });
+    assert.equal(code, 1, `${args[0]}: ${stderr}`);
+    assert.match(stderr, /profile draft is still being written/, `${args[0]}: the live worker blocks it`);
+    assert.deepEqual(fs.readFileSync(path.join(dir, 'draft.json')), bytes2, `${args[0]}: draft.json untouched`);
+  }
+  // …and the worker gone too (claimed, never ended): nobody will write or record that job any more.
+  claim(DEAD);
+  const { code, stderr } = await runCli(SCRIPT, ['commit', '--draft', dir, '--hero', 'i001'], { env: env() });
+  assert.equal(code, 0, stderr);
+  assert.ok(fs.existsSync(path.join(PROFILES, 'wes.md')));
+  assert.equal(readDraft(dir).status, 'committed');
+});
+
+// A web redraft over the person's edit: the worker wrote its answer and ended its journal `done`, but
+// the server stopped before recording it — and it is the server that sets the replaced edit aside. A
+// save from here would read the old profile/edited.md first and save THAT, not the paid answer. So
+// the save (and the discard) wait until the web app records it; a job that stopped on an error, whose
+// answer there is none of, blocks nothing — the edit is the profile.
+test('commit and discard refuse while a FINISHED web profile draft is not recorded yet (the save would write the replaced edit); a failed one blocks nothing', P, async () => {
+  const cd = await import('../../src/lib/cast-draft.js');
+  const { dir } = await seededDraft('Una', 1);
+  const d = await cd.readDraft(dir);
+  const DEAD = 2 ** 22 + 12345;
+  fs.writeFileSync(path.join(dir, 'profile', 'edited.md'), '# Una\n\nThe edit the redraft replaced.\n');
+  fs.writeFileSync(path.join(dir, 'profile', 'draft-1.md'), '# Una\n\nThe paid LLM answer.\n');
+  await cd.writeDraft(dir, { ...d, seq: { ...d.seq, profile: 1 }, profile: { ...d.profile, state: 'running', jobId: `cast:${d.id}/p1`, file: 'profile/edited.md', serverPid: DEAD, pid: DEAD, error: null } });
+  const journal = (state, extra = {}) => fs.writeFileSync(path.join(dir, 'profile', 'p1.journal.json'), `${JSON.stringify({ v: 1, jobId: `cast:${d.id}/p1`, draftId: d.id, pid: DEAD, state, startedAt: new Date().toISOString(), endedAt: new Date().toISOString(), ...extra })}\n`);
+  journal('done', { file: 'profile/draft-1.md', provider: 'claude', model: 'fake' });
+  const bytes = fs.readFileSync(path.join(dir, 'draft.json'));
+  const profiles0 = listing(PROFILES);
+  for (const args of [['commit', '--draft', dir, '--hero', 'i001'], ['discard', '--draft', dir]]) {
+    const { code, stderr } = await runCli(SCRIPT, args, { env: env() });
+    assert.equal(code, 1, `${args[0]}: ${stderr}`);
+    assert.match(stderr, /has not recorded it yet/, `${args[0]} says why`);
+    assert.deepEqual(fs.readFileSync(path.join(dir, 'draft.json')), bytes, `${args[0]}: draft.json untouched`);
+  }
+  assert.deepEqual(listing(PROFILES), profiles0, 'the replaced edit was not saved as the profile');
+
+  // A record that cannot be read says nothing about whether the job still drafts: refused too.
+  fs.writeFileSync(path.join(dir, 'profile', 'p1.journal.json'), '{"state":"do');
+  for (const args of [['commit', '--draft', dir, '--hero', 'i001'], ['discard', '--draft', dir]]) {
+    const { code, stderr } = await runCli(SCRIPT, args, { env: env() });
+    assert.equal(code, 1, `${args[0]}: ${stderr}`);
+    assert.match(stderr, /cannot be read/, `${args[0]} says why`);
+    assert.deepEqual(fs.readFileSync(path.join(dir, 'draft.json')), bytes, `${args[0]}: draft.json untouched`);
+  }
+
+  // The job stopped on an error instead: there is no answer to apply, and the edit IS the profile.
+  journal('failed', { error: 'claude refused to answer' });
+  const { code, stderr } = await runCli(SCRIPT, ['commit', '--draft', dir, '--hero', 'i001'], { env: env() });
+  assert.equal(code, 0, stderr);
+  assert.match(fs.readFileSync(path.join(PROFILES, 'una.md'), 'utf8'), /The edit the redraft replaced/);
+});
+
 test('an option this CLI does not read (`--hero=i002`, a stray word) → exit 1, nothing written — the stored selection is never saved in its place', P, async () => {
   const { dir } = await seededDraft('Opt', 2);
   const bytes = fs.readFileSync(path.join(dir, 'draft.json'));

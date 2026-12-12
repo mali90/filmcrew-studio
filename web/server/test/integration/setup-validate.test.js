@@ -32,7 +32,7 @@ fs.mkdirSync(envRoot, { recursive: true });
 const envFile = path.join(envRoot, '.env');
 fs.writeFileSync(envFile, 'FAL_KEY=sk-stored-key\n');
 
-const app = await buildApp({ root: HOST_ROOT, runsDir, outDir, childEnv: { ...process.env }, envRoot });
+const app = await buildApp({ root: HOST_ROOT, castStudioDir: path.join(tmpRoot, 'studio'), runsDir, outDir, childEnv: { ...process.env }, envRoot });
 test.after(async () => { await app.close(); await fal.close(); await sg.close(); fs.rmSync(tmpRoot, { recursive: true, force: true }); });
 
 const post = (url, payload) => app.inject({ method: 'POST', url, payload });
@@ -68,6 +68,7 @@ const dotenvEnvRoot = path.join(dotenvRoot, 'envroot');
 fs.mkdirSync(dotenvEnvRoot, { recursive: true });
 const dotenvApp = await buildApp({
   root: HOST_ROOT,
+  castStudioDir: path.join(dotenvRoot, 'studio'), // isolated: cast recovery writes at boot
   runsDir: path.join(dotenvRoot, 'runs'),
   outDir: path.join(dotenvRoot, 'out'),
   childEnv: { PATH: process.env.PATH, HOME: process.env.HOME },
@@ -122,6 +123,7 @@ fs.mkdirSync(gateEnvRoot, { recursive: true });
 fs.copyFileSync(path.join(HOST_ROOT, '.env.example'), path.join(gateEnvRoot, '.env.example'));
 const gateApp = await buildApp({
   root: HOST_ROOT,
+  castStudioDir: path.join(gateRoot, 'studio'), // isolated: cast recovery writes at boot
   runsDir: path.join(gateRoot, 'runs'),
   outDir: path.join(gateRoot, 'out'),
   // every key the demo pins into its children, and nothing on disk
@@ -155,6 +157,7 @@ test('the effective defaults still read the child\'s way — childEnv ahead of t
   fs.writeFileSync(path.join(gateEnvRoot, '.env'), 'LLM_PROVIDER=claude\nLLM_TRANSPORT=cli\nFAL_KEY=sk-x\nKLING_ASPECT=9:16\n');
   const pinnedApp = await buildApp({
     root: HOST_ROOT,
+    castStudioDir: path.join(gateRoot, 'studio'), // isolated: cast recovery writes at boot
     runsDir: path.join(gateRoot, 'runs'),
     outDir: path.join(gateRoot, 'out'),
     childEnv: { PATH: process.env.PATH, HOME: process.env.HOME, KLING_ASPECT: '16:9' },

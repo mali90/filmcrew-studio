@@ -203,6 +203,7 @@ test('the bundled sample environment loads from the repo environments/ dir (Home
   const sampleRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'kva-env-sample-'));
   const real = await buildApp({
     root: HOST_ROOT,
+    castStudioDir: path.join(sampleRoot, 'studio'), // isolated: cast recovery writes at boot
     runsDir: path.join(sampleRoot, 'runs'),
     outDir: path.join(sampleRoot, 'out'),
     environmentsDir: path.join(HOST_ROOT, 'environments'), // the committed, shipped dir
@@ -268,6 +269,7 @@ test('childEnv always pins ENVIRONMENTS_DIR so the API and engine children agree
   const defRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'kva-env-default-'));
   const def = await buildApp({
     root: HOST_ROOT,
+    castStudioDir: path.join(defRoot, 'studio'), // isolated: cast recovery writes at boot
     runsDir: path.join(defRoot, 'runs'),
     outDir: path.join(defRoot, 'out'),
     envRoot: defRoot, // no .env in here — a developer's real repo .env must not steer this test
@@ -321,6 +323,7 @@ test('buildApp honors a process-env ENVIRONMENTS_DIR when no explicit param over
   try {
     const viaEnv = await buildApp({
       root: HOST_ROOT,
+      castStudioDir: path.join(envDir, 'studio'), // isolated: cast recovery writes at boot
       runsDir: path.join(envDir, 'runs'),
       outDir: path.join(envDir, 'out'),
       childEnv: { PATH: process.env.PATH, HOME: process.env.HOME },
@@ -343,6 +346,7 @@ test('buildApp honors ENVIRONMENTS_DIR from the project .env when neither param 
   fs.writeFileSync(path.join(envRoot, '.env'), `ENVIRONMENTS_DIR=${target}\n`);
   const viaFile = await buildApp({
     root: HOST_ROOT,
+    castStudioDir: path.join(envRoot, 'studio'), // isolated: cast recovery writes at boot
     runsDir: path.join(envRoot, 'runs'),
     outDir: path.join(envRoot, 'out'),
     envRoot,
@@ -365,6 +369,7 @@ test('buildApp reads a quoted/commented ENVIRONMENTS_DIR from .env with dotenv s
   fs.writeFileSync(path.join(envRoot, '.env'), `ENVIRONMENTS_DIR="${target}" # reusable settings\n`);
   const viaFile = await buildApp({
     root: HOST_ROOT,
+    castStudioDir: path.join(envRoot, 'studio'), // isolated: cast recovery writes at boot
     runsDir: path.join(envRoot, 'runs'),
     outDir: path.join(envRoot, 'out'),
     envRoot,
@@ -386,6 +391,7 @@ test('buildApp cuts an unspaced dotenv comment from the .env ENVIRONMENTS_DIR va
   fs.writeFileSync(path.join(envRoot, '.env'), 'ENVIRONMENTS_DIR=./worlds#local\n');
   const viaFile = await buildApp({
     root: HOST_ROOT,
+    castStudioDir: path.join(envRoot, 'studio'), // isolated: cast recovery writes at boot
     runsDir: path.join(envRoot, 'runs'),
     outDir: path.join(envRoot, 'out'),
     envRoot,
@@ -406,6 +412,7 @@ test('buildApp honors the LAST .env ENVIRONMENTS_DIR assignment, like dotenv', a
   fs.writeFileSync(path.join(envRoot, '.env'), 'ENVIRONMENTS_DIR=./stale\nENVIRONMENTS_DIR=./current\n');
   const viaFile = await buildApp({
     root: HOST_ROOT,
+    castStudioDir: path.join(envRoot, 'studio'), // isolated: cast recovery writes at boot
     runsDir: path.join(envRoot, 'runs'),
     outDir: path.join(envRoot, 'out'),
     envRoot,
@@ -425,6 +432,7 @@ test('buildApp reads an export-prefixed ENVIRONMENTS_DIR from .env (full dotenv 
   fs.writeFileSync(path.join(envRoot, '.env'), 'export ENVIRONMENTS_DIR=./worlds\n');
   const viaFile = await buildApp({
     root: HOST_ROOT,
+    castStudioDir: path.join(envRoot, 'studio'), // isolated: cast recovery writes at boot
     runsDir: path.join(envRoot, 'runs'),
     outDir: path.join(envRoot, 'out'),
     envRoot,

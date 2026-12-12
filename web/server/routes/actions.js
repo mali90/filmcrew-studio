@@ -5,7 +5,7 @@ import fs from 'node:fs';
 import { isRunId } from '../lib/paths.js';
 
 export function registerActionRoutes(app) {
-  const { svc } = app.ctx;
+  const { svc, castSvc, mgr } = app.ctx;
 
   const guard = (req) => {
     if (!isRunId(req.params.id)) throw Object.assign(new Error('no such run'), { statusCode: 404, hint: 'check the library' });
@@ -66,6 +66,28 @@ export function registerActionRoutes(app) {
   app.post('/api/runs/:id/cancel', async (req) => {
     guard(req);
     return { cancelled: svc.cancel(req.params.id) };
+  });
+
+  // Cancel ONE queued or running job by its queue id (j<N>) or its exact run id, as the queue strip
+  // lists it — for work that is not a run too: a voice mint (`voice-<name>`), whose cancel the
+  // run-scoped route above has always 404'd, and a cast job (`cast:<draft>/<batch>`), whose cancel
+  // the cast service records in its draft (it takes the draft's lock first; a held lock is a 409
+  // and cancels nothing). Only a job the manager holds right now is found: anything else is a 404.
+  // Any other job is cancelled by its own queue id, so a run's sibling jobs are never touched; the
+  // run service records it from the manager's own 'error' event, exactly as for a run cancel.
+  app.post('/api/queue/:queueId/cancel', async (req) => {
+    const body = req.body;
+    if (body != null && (typeof body !== 'object' || Array.isArray(body) || Object.keys(body).length)) {
+      throw Object.assign(new Error('a cancel takes no body'), { statusCode: 400, hint: 'POST it empty — nothing was cancelled' });
+    }
+    const want = String(req.params.queueId ?? '');
+    const q = mgr.snapshot();
+    const jobs = [...q.active, ...q.queued];
+    const job = jobs.find((j) => j.id === want) ?? jobs.find((j) => j.runId === want);
+    if (!job) throw Object.assign(new Error('no such job in the queue'), { statusCode: 404, hint: 'it may have finished already — the queue lists only work that is waiting or running' });
+    if (castSvc.owns(job.runId)) return { ...(await castSvc.cancelJob(job.runId)), jobId: job.id, runId: job.runId };
+    // THIS job, by its queue id alone: a queued run named like that id must not be taken instead.
+    return { cancelled: mgr.cancel(job.id, { exactId: true }), jobId: job.id, runId: job.runId };
   });
 
   // Clear a persisted lastError so a run with healthy artifacts returns to its disk-derived state

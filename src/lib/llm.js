@@ -525,10 +525,31 @@ async function callApi(provider, { model, system, prompt, temperature, maxTokens
   return readApiCompletion(provider, data, { maxTokens: budget, probe });
 }
 
+/** The provider CLIs (or ssh) this process has running, until each one exits — see stopCliChildren. */
+const liveCli = new Set();
+
+/**
+ * Stop every provider CLI this process has running, and wait for each to exit (SIGTERM, then SIGKILL
+ * after `graceMs`) — for a command that is itself being stopped (a cancelled job): a provider process
+ * left behind keeps working, and may keep billing, with nobody left to read its answer.
+ * @param {{graceMs?:number}} [o]
+ * @returns {Promise<void>}
+ */
+export function stopCliChildren({ graceMs = 5000 } = {}) {
+  return Promise.all([...liveCli].map((child) => new Promise((resolve) => {
+    if (child.exitCode !== null || child.signalCode !== null) return resolve();
+    const hard = setTimeout(() => { try { child.kill('SIGKILL'); } catch { /* gone */ } }, graceMs);
+    child.once('close', () => { clearTimeout(hard); resolve(); });
+    try { child.kill('SIGTERM'); } catch { clearTimeout(hard); resolve(); }
+  }))).then(() => {});
+}
+
 /** Run a child process, piping `input` to stdin, resolving with stdout. */
 function run(cmd, args, { env, input } = {}) {
   return new Promise((resolve, reject) => {
     const child = spawn(cmd, args, { env, stdio: ['pipe', 'pipe', 'pipe'] });
+    liveCli.add(child);
+    child.once('close', () => liveCli.delete(child));
     let stdout = '';
     let stderr = '';
     child.stdout.on('data', (d) => (stdout += d));

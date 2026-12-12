@@ -381,7 +381,8 @@ function finish(r) {
   printJson({
     ok: r.ok, draftId: r.draftId, batchId: r.batchId, state: r.state,
     images: r.images.map((x) => ({
-      imageId: x.imageId, status: x.status, file: x.file, requestId: x.requestId, estUsd: x.estUsd, billedUsd: x.billedUsd, error: x.error,
+      imageId: x.imageId, status: x.status, file: x.file, requestId: x.requestId, statusUrl: x.statusUrl, responseUrl: x.responseUrl,
+      submits: x.submits, estUsd: x.estUsd, billedUsd: x.billedUsd, error: x.error,
     })),
     submits: r.submits, estUsd: r.estUsd, billedUsd: r.billedUsd, journal: r.journal,
     ...(r.journalError ? { journalError: r.journalError } : {}),

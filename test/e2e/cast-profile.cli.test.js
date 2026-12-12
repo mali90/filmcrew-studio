@@ -198,6 +198,248 @@ test('a name the save would refuse (reserved, or a character that already exists
   } finally { fs.rmSync(path.join(TMP, 'profiles', 'taken.md'), { force: true }); }
 });
 
+// ── server-driven mode (leg A2-1): `--draft <dir> --server --job p<N>` ──────
+// The web server drafts a profile through this same CLI, but it cannot let the CLI hold the draft's
+// writer lock for the length of an LLM call: every studio write on that draft (a PATCH, a selection,
+// a batch) would answer 409 until the LLM came back. So `--server` mirrors `cast-images --batch`: no
+// lock, never draft.json, only a NEW profile/draft-N.md — and the job's own journal,
+// profile/p<N>.journal.json, claimed (with this worker's pid) before the LLM call, after checking that
+// draft.json still asks for that job, and ended with the file it wrote. The server refuses commit and
+// discard while the profile job is pending instead. Every pre-LLM refusal still runs in this mode, and
+// the standalone run is unchanged (it still waits its turn on the lock, and keeps no journal).
+const lockDir = (draftDir) => path.join(draftDir, '.writer.lock');
+const journalOf = (draftDir, job = 'p1') => {
+  const f = path.join(draftDir, 'profile', `${job}.journal.json`);
+  return fs.existsSync(f) ? JSON.parse(fs.readFileSync(f, 'utf8')) : null;
+};
+/** draft.json asking for web profile job `job` (as the server records it before it queues the job). */
+async function askFor(draft, draftDir, job = 'p1', state = 'queued') {
+  const n = Number(job.slice(1));
+  await cd.writeDraft(draftDir, { ...draft, seq: { ...draft.seq, profile: n }, profile: { ...draft.profile, state, jobId: `cast:${draft.id}/${job}`, serverPid: process.pid, error: null } });
+  return cd.readDraft(draftDir);
+}
+/** A writer lock held by a LIVE process (this test's own pid), as a terminal command leaves it. */
+function holdLock(draftDir, command = 'cast-images') {
+  fs.mkdirSync(lockDir(draftDir));
+  fs.writeFileSync(path.join(lockDir(draftDir), 'owner.json'), `${JSON.stringify({ pid: process.pid, startedAt: new Date().toISOString(), command })}\n`);
+  return fs.readFileSync(path.join(lockDir(draftDir), 'owner.json'));
+}
+
+test('A2-1 (a): STANDALONE, while another command holds the writer lock → exit 1 with the lock\'s own message, ZERO LLM calls', P, async () => {
+  const { draftDir } = await newDraft();
+  holdLock(draftDir);
+  try {
+    const dump = path.join(TMP, 'dump-a21-locked');
+    const { code, stderr } = await runCli(SCRIPT, ['--draft', draftDir], { env: llmEnv(dump) });
+    assert.equal(code, 1);
+    assert.match(stderr, /already working on draft/, 'the lock\'s own refusal, not a generic failure');
+    assert.deepEqual(dumped(dump), [], 'ZERO LLM calls');
+    assert.deepEqual(profileDrafts(draftDir), []);
+  } finally { fs.rmSync(lockDir(draftDir), { recursive: true, force: true }); }
+});
+
+test('A2-1 (b): --server with the lock held → exit 0, writes profile/draft-1.md, the unchanged tail and the job\'s journal; the lock and draft.json are untouched', P, async () => {
+  const { draft: d0, draftDir } = await newDraft();
+  const draft = await askFor(d0, draftDir);
+  const owner = holdLock(draftDir, 'the web studio');
+  const draftBytes = fs.readFileSync(path.join(draftDir, 'draft.json'));
+  try {
+    const dump = path.join(TMP, 'dump-a21-server');
+    const { code, stdout, stderr } = await runCli(SCRIPT, ['--draft', draftDir, '--server', '--job', 'p1'], { env: llmEnv(dump) });
+    assert.equal(code, 0, stderr);
+    const tail = jsonTail(stdout);
+    assert.deepEqual(Object.keys(tail).sort(), [...TAIL_KEYS].sort(), 'exactly the A.3 tail — the server reads it on exit 0');
+    assert.equal(tail.ok, true);
+    assert.equal(tail.draftId, draft.id);
+    assert.equal(tail.file, 'profile/draft-1.md', 'draft-relative, as the server records it');
+    assert.ok(fs.existsSync(path.join(draftDir, 'profile', 'draft-1.md')));
+    assert.equal(dumped(dump).length, 1, 'exactly one LLM call');
+    assert.ok(fs.existsSync(lockDir(draftDir)), 'the lock is not taken, broken or removed');
+    assert.deepEqual(fs.readFileSync(path.join(lockDir(draftDir), 'owner.json')), owner, 'the holder is unchanged');
+    assert.deepEqual(fs.readFileSync(path.join(draftDir, 'draft.json')), draftBytes, 'draft.json is the server\'s alone');
+    assert.ok(protocolLines(stderr).some((l) => LINE.profile.test(l) && l.endsWith(draft.id)), 'the ▶ Cast profile line still prints');
+    const j = journalOf(draftDir);
+    assert.equal(j.state, 'done', 'the job\'s journal is ended');
+    assert.equal(j.jobId, `cast:${draft.id}/p1`);
+    assert.equal(j.file, 'profile/draft-1.md', 'naming the file THIS job wrote');
+    assert.ok(Number.isInteger(j.pid) && j.pid !== process.pid, 'the worker\'s own pid');
+    assert.equal(j.provider, 'claude');
+    assert.ok(j.startedAt && j.endedAt);
+  } finally { fs.rmSync(lockDir(draftDir), { recursive: true, force: true }); }
+});
+
+test('A2-1 (c): --server keeps every pre-LLM refusal — discarded, committed, committing, nameless, an extend draft, a linked profile folder → exit 1, ZERO LLM calls', P, async () => {
+  const cases = [];
+  for (const status of ['discarded', 'committed', 'committing']) {
+    const { draft, draftDir } = await newDraft();
+    await cd.writeDraft(draftDir, { ...draft, status });
+    cases.push({ what: status, draftDir, match: new RegExp(`is ${status}`) });
+  }
+  cases.push({ what: 'no name', draftDir: (await newDraft({ name: '' })).draftDir, match: /by name/ });
+  const ext = await cd.createDraft(STUDIO, {
+    kind: 'extend', brief: { name: 'Ann', description: '', look: '', style: null },
+    target: { slug: 'ann', name: 'Ann', heroRef: 'ann-01.png', existingRefs: ['ann-01.png'] },
+    model: 'gpt-image-2.6-sunburst@fal', now: new Date().toISOString(),
+  });
+  cases.push({ what: 'extend', draftDir: ext.draftDir, match: /never changes/ });
+  const linked = (await newDraft()).draftDir;
+  const outside = path.join(TMP, 'outside-profile-server');
+  fs.mkdirSync(outside, { recursive: true });
+  fs.rmSync(path.join(linked, 'profile'), { recursive: true, force: true });
+  fs.symlinkSync(outside, path.join(linked, 'profile'));
+  cases.push({ what: 'linked profile folder', draftDir: linked, match: /links elsewhere/ });
+
+  for (const c of cases) {
+    const bytes = fs.readFileSync(path.join(c.draftDir, 'draft.json'));
+    const dump = path.join(TMP, `dump-a21-refuse-${c.what.replace(/\W+/g, '-')}`);
+    const { code, stderr } = await runCli(SCRIPT, ['--draft', c.draftDir, '--server', '--job', 'p1'], { env: llmEnv(dump) });
+    assert.equal(code, 1, c.what);
+    assert.match(stderr, c.match, c.what);
+    assert.deepEqual(dumped(dump), [], `${c.what}: ZERO LLM calls`);
+    assert.deepEqual(fs.readFileSync(path.join(c.draftDir, 'draft.json')), bytes, `${c.what}: draft.json untouched`);
+    if (c.what !== 'linked profile folder') assert.equal(journalOf(c.draftDir), null, `${c.what}: the job was never claimed`);
+  }
+  assert.deepEqual(fs.readdirSync(outside), [], 'nothing written through the link');
+});
+
+test('A2-1 (d): --server takes no value — `--server foo` and `--server=x` → exit 1 BEFORE the LLM is called', P, async () => {
+  const { draft, draftDir } = await newDraft();
+  await askFor(draft, draftDir);
+  const dump = path.join(TMP, 'dump-a21-value');
+  for (const args of [['--draft', draftDir, '--server', 'foo', '--job', 'p1'], ['--server', 'yes', '--draft', draftDir, '--job', 'p1']]) {
+    const { code, stderr } = await runCli(SCRIPT, args, { env: llmEnv(dump) });
+    assert.equal(code, 1, args.join(' '));
+    assert.match(stderr, /--server takes no value/, `${args.join(' ')}: refused for its VALUE, not as an unknown flag`);
+  }
+  const eq = await runCli(SCRIPT, ['--draft', draftDir, '--server=x', '--job', 'p1'], { env: llmEnv(dump) });
+  assert.equal(eq.code, 1);
+  assert.match(eq.stderr, /unknown option --server=x|--server takes no value/);
+  assert.deepEqual(dumped(dump), [], 'ZERO LLM calls');
+  assert.deepEqual(profileDrafts(draftDir), []);
+  // the control: the same flag WITHOUT a value is accepted, so the refusals above were about the value
+  const ok = await runCli(SCRIPT, ['--draft', draftDir, '--server', '--job', 'p1'], { env: llmEnv(path.join(TMP, 'dump-a21-value-ok')) });
+  assert.equal(ok.code, 0, ok.stderr);
+});
+
+// A web profile job holds no lock while it calls the LLM; a standalone run holds the lock — so it is
+// the standalone run that must look: while the web job may still write its answer (its worker alive,
+// or still in a live server's queue), a second paid answer from here would race it.
+test('A2-1 (h): STANDALONE while a web profile job is pending (queued in a live server, or its worker alive) → exit 1, ZERO LLM calls; once that job is over it runs', P, async () => {
+  const { draft, draftDir } = await newDraft();
+  const dump = path.join(TMP, 'dump-a21-race');
+  // queued in a live server's queue (this test process stands in for the server)
+  await askFor(draft, draftDir, 'p1', 'queued');
+  let r = await runCli(SCRIPT, ['--draft', draftDir], { env: llmEnv(dump) });
+  assert.equal(r.code, 1, r.stderr);
+  assert.match(r.stderr, /profile draft is still being written for this draft in the web app/);
+  // the server is gone, but its worker claimed the job and is alive (this process again)
+  const d2 = await cd.readDraft(draftDir);
+  await cd.writeDraft(draftDir, { ...d2, profile: { ...d2.profile, state: 'running', serverPid: 2 ** 22 + 12345 } });
+  fs.writeFileSync(path.join(draftDir, 'profile', 'p1.journal.json'), JSON.stringify({ v: 1, jobId: `cast:${draft.id}/p1`, pid: process.pid, state: 'running' }));
+  r = await runCli(SCRIPT, ['--draft', draftDir], { env: llmEnv(dump) });
+  assert.equal(r.code, 1, r.stderr);
+  assert.match(r.stderr, /still being written/);
+  assert.deepEqual(dumped(dump), [], 'ZERO LLM calls');
+  assert.deepEqual(profileDrafts(draftDir), []);
+  // that job stopped on an error: nothing is pending, so a standalone draft runs
+  fs.writeFileSync(path.join(draftDir, 'profile', 'p1.journal.json'), JSON.stringify({ v: 1, jobId: `cast:${draft.id}/p1`, pid: 2 ** 22 + 12345, state: 'failed', error: 'refused' }));
+  r = await runCli(SCRIPT, ['--draft', draftDir], { env: llmEnv(dump) });
+  assert.equal(r.code, 0, r.stderr);
+  assert.equal(dumped(dump).length, 1);
+});
+
+// With LLM_TRANSPORT=cli the LLM call is a provider CLI this process spawns. A cancel (SIGTERM from the
+// web app's queue) must stop THAT too, and this process must exit only once it has: otherwise the
+// queue starts the next LLM job while the cancelled one is still working — and maybe billing — with
+// nobody left to record its answer.
+test('A2-1 (i): SIGTERM while the provider CLI is running → that CLI is stopped too, BEFORE cast-profile exits', P, async () => {
+  const { spawn } = await import('node:child_process');
+  const { draft, draftDir } = await newDraft();
+  await askFor(draft, draftDir);
+  const pidFile = path.join(TMP, 'provider-cli.pid');
+  const provider = path.join(TMP, 'slow-provider-cli.mjs');
+  fs.writeFileSync(provider, `#!/usr/bin/env node\nimport fs from 'node:fs';\nfs.writeFileSync(${JSON.stringify(pidFile)}, String(process.pid));\nsetTimeout(() => {}, 60000);\n`);
+  fs.chmodSync(provider, 0o755);
+  const child = spawn(process.execPath, [path.join(ROOT, SCRIPT), '--draft', draftDir, '--server', '--job', 'p1'], {
+    cwd: ROOT, stdio: ['ignore', 'pipe', 'pipe'],
+    env: { ...process.env, DOTENV_CONFIG_PATH: '/nonexistent/.env.for.tests', LOG_LEVEL: 'error', ANTHROPIC_API_KEY: '', LLM_API_KEY: '', ...llmEnv(path.join(TMP, 'dump-a21-sigterm'), { LLM_CLI_BIN: provider }) },
+  });
+  const exited = new Promise((resolve) => child.on('close', resolve));
+  const t0 = Date.now();
+  while (!fs.existsSync(pidFile) && Date.now() - t0 < 15000) await new Promise((r) => setTimeout(r, 25));
+  assert.ok(fs.existsSync(pidFile), 'the provider CLI started');
+  const providerPid = Number(fs.readFileSync(pidFile, 'utf8'));
+  const alive = (pid) => { try { process.kill(pid, 0); return true; } catch (e) { return e.code === 'EPERM'; } };
+  try {
+    assert.ok(alive(providerPid));
+    child.kill('SIGTERM');
+    await exited;
+    assert.ok(!alive(providerPid), 'the provider CLI was stopped before cast-profile exited');
+    assert.deepEqual(profileDrafts(draftDir), [], 'no answer was written');
+    assert.equal(journalOf(draftDir).state, 'running', 'its journal says it never finished — the server reports "may have been called"');
+  } finally { if (alive(providerPid)) process.kill(providerPid, 'SIGKILL'); }
+});
+
+test('A2-1 (e): the job flag — --server without --job, a malformed job, or --job without --server → exit 1, ZERO LLM calls, nothing claimed', P, async () => {
+  const { draft, draftDir } = await newDraft();
+  await askFor(draft, draftDir);
+  const dump = path.join(TMP, 'dump-a21-job');
+  for (const [args, said] of [
+    [['--draft', draftDir, '--server'], /--server needs --job/],
+    [['--draft', draftDir, '--server', '--job', 'x1'], /--server needs --job/],
+    [['--draft', draftDir, '--server', '--job', 'p'], /--server needs --job/],
+    [['--draft', draftDir, '--server', '--job'], /--server needs --job/],
+    [['--draft', draftDir, '--job', 'p1'], /--job is only for --server/],
+  ]) {
+    const { code, stderr } = await runCli(SCRIPT, args, { env: llmEnv(dump) });
+    assert.equal(code, 1, args.join(' '));
+    assert.match(stderr, said, args.join(' '));
+  }
+  assert.deepEqual(dumped(dump), [], 'ZERO LLM calls');
+  assert.equal(journalOf(draftDir), null);
+  assert.deepEqual(profileDrafts(draftDir), []);
+});
+
+// runBatch's rule for a profile: the child runs only the job draft.json still asks for (one the server
+// ended, cancelled or replaced meanwhile buys no LLM call), and a job runs once (its journal exists).
+test('A2-1 (f): --server runs only the job draft.json asks for, and only once — another job, an ended one, or one already claimed → exit 1, ZERO LLM calls', P, async () => {
+  const dump = path.join(TMP, 'dump-a21-claim');
+  const { draft: a, draftDir: aDir } = await newDraft();
+  await askFor(a, aDir, 'p2'); // draft.json asks for p2, not p1
+  const { draft: b, draftDir: bDir } = await newDraft();
+  await askFor(b, bDir, 'p1', 'failed'); // p1 has ended (the server settled it)
+  const { draft: c, draftDir: cDir } = await newDraft();
+  await askFor(c, cDir, 'p1');
+  fs.writeFileSync(path.join(cDir, 'profile', 'p1.journal.json'), `${JSON.stringify({ v: 1, jobId: `cast:${c.id}/p1`, pid: 1, state: 'done', file: 'profile/draft-9.md' })}\n`);
+  const claimed = fs.readFileSync(path.join(cDir, 'profile', 'p1.journal.json'));
+  for (const [dir, said] of [[aDir, /no longer asks for profile job p1/], [bDir, /no longer asks for profile job p1/], [cDir, /already run/]]) {
+    const { code, stderr } = await runCli(SCRIPT, ['--draft', dir, '--server', '--job', 'p1'], { env: llmEnv(dump) });
+    assert.equal(code, 1, stderr);
+    assert.match(stderr, said);
+    assert.match(stderr, /LLM was not called/);
+    assert.deepEqual(profileDrafts(dir), [], 'no profile written');
+  }
+  assert.equal(journalOf(aDir), null, 'an unlisted job is never claimed');
+  assert.equal(journalOf(bDir), null);
+  assert.deepEqual(fs.readFileSync(path.join(cDir, 'profile', 'p1.journal.json')), claimed, 'a claimed job\'s journal is never replaced');
+  assert.deepEqual(dumped(dump), [], 'ZERO LLM calls');
+});
+
+test('A2-1 (g): an LLM that answers nothing ends the claimed job `failed` in its journal, with the reason — no profile written', P, async () => {
+  const { draft, draftDir } = await newDraft();
+  await askFor(draft, draftDir);
+  const dump = path.join(TMP, 'dump-a21-empty');
+  const { code, stderr } = await runCli(SCRIPT, ['--draft', draftDir, '--server', '--job', 'p1'], { env: llmEnv(dump, { FAKE_LLM_PROFILE: 'empty' }) });
+  assert.equal(code, 1, stderr);
+  assert.equal(dumped(dump).length, 1, 'the LLM was called');
+  const j = journalOf(draftDir);
+  assert.equal(j.state, 'failed');
+  assert.match(j.error, /empty profile/);
+  assert.equal(j.reason, 'empty');
+  assert.ok(j.endedAt);
+  assert.deepEqual(profileDrafts(draftDir), []);
+});
+
 test('a profile folder that links out of the draft → exit 1 BEFORE the LLM is called, and nothing is written through the link', P, async () => {
   const { draftDir } = await newDraft();
   const outside = path.join(TMP, 'outside-profile');

@@ -13,6 +13,7 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { buildApp } from '../app.js';
 import { SEAM_DEMO_RUN_ID, seedSeamDemoRun } from './seed-demo-run.js';
+import { imageOptsPatch, isImageSubmit, isRenderSubmit } from './demo-submits.js';
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const ROOT = path.resolve(HERE, '../../..');
@@ -93,7 +94,9 @@ const app = await buildApp({
   outDir: OUT_DIR,
   envRoot,
   // the demo's cast workspace is isolated too — creating characters, uploading refs and
-  // re-keying voices must never write into the real repo's profiles/, elements/ or voices/
+  // re-keying voices must never write into the real repo's profiles/, elements/ or voices/. The cast
+  // creator's studio (drafts, generated images, character files) follows elementsRoot by buildApp's
+  // default, so it lands in runs-demo/ too; it is deliberately not passed here.
   profilesDir: path.join(ROOT, 'runs-demo', 'cast', 'profiles'),
   environmentsDir: path.join(ROOT, 'runs-demo', 'cast', 'environments'),
   elementsRoot: path.join(ROOT, 'runs-demo', 'cast', 'elements'),
@@ -118,11 +121,11 @@ app.get('/__demo/health', async () => ({ demo: true, fal: fal.baseUrl, segmind: 
 // How many RENDER submits each mock has taken. e2e reads it either side of the surfaces that are
 // supposed to cost nothing — a previewed prompt, an edited one, a re-render dialog that was
 // cancelled, a reopen — because "no spend" is a claim about what left the process, and only the
-// provider's own end can settle it. Voice minting and the storage handshake are not renders and do
-// not count; a probe is (it bills like a short render).
-// One predicate, two readers below — the count and the last body — so "how many renders left the
-// process" and "what was in the last one" can never disagree about what counts as a render submit.
-const isRenderSubmit = (r) => r.method === 'POST' && (/(submit|probe)$/.test(r.path) || r.path.startsWith('/v2/'));
+// provider's own end can settle it. Voice minting, the storage handshake and cast images are not
+// renders and do not count; a probe is (it bills like a short render).
+// One predicate (dev/demo-submits.js), two readers below — the count and the last body — so "how
+// many renders left the process" and "what was in the last one" can never disagree about what counts
+// as a render submit.
 const renderSubmits = (requests) => requests.filter(isRenderSubmit).length;
 app.get('/__demo/submits', async () => ({ fal: renderSubmits(fal.requests), segmind: renderSubmits(segmind.requests) }));
 // The last render request body each mock received, parsed. A count proves a render happened; only
@@ -137,6 +140,21 @@ const lastSubmit = (requests) => {
   try { return JSON.parse(last.body); } catch { return null; }
 };
 app.get('/__demo/last-submit', async () => ({ fal: lastSubmit(fal.requests), segmind: lastSubmit(segmind.requests) }));
+// The cast creator's spend, counted apart from renders: how many image submits each mock has taken,
+// 429'd ones included (a POST is what a provider would bill). A GET, for the reason above.
+app.get('/__demo/image-submits', async () => ({
+  fal: fal.requests.filter(isImageSubmit).length,
+  segmind: segmind.requests.filter(isImageSubmit).length,
+}));
+// The image failure modes (refusals, stalls, 429s, the result's shape), armed like /__demo/fal-opts but
+// limited to image knobs, so a cast spec can never flip a render failure mode by accident. The whole
+// body is checked before either mock is touched: a bad key is a 400 and changes nothing.
+app.post('/__demo/image-opts', async (req) => {
+  const patch = imageOptsPatch(req.body);
+  Object.assign(fal.opts, patch.fal);
+  Object.assign(segmind.opts, patch.segmind);
+  return { fal: fal.opts, segmind: segmind.opts };
+});
 
 // Both mocks must go down with the app: a leaked listener wedges the next `npm run demo`.
 process.on('SIGINT', async () => { await app.close(); await fal.close(); await segmind.close(); process.exit(0); });

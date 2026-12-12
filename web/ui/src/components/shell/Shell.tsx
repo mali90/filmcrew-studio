@@ -24,7 +24,9 @@ function HealthDot() {
 function NowRenderingPill() {
   const { active } = useGlobalEvents();
   const navigate = useNavigate();
-  const job = active.find((j) => j.lane === 'spend') ?? active[0];
+  // Only a RUN has a page to open: a cast creator job (`cast:<draft>/<job>`) is not one.
+  const runs = active.filter((j) => !j.runId.startsWith('cast:'));
+  const job = runs.find((j) => j.lane === 'spend') ?? runs[0];
   if (!job || job.runId.startsWith('voice-')) return null;
   return (
     <button
