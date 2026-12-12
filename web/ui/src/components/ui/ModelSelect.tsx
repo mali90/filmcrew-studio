@@ -28,7 +28,12 @@ export function ModelSelect({ provider, value, onChange, id = 'llm-model', label
   const live = data?.live ?? [];
   const curatedIds = new Set(options.map((o) => o.id));
   const liveIds = new Set(live.map((m) => m.id));
-  const known = (v: string) => v === '' || curatedIds.has(v) || liveIds.has(v);
+  const def = data?.default ?? '';
+  // A saved id equal to today's default (the CLI wizard's Enter, a hand-edited .env) is a pin, not the
+  // sentinel: a later release that moves the default leaves it behind. The catalog does not list the
+  // default among its options, so it gets its own option — else the select would read "Provider default".
+  const pinnedDefault = value !== '' && value === def && !curatedIds.has(value);
+  const known = (v: string) => v === '' || v === def || curatedIds.has(v) || liveIds.has(v);
 
   // provider changed → back to the list; a value the list can't represent → open in Custom
   useEffect(() => { setCustom(false); setShowAll(false); }, [provider]);
@@ -49,7 +54,8 @@ export function ModelSelect({ provider, value, onChange, id = 'llm-model', label
     if (custom) return 'Enter any model id your provider accepts.';
     if (value === '') return `Uses ${providerLabel}'s current default${data?.default ? ` — ${data.default}` : ''}. Not pinned.`;
     const hint = options.find((o) => o.id === value)?.hint;
-    if (hint) return `${hint[0].toUpperCase()}${hint.slice(1)} than the default.`;
+    if (hint) return `${hint[0].toUpperCase()}${hint.slice(1)}. Pinned — won't follow future default changes.`;
+    if (value === def) return `${providerLabel}'s current default, saved by id. Pinned — won't follow future default changes.`;
     return '';
   })();
 
@@ -76,6 +82,7 @@ export function ModelSelect({ provider, value, onChange, id = 'llm-model', label
       ) : (
         <select id={id} value={value} disabled={disabled} onChange={(e) => onSelect(e.target.value)} className={selectCls}>
           <option value="">{`Provider default${data?.default && !curatedIds.has(data.default) ? ` — ${data.default}` : ''}`}</option>
+          {pinnedDefault && <option value={value}>{`${value} · current default, pinned`}</option>}
           {options.map((o) => <option key={o.id} value={o.id}>{o.id}{o.hint ? ` · ${o.hint}` : ''}</option>)}
           {shownLive.length > 0 && (
             <optgroup label={`From your ${providerLabel} key`}>

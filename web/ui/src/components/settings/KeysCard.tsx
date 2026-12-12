@@ -13,6 +13,7 @@ import { ModelSelect } from '../ui/ModelSelect';
 import { SegmentedControl } from '../ui/SegmentedControl';
 import { CliInstallPanel } from './CliInstallPanel';
 import { useToast } from '../ui/Toast';
+import { llmKeyCheckNote } from '../../../../shared/planner-models';
 
 export const PROVIDERS = [
   { value: 'claude', label: 'Claude', keyEnv: 'ANTHROPIC_API_KEY' },
@@ -237,6 +238,7 @@ export function KeysCard() {
             onValidate={validateLlm}
             check={llmCheck}
             placeholder={maskedFor(keyEnv)}
+            note={llmKeyCheckNote(PROVIDERS.find((p) => p.value === provider)?.label ?? provider, provider)}
           />
         ) : (
           <CliInstallPanel provider={provider} model={model} />

@@ -132,7 +132,7 @@ export function registerSetupRoutes(app) {
   app.post('/api/setup/validate-llm', async (req) => {
     const { provider, transport = 'api', model, apiKey } = req.body ?? {};
     if (!provider) throw Object.assign(new Error('provider is required'), { statusCode: 400, hint: 'claude | openai | gemini | copilot' });
-    const { pingLlm } = await import(path.join(root, 'src/lib/llm.js'));
+    const { pingLlm, isValidMaxTokens } = await import(path.join(root, 'src/lib/llm.js'));
     const { modelDefault } = await import(path.join(root, 'src/lib/models.js'));
     const { pathWithLocalBin, pathWithNpmGlobal } = await import(path.join(root, 'src/lib/cli-install.js'));
     try {
@@ -145,7 +145,16 @@ export function registerSetupRoutes(app) {
       const cliEnv = transport === 'cli'
         ? { ...app.ctx.childEnv, PATH: pathWithLocalBin(await pathWithNpmGlobal(app.ctx.childEnv.PATH)) }
         : undefined;
-      await pingLlm({ provider, transport, model: model || modelDefault(provider), apiKey, env: cliEnv });
+      // The check spends tokens, so an LLM_MAX_TOKENS the planner will run under is the user's
+      // ceiling here too. It can sit in the child's own environment or in the settings file (.env —
+      // or, on a first run, the .env.example it will be seeded from); the check takes the SMALLEST
+      // USABLE of the two, the CLI wizard's rule, so an unusable value in one place cannot lift the
+      // budget past a usable one in the other. null = none set (not "use the server's own").
+      const caps = [childEnv?.LLM_MAX_TOKENS, storedEnv().values.LLM_MAX_TOKENS]
+        .map((v) => (v === undefined || v === '' ? null : Number(v))).filter(isValidMaxTokens);
+      // retries: 0 — the UI tells the user this click is one short billed request; a re-send after a
+      // gateway's 5xx could be a second one.
+      await pingLlm({ provider, transport, model: model || modelDefault(provider), apiKey, env: cliEnv, maxTokens: caps.length ? Math.min(...caps) : null, retries: 0 });
       return { ok: true };
     } catch (e) {
       return { ok: false, reason: e.message };

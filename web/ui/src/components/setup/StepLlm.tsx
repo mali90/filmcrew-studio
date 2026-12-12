@@ -9,6 +9,7 @@ import { ModelSelect } from '../ui/ModelSelect';
 import { SegmentedControl } from '../ui/SegmentedControl';
 import { CliInstallPanel } from '../settings/CliInstallPanel';
 import { PROVIDERS, type Transport, type WizardAction, type WizardState } from './wizard';
+import { llmKeyCheckNote } from '../../../../shared/planner-models';
 
 export function StepLlm({ state, dispatch }: { state: WizardState; dispatch: Dispatch<WizardAction> }) {
   const isCopilot = state.provider === 'copilot';
@@ -98,6 +99,7 @@ export function StepLlm({ state, dispatch }: { state: WizardState; dispatch: Dis
             onValidate={validate}
             check={state.llmCheck}
             placeholder="paste your key"
+            note={llmKeyCheckNote(providerName, state.provider)}
           />
         </div>
       ) : (

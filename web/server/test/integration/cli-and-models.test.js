@@ -63,18 +63,92 @@ test('cli-status: no param lists all four providers; unknown provider → 400', 
 test('models: copilot has no live API — curated only + cli-only', async () => {
   const m = (await get('/api/setup/models?provider=copilot')).json();
   assert.equal(m.default, '');
-  assert.ok(m.options.some((o) => o.id === 'claude-sonnet-4.5'));
+  assert.ok(m.options.some((o) => o.id === 'claude-sonnet-5.5'));
   assert.equal(m.live, null);
   assert.equal(m.liveError, 'cli-only');
 });
 
 test('models: no key → curated default + options, liveError no-key', async () => {
   const m = (await get('/api/setup/models?provider=claude')).json();
-  assert.equal(m.default, 'claude-opus-4-8');
-  assert.ok(m.options.some((o) => o.id === 'claude-sonnet-5'));
+  assert.equal(m.default, 'claude-opus-5-5');
+  assert.ok(m.options.some((o) => o.id === 'claude-sonnet-5-5'));
   assert.equal(m.live, null);
   assert.equal(m.liveError, 'no-key');
   assert.equal((await get('/api/setup/models?provider=bogus')).statusCode, 400);
+});
+
+test('models: openai and gemini serve the refreshed defaults, never repeated among their own options', async () => {
+  for (const [provider, def, alt] of [['openai', 'gpt-6.2-sol', 'gpt-6.2-astra'], ['gemini', 'gemini-4-neon', 'gemini-3.8-flash']]) {
+    const m = (await get(`/api/setup/models?provider=${provider}`)).json();
+    assert.equal(m.default, def, `${provider} default`);
+    assert.ok(m.options.some((o) => o.id === alt), `${provider} offers ${alt}`);
+    assert.ok(!m.options.some((o) => o.id === def), `${provider}: the default is the picker's sentinel, not an option`);
+    assert.equal(m.liveError, 'no-key'); // the isolated .env has no keys — no live call is made
+  }
+});
+
+test('models: the catalog\'s output budgets are engine-internal — the route serves default + options only', async () => {
+  const m = (await get('/api/setup/models?provider=claude')).json();
+  assert.equal(m.maxTokens, undefined, 'maxTokens does not leak into the picker API');
+  assert.equal(m.probeMaxTokens, undefined, 'probeMaxTokens does not leak into the picker API');
+  for (const o of m.options) assert.deepEqual(Object.keys(o).sort(), ['hint', 'id'], `option ${o.id} carries only id + hint`);
+});
+
+// "Test connection" spends tokens. An LLM_MAX_TOKENS the planner child will run with is the user's
+// ceiling on that call too — read the child's way, from the project's .env. Stubbed fetch: no network.
+test('validate-llm (api transport): the probe asks for no more than the .env\'s LLM_MAX_TOKENS', async () => {
+  const envFile = path.join(envRoot, '.env');
+  const original = fs.readFileSync(envFile, 'utf8');
+  const realFetch = globalThis.fetch;
+  const sent = [];
+  globalThis.fetch = async (url, init) => {
+    sent.push({ host: new URL(String(url)).host, body: JSON.parse(init.body) });
+    return new Response(JSON.stringify({ content: [{ type: 'text', text: 'ok' }], stop_reason: 'end_turn' }), { status: 200, headers: { 'content-type': 'application/json' } });
+  };
+  const probe = async (envText) => {
+    fs.writeFileSync(envFile, envText);
+    const res = await post('/api/setup/validate-llm', { provider: 'claude', transport: 'api', model: 'claude-opus-5-5', apiKey: 'test-key' });
+    assert.deepEqual(res.json(), { ok: true }, res.body);
+    return sent.at(-1).body.max_tokens;
+  };
+  try {
+    assert.equal(await probe('LLM_MAX_TOKENS=64\n'), 64, 'a cap below the probe budget holds');
+    assert.equal(await probe('LLM_MAX_TOKENS=5000\n'), 1024, 'a planning-sized cap does not raise the probe');
+    assert.equal(await probe('# no cap\n'), 1024, 'unset → the probe budget');
+    assert.equal(await probe('LLM_MAX_TOKENS=lots\n'), 1024, 'an unusable value is no ceiling (planning refuses it by name)');
+    // A first run: no .env yet — the wizard will seed it from .env.example, so a cap a deployment put
+    // in that template already holds for the very first paid check.
+    const example = path.join(envRoot, '.env.example');
+    fs.rmSync(envFile);
+    fs.writeFileSync(example, 'LLM_MAX_TOKENS=64\n');
+    try {
+      const res = await post('/api/setup/validate-llm', { provider: 'claude', transport: 'api', model: 'claude-opus-5-5', apiKey: 'test-key' });
+      assert.deepEqual(res.json(), { ok: true }, res.body);
+      assert.equal(sent.at(-1).body.max_tokens, 64, 'the template\'s cap, while there is no .env');
+      // once a .env exists it is the settings file: the template no longer speaks for it
+      assert.equal(await probe('# no cap\n'), 1024);
+    } finally { fs.rmSync(example, { force: true }); }
+    // The child's own environment is the other place a cap can sit. The smallest USABLE one wins:
+    // an unusable value there must not lift the check past the settings file's cap, and a usable
+    // one there holds whichever is lower.
+    const saved = Object.hasOwn(childEnv, 'LLM_MAX_TOKENS') ? childEnv.LLM_MAX_TOKENS : undefined;
+    try {
+      app.ctx.childEnv.LLM_MAX_TOKENS = 'oops';
+      assert.equal(await probe('LLM_MAX_TOKENS=64\n'), 64, 'an unusable override does not raise the budget');
+      app.ctx.childEnv.LLM_MAX_TOKENS = '32';
+      assert.equal(await probe('LLM_MAX_TOKENS=64\n'), 32, 'the lower of two usable caps');
+      assert.equal(await probe('# no cap\n'), 32, 'the child\'s cap alone');
+      app.ctx.childEnv.LLM_MAX_TOKENS = '900';
+      assert.equal(await probe('LLM_MAX_TOKENS=64\n'), 64);
+    } finally {
+      if (saved === undefined) delete app.ctx.childEnv.LLM_MAX_TOKENS; else app.ctx.childEnv.LLM_MAX_TOKENS = saved;
+    }
+    assert.ok(sent.every((c) => c.host === 'api.anthropic.com' && !('temperature' in c.body)), 'one provider, never a temperature');
+    assert.equal(sent.length, 10, 'one request per check');
+  } finally {
+    globalThis.fetch = realFetch;
+    fs.writeFileSync(envFile, original);
+  }
 });
 
 test('install-cli (npm provider): streams start → log → done over a fake npm (exit 0)', { skip: isWin ? 'POSIX shims' : false }, async () => {
