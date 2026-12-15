@@ -10,7 +10,8 @@
 //     and a token; the words of a change are priced once they rest
 //   · Cancel: one POST …/cancel, no body
 //   · Use this look: one PUT of the look and the set, and Views only once the draft has it. In the set, a view
-//     from another look gives way to the newest one drawn from this; where there is none it stays
+//     from another look gives way to the newest one drawn from this; where there is none it stays. One of the three
+//     every character starts with that is not in the set at all is put there, if it was drawn from this look
 //   · 'Edit description' and 'Edit the description' land in the text, which is as it was
 //   · the candidate is this browser's: it survives a reload and is nobody's choice until it is used
 //   · a batch that ended while the person was away is 'New'; a saved draft takes no orders
@@ -95,6 +96,7 @@ describe('Look — an image that may have been billed', () => {
     expect(screen.getByRole('button', { name: 'Check again' })).toBeEnabled();
     land(withLost(lost({ status: 'done', url: '/api/media/x/i005.png', error: null }), [{ id: 'b003', state: 'done' }]));
     await waitFor(() => expect(look(5)).toBeInTheDocument());
+    expect(screen.queryByRole('button', { name: /^try again/i }), 'it is there: no second one is for sale in its place').not.toBeInTheDocument();
     expect(changesIn(seen).map((r) => [r.method, r.path, r.body])).toEqual([['POST', `${DRAFT}/batches/b002/retrieve`, '']]);
   });
 
@@ -471,6 +473,31 @@ describe('Look — using one', () => {
     expect(changesIn(seen), 'one write').toHaveLength(1);
     await sleep(300);
     expect(screen.queryByText('From an earlier look')).not.toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: /^(generate|redraw)/i })).not.toBeInTheDocument();
+  });
+
+  it('back on a look whose views came while another one was chosen, they are in the set: one write, and they are not sold again', async () => {
+    const three = (over: Partial<CastImage> = {}) => (['three-quarter', 'profile', 'full-body'] as const).map((v, k) => makeCastImage({ id: `i01${k}`, batchId: 'b002', role: 'view', view: v, parentId: 'i001', ...over }));
+    const draft = (views: CastImage[], state: CastBatch['state'], selection: Partial<CastDraft['selection']>) => draftOf(
+      [...FOUR, ...views], [{}, { id: 'b002', kind: 'views', parentId: 'i001', state }], { selection: { hero: null, views: [], descriptions: {}, ...selection } });
+    const { state, land } = await openLook(draft(three({ status: 'submitted', url: null }), 'running', { hero: 'i001' }));
+    await userEvent.click(look(2)); // while they are being drawn
+    await userEvent.click(railButton(/use this look/i));
+    await focusedOnStep('views');
+    land(draft(three(), 'done', state.draft.selection)); // they are no views of this one: the server leaves them out
+    await pricedButton(/^generate 3 views\b/i, '≈ $0.15');
+    await userEvent.click(stepButton('Look'));
+    await focusedOnStep('look');
+
+    const seen = recordRequests();
+    await userEvent.click(look(1));
+    await userEvent.click(railButton(/use this look/i));
+    await focusedOnStep('views');
+    await sleep(300);
+    expect(changesIn(seen).map((r) => [r.method, r.path, r.json]), 'the look and its views together')
+      .toEqual([['PUT', `${DRAFT}/selection`, { hero: 'i001', views: ['i010', 'i011', 'i012'], expect: { hero: 'i002', views: [] } }]]);
+    const slots = within(screen.getByRole('list', { name: 'Reference views' }));
+    for (const name of ['Three-quarter', 'Profile', 'Full body']) expect(slots.getByRole('button', { name: `${name} view, done, take 1 of 1` })).toBeInTheDocument();
     expect(screen.queryByRole('button', { name: /^(generate|redraw)/i })).not.toBeInTheDocument();
   });
 

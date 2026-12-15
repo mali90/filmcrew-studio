@@ -5,17 +5,20 @@
 //
 // The set itself is the draft's. A view that was paid for joins it on the server, when it arrives and once
 // (joinArrivals in src/lib/cast-draft.js), so nothing here guesses what should be in it: a take that is not was
-// taken out, or overtaken, and goes back only when the person says so.
+// taken out, overtaken, or came while another look was chosen. It goes back when the person says so, or goes
+// back to its look (setForLook).
 //
 // Two rules carry the money:
-//   · a slot is `open` (counted by the one button that fills the set) only while nothing from the chosen look
-//     is in it or on its way — and never after a refusal or an outcome nobody knows: asking for those again is
-//     a decision of its own, made on that slot;
+//   · a slot is `open` (counted by the one button that fills the set) only while the draft has no picture of that
+//     view from the chosen look — in the set, kept beside it or on its way: what is there is not for sale again.
+//     And never after a refusal or an outcome nobody knows. Another take, and another try at those, is a decision
+//     of its own, made on that slot;
 //   · a view is drawn from the chosen look, so one drawn from an earlier look is `stale`. It stays where it is
-//     until the person redraws it.
+//     until the person redraws it, or puts one of the chosen look in its place.
 import type { CastBatch, CastDraft, CastImage, CastViewId, CastViewRequest, ImageShape } from '../../../shared/api-types';
 import { DEFAULT_VIEWS, VIEWS, viewTextOfPrompt } from '../../../shared/cast-styles';
 import { shapeFor, type CustomImageModel } from '../../../shared/image-models';
+import { MAX_REFS } from './cast-limits';
 import { canCheck, checksOn, failureCopy, isUsableLook, modelNames, plural, refusalCopy, tileCost, tileStateOf, unknownCopy, unsentCopy, type TileState } from './cast-tiles';
 
 // ── The slots ─────────────────────────────────────────────────────────────────────────────────
@@ -43,6 +46,8 @@ export interface Slot {
   request: CastViewRequest | null;
   /** Its takes that can be looked at and chosen, oldest first. */
   takes: CastImage[];
+  /** The newest of them that was drawn from the chosen look. With one there, nothing has to be bought here. */
+  current: CastImage | null;
   /** The take that is in the set: the picture on the tile. */
   chosen: CastImage | null;
   state: 'empty' | TileState;
@@ -74,7 +79,7 @@ export function buildSlots(draft: Draft, added: CastViewRequest[] = [], custom?:
     if (view === 'front') {
       const face = draft.images.find((i) => i.id === hero) ?? null;
       return [{
-        view, label, hint, shape, extra, locked: true, request: null, takes: face ? [face] : [], chosen: face,
+        view, label, hint, shape, extra, locked: true, request: null, takes: face ? [face] : [], current: face, chosen: face,
         state: face ? 'done' : 'empty', stale: false, coming: false, open: false, removable: false, troubles: [], cost: null,
       }];
     }
@@ -96,6 +101,7 @@ export function buildSlots(draft: Draft, added: CastViewRequest[] = [], custom?:
     const all = text ? drawn.filter((i) => (textOf(i) ?? text) === text) : drawn;
 
     const takes = all.filter(isUsableLook);
+    const current = takes.filter(isFromLook).at(-1) ?? null;
     const fromLook = all.filter(isFromLook);
     const pending = fromLook.filter(isPending).at(-1);
     const onItsWay = pending ?? all.filter(isPending).at(-1);
@@ -129,8 +135,8 @@ export function buildSlots(draft: Draft, added: CastViewRequest[] = [], custom?:
     return [{
       view, label, shape,
       hint: kept ? `${plural(takes.length, 'take')} kept, not in the set` : state === 'cancelled' && last ? unsentCopy(last, batchOf(last)) : text ?? hint,
-      extra, locked: false, request, takes, chosen, state, stale, coming: !!pending,
-      open: !!request && !pending && !holds && lastState !== 'refused' && lastState !== 'unknown',
+      extra, locked: false, request, takes, current, chosen, state, stale, coming: !!pending,
+      open: !!request && !pending && !holds && !current && lastState !== 'refused' && lastState !== 'unknown',
       removable: !!chosen || (!!asked && !busy && !lost),
       troubles,
       cost: priced ? tileCost(priced, batchOf(priced)) : null,
@@ -138,7 +144,7 @@ export function buildSlots(draft: Draft, added: CastViewRequest[] = [], custom?:
   });
 }
 
-/** The slots the one button fills: empty, failed and stale ones. */
+/** The slots the one button fills: empty, failed and stale ones the chosen look has no picture for. */
 export const openForBatch = (slots: Slot[]): Slot[] => slots.filter((s) => s.open);
 
 /** "take 2 of 2"; null while none of them is in the set. */
@@ -168,17 +174,25 @@ export function setWith(draft: Pick<CastDraft, 'images' | 'selection'>, was: str
   return [...kept, ...(now ? [now] : [])].sort((a, b) => rank(a) - rank(b));
 }
 
-/** The set for another look, named by `hero`. A view that was not drawn from it gives way to the newest take that
- *  was, where there is one: nothing has to be bought again. The others stay, to be redrawn from it. (An image is
- *  in the set only once, so the look itself is not also one of its views.) */
+/** The set for another look, named by `hero`: what was drawn from it comes back with it, so that nothing has to be
+ *  bought again. A view that was not drawn from it gives way to the newest take that was, where there is one; the
+ *  others stay, to be redrawn from it. And each view every character starts with that the set has nothing for is
+ *  filled like that, while there is room: views that come while another look is chosen join nothing. An extra view
+ *  stays out, and is back for nothing once it is added again. (An image is in the set only once, so the look itself
+ *  is not also one of its views — and it is the front.) */
 export function setForLook({ images, selection }: Pick<CastDraft, 'images' | 'selection'>, hero: string): string[] {
+  const imageOf = (id: string) => images.find((i) => i.id === id);
+  const newest = (view: CastImage['view'], text: string | null = null) => images.filter((i) => (
+    i.role === 'view' && i.view === view && i.parentId === hero && isUsableLook(i) && (view !== 'custom' || textOf(i) === text))).at(-1);
+
   const views = selection.views.filter((id) => id !== hero);
   views.forEach((id, k) => {
-    const image = images.find((i) => i.id === id);
-    if (!image || image.parentId === hero) return;
-    const isTakeOfIt = (i: CastImage) => i.role === 'view' && i.view === image.view && (i.view !== 'custom' || textOf(i) === textOf(image));
-    const take = images.filter((i) => isTakeOfIt(i) && i.parentId === hero && isUsableLook(i)).at(-1);
+    const image = imageOf(id);
+    const take = image && image.parentId !== hero ? newest(image.view, textOf(image)) : undefined;
     if (take && !views.includes(take.id)) views[k] = take.id;
   });
-  return views;
+  return DEFAULT_VIEWS.filter((view) => view !== 'front').reduce((set, view) => {
+    const take = set.some((id) => imageOf(id)?.view === view) ? undefined : newest(view);
+    return take && 1 + set.length < MAX_REFS ? setWith({ images, selection: { ...selection, views: set } }, null, take.id) : set;
+  }, views);
 }

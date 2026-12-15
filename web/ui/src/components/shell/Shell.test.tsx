@@ -1,7 +1,8 @@
 // The header's now-rendering pill opens what is working: the RUN, or while none is, the character draft a
 // cast creator job (`cast:<draft>/<job>`) belongs to. Such a job shares the global queue but is not a run:
 // the pill must never send the person to /runs/cast:… or call it a render — and must still find a real run
-// working beside it. A voice mint has no page, so it has no pill.
+// working beside it. A voice mint has no page, so it has no pill. On a phone the pill is a dot: its words are
+// always its name.
 import { render, screen } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { describe, expect, it, vi } from 'vitest';
@@ -69,6 +70,16 @@ describe('Shell — the now-rendering pill and cast creator jobs', () => {
     expect(pill()).toHaveTextContent(/^Drafting a profile…$/);
     await userEvent.click(pill()!);
     expect(await screen.findByText(`draft page ${D}`)).toBeInTheDocument();
+  });
+
+  it.each([
+    ['cast-looks', 'Generating looks…'], ['cast-views', 'Generating views…'], ['cast-edit', 'Editing an image…'],
+    ['cast-retrieve', 'Checking for finished images…'], ['cast-profile', 'Drafting a profile…'],
+  ] as const)('is called by all of its words: %s is "%s"', async (kind, words) => {
+    working({ ...LOOKS, kind });
+    renderShell();
+    await screen.findByText('home');
+    expect(pill()).toHaveAccessibleName(words);
   });
 
   it('a voice mint shows no pill, and hides nobody else\'s', async () => {

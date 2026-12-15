@@ -37,10 +37,13 @@ function NowRenderingPill() {
   return (
     <button
       onClick={() => navigate(shown.target.href!)}
-      className="flex h-7 items-center gap-2 rounded-full bg-[var(--accent-soft)] px-3 text-caption font-medium text-accent hover:bg-[var(--accent-soft)]"
+      className="flex h-7 min-w-8 items-center justify-center gap-2 rounded-full bg-[var(--accent-soft)] px-3 text-caption font-medium text-accent hover:bg-[var(--accent-soft)]"
     >
       <span className="pulse-dot h-1.5 w-1.5 rounded-full bg-status-active" aria-hidden />
-      {run ? (run.job.kind === 'plan' || run.job.kind === 'revise' ? 'Planning' : 'Rendering') : kindLabel(shown.job.kind)}…
+      {/* a phone's header has room for the dot alone; the words are still the button's name */}
+      <span className="sr-only sm:not-sr-only">
+        {run ? (run.job.kind === 'plan' || run.job.kind === 'revise' ? 'Planning' : 'Rendering') : kindLabel(shown.job.kind)}…
+      </span>
     </button>
   );
 }
@@ -69,16 +72,17 @@ export function Shell() {
         Skip to content
       </a>
       <header className="sticky top-0 z-40 h-14 border-b border-line bg-surface-0/90 backdrop-blur-md">
-        <div className="mx-auto flex h-full max-w-[1280px] items-center gap-1 px-6">
-          <Link to="/" className="mr-4 text-label font-semibold text-ink">Filmcrew Studio</Link>
+        {/* closer together below sm, where all of this and the pill have 360px: else the page scrolls sideways */}
+        <div className="mx-auto flex h-full max-w-[1280px] items-center pl-6 pr-3 sm:gap-1 sm:pr-6">
+          <Link to="/" className="mr-2 text-label font-semibold text-ink sm:mr-4">Filmcrew Studio</Link>
           {[{ to: '/', label: 'Create' }, { to: '/library', label: 'Library' }, { to: '/cast', label: 'Cast' }].map((l) => (
             <NavLink
               key={l.to}
               to={l.to}
               end={l.to === '/'}
               className={({ isActive }) => clsx(
-                'relative flex h-14 items-center px-3 text-label transition-colors',
-                isActive ? 'text-ink after:absolute after:inset-x-3 after:bottom-0 after:h-0.5 after:bg-accent' : 'text-ink-secondary hover:text-ink',
+                'relative flex h-14 items-center px-1.5 text-label transition-colors sm:px-3',
+                isActive ? 'text-ink after:absolute after:inset-x-1.5 after:bottom-0 after:h-0.5 after:bg-accent sm:after:inset-x-3' : 'text-ink-secondary hover:text-ink',
               )}
             >
               {l.label}

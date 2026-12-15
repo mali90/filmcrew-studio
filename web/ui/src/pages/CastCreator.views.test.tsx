@@ -7,7 +7,8 @@
 //   · 'Generate 3 views' (≈ $0.15) with the mixed formula line orders
 //     {kind:'views', heroId:<look>, views:[three-quarter, profile, full-body]}
 //   · 'Redraw' on a slot is a one-item views batch from the look (≈ $0.05 square, ≈ $0.04 portrait)
-//   · 'Remove from set' saves the selection without it and deletes nothing
+//   · 'Remove from set' saves the selection without it and deletes nothing — and does not put it up for sale again:
+//     the slot offers what it keeps, for nothing
 //   · views drawn from an earlier look say so ('From an earlier look') and are offered again:
 //     'Redraw 3 views from the new look'
 //   · 'Add a view' offers Expression, Back and Custom, up to 7 images; then it is 'Full'
@@ -147,7 +148,9 @@ describe('CastCreator — keeping the set', () => {
     await waitFor(() => expect(selections(seen)).toHaveLength(1));
     expect(selections(seen)[0]).toMatchObject({ hero: HERO, views: ['i006', 'i007'] });
     expect(requestsTo(seen, 'DELETE', `/api/cast/drafts/${D}`), 'nothing is deleted').toHaveLength(0);
-    await pricedButton(/^generate 1 view\b/i, '≈ $0.05');
+    await waitFor(() => expect(slot(/^three-quarter/i)).toHaveAccessibleName('Three-quarter view, empty, 1 take kept, not in the set'));
+    expect(screen.getByRole('button', { name: 'Put it in the set' })).not.toHaveTextContent('$');
+    expect(screen.queryByRole('button', { name: /^(generate|redraw) \d/i }), 'it is paid for').not.toBeInTheDocument();
   });
 
   it('another take of a view can be chosen, and the choice is what a save would copy', async () => {

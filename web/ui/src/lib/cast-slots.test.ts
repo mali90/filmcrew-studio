@@ -6,11 +6,13 @@
 //   · the send order: Front (the chosen look, locked), Three-quarter, Profile, Full body, then the extras
 //   · a slot is stale when what it shows was drawn from another look than the chosen one
 //   · seven slots at most, the face among them
-//   · openForBatch: empty, failed and stale slots — nothing else
+//   · openForBatch: empty, failed and stale slots — nothing else, and none of a view the chosen look has a picture of
+//     already, in the set or kept beside it
 //   · a custom slot carries its text, from the person's wish or from the prompt it was drawn with
 //   · only what is in the set fills a slot: with takes that are not, it is empty, and says that they are there
 //   · an extra view has a slot while it is in the set, was added here, is on its way, or can still be fetched
-//   · setForLook: another look brings the views back that were drawn from it, each in the place it has in the set
+//   · setForLook: another look brings the views back that were drawn from it — each in the place it has in the set,
+//     and each of the three every character starts with that the set has nothing for
 import { describe, expect, it } from 'vitest';
 import type { CastBatch, CastDraft, CastImage, CastViewId, CastViewRequest } from '../../../shared/api-types';
 import { STYLE_PRESETS } from '../../../shared/cast-styles';
@@ -138,6 +140,7 @@ describe('openForBatch', () => {
 
   it.each([
     ['there', THREE, IN, {}],
+    ['in the set with its file gone (its own tile says so)', THREE.map((i) => ({ ...i, url: null })), IN, {}],
     ['queued', THREE.map((i) => ({ ...i, status: 'pending' as const, url: null, provenance: unsent })), [], { state: 'queued' as const }],
     ['being drawn', THREE.map((i) => ({ ...i, ...drawing })), [], { state: 'running' as const }],
     ['refused', THREE.map((i) => ({ ...i, ...refused })), [], { state: 'failed' as const }],
@@ -189,13 +192,31 @@ describe('a view that was asked about again', () => {
 describe('takes that are not in the set', () => {
   const two = [...THREE, view('i006', 'three-quarter')];
 
-  it('do not fill their slot: it is empty, says that they are there, and counts for the button', () => {
+  it('do not fill their slot: it is empty, says that they are there — and is not for the button, which would buy what is there', () => {
     const slot = slotOf(buildSlots(draftOf(two, ['i004', 'i005'])), 'three-quarter');
-    expect(slot).toMatchObject({ state: 'empty', chosen: null, stale: false, open: true, hint: '2 takes kept, not in the set', cost: null });
+    expect(slot).toMatchObject({ state: 'empty', chosen: null, stale: false, open: false, hint: '2 takes kept, not in the set', cost: null });
     expect(slot.takes.map((i) => i.id)).toEqual(['i003', 'i006']);
+    expect(slot.current?.id, 'the newest of them').toBe('i006');
     expect([takeWord(slot), slotLabel(slot)]).toEqual([null, 'Three-quarter view, empty, 2 takes kept, not in the set']);
-    expect(openViews(draftOf(two, ['i004', 'i005']))).toEqual(['three-quarter']);
-    expect(slotOf(buildSlots(draftOf([view('i003', 'profile', { parentId: OLD })])), 'profile').hint, 'one from an earlier look is one, too').toBe('1 take kept, not in the set');
+    expect(openViews(draftOf(two))).toEqual([]);
+  });
+
+  it('leave it to the button while all of them are from an earlier look: there is none of this one', () => {
+    const old = view('i003', 'profile', { parentId: OLD });
+    expect(slotOf(buildSlots(draftOf([old])), 'profile')).toMatchObject({ state: 'empty', hint: '1 take kept, not in the set', current: null, open: true });
+    expect(slotOf(buildSlots(draftOf([view('i006', 'profile'), old])), 'profile'), 'one of this look is enough, though it is the older').toMatchObject({ hint: '2 takes kept, not in the set', open: false });
+  });
+
+  it('nor is a view from an earlier look redrawn by the button when one of the chosen look is kept beside it', () => {
+    const slot = slotOf(buildSlots(draftOf([view('i003', 'profile', { parentId: OLD }), view('i006', 'profile')], ['i003'])), 'profile');
+    expect(slot).toMatchObject({ state: 'done', stale: true, chosen: { id: 'i003' }, current: { id: 'i006' }, open: false });
+  });
+
+  it('count only if they can be used, and show the same: a picture that is gone, or a custom view of other words, is none', () => {
+    expect(openViews(draftOf([view('i003', 'profile', { url: null })]))).toContain('profile');
+    const draft = draftOf([custom('i006', 'waving')]);
+    expect(openViews(draft, [{ view: 'custom', text: 'asleep' }])).toContain('custom');
+    expect(openViews(draft, [{ view: 'custom', text: 'waving' }])).not.toContain('custom');
   });
 
   it('nor does a newer one that was passed over: the older is the one in the set', () => {
@@ -227,7 +248,28 @@ describe('setForLook', () => {
   it('what it has no finished view of stays, to be redrawn; what is drawn from it already is left as it was chosen', () => {
     const images = [THREE[0]!, view('i006', 'three-quarter'), view('i007', 'profile', { parentId: OLD }), view('i008', 'profile', drawing), view('i009', 'profile', { url: null })];
     expect(setForLook(draftOf(images, ['i003', 'i007']), HERO)).toEqual(['i003', 'i007']);
-    expect(setForLook(draftOf(images, ['i007']), HERO), 'and nothing is added that was not in it').toEqual(['i007']);
+  });
+
+  it('what the set has nothing for is filled, where the look has it: they came while another one was chosen, and joined nothing', () => {
+    const late = [...THREE, view('i006', 'profile'), view('i007', 'full-body', { parentId: OLD }), view('i008', 'three-quarter', drawing), view('i009', 'three-quarter', { url: null })];
+    expect(setForLook(draftOf(late), HERO), 'the newest of each that can be used, in send order').toEqual(['i003', 'i006', 'i005']);
+    expect(setForLook(draftOf(late, ['i005']), HERO), 'before what is there, if it is sent before that').toEqual(['i003', 'i006', 'i005']);
+    expect(setForLook(draftOf(late, ['i004', 'i007']), HERO), 'a take that was chosen stays; one from another look gives way').toEqual(['i003', 'i004', 'i005']);
+    expect(setForLook(draftOf(late), OLD), 'and only what was drawn from that look').toEqual(['i007']);
+  });
+
+  it('but not an extra view, nor a second front: the look is the front', () => {
+    const images = [THREE[0]!, view('i006', 'back'), view('i007', 'expression'), custom('i008', 'waving'), view('i009', 'front')];
+    expect(setForLook(draftOf(images), HERO)).toEqual(['i003']);
+  });
+
+  it('and not beyond what a render can use, the face among them', () => {
+    const others = ['i006', 'i007', 'i008', 'i009', 'i010', 'i011'].map((id) => makeCastImage({ id, role: 'edit', view: null }));
+    const images = [...THREE, ...others];
+    const held = others.map((i) => i.id);
+    expect(setForLook(draftOf(images, held.slice(0, 4)), HERO)).toEqual(['i003', 'i004', ...held.slice(0, 4)]);
+    expect(setForLook(draftOf(images, held.slice(0, 5)), HERO)).toEqual(['i003', ...held.slice(0, 5)]);
+    expect(setForLook(draftOf(images, held), HERO)).toEqual(held);
   });
 
   it('a custom view gives way only to one of the same words', () => {

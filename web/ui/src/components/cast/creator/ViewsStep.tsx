@@ -129,7 +129,7 @@ function PickedSlot({ slot, set, order, onChangeLook, lookLock }: {
   lookLock: string | null;
 }) {
   const id = useId();
-  const { view, label, locked, takes, chosen, coming, request, removable } = slot;
+  const { view, label, locked, takes, current, chosen, stale, coming, request, removable } = slot;
   const at = takes.findIndex((i) => i.id === chosen?.id);
   const step = (by: -1 | 1, name: string, Icon: typeof ChevronLeft) => {
     const there = !!takes[at + by];
@@ -155,6 +155,7 @@ function PickedSlot({ slot, set, order, onChangeLook, lookLock }: {
         )}
       </div>
       {!locked && !chosen && takes.length > 0 && <p className="text-caption text-ink-muted">{plural(takes.length, 'take')} kept in this draft, not in the set.</p>}
+      {chosen && stale && current && <p className="text-caption text-ink-muted">Take {takes.indexOf(current) + 1} is from your chosen look.</p>}
       {!locked && terms && (
         <DraftOrder
           terms={terms}

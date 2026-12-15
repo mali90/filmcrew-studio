@@ -4,7 +4,9 @@
 //
 // SPEC (A3-6, ux-spec §3.3, §3.7, §5):
 //   · an order's source is ALWAYS the look that is chosen now — never a view, never the look a view came from
-//   · Generate asks for exactly the open slots, in send order, at the quoted price, once
+//   · Generate asks for exactly the open slots, in send order, at the quoted price, once. A view the draft has a
+//     picture of from the chosen look is not among them, in the set or not: what is there is offered for nothing,
+//     and said to be there beside the slot's own Redraw
 //   · the set is written by PUT …/selection alone: one PUT per decision, none of them an order — and none
 //     without a decision. A finished view is in the set when the draft comes with it: the server puts it there
 //   · so whatever was decided stands in any browser: a take that was chosen, a view that was taken out
@@ -240,6 +242,36 @@ describe('Views — the set', () => {
     await waitFor(() => expect(slot(/^profile/i)).toHaveAccessibleName('Profile view, done, take 1 of 1'));
     expect(puts(seen)).toEqual([['i003', 'i005'], IN]);
     expect(changesIn(seen).map((r) => r.method), 'no order, nothing deleted').toEqual(['PUT', 'PUT']);
+  });
+
+  it('a view that was taken out is not sold again by the button that fills the set: it asks for what was never drawn', async () => {
+    const seen = recordRequests();
+    armBatches();
+    await openViews(draftOf(THREE.slice(0, 2), IN.slice(0, 2)));
+    await userEvent.click(slot(/^profile/i));
+    await userEvent.click(button('Remove from set'));
+    await waitFor(() => expect(slot(/^profile/i)).toHaveAccessibleName('Profile view, empty, 1 take kept, not in the set'));
+    await pricedButton(/^redraw\b(?! \d)/i, '≈ $0.05'); // its own, for another take
+    await userEvent.click(await pricedButton(/^generate 1 view\b/i, '≈ $0.04'));
+    await waitFor(() => expect(ordered(seen)).toEqual([{ kind: 'views', heroId: HERO, views: [{ view: 'full-body' }] }]));
+
+    expect(button('Put it in the set')).not.toHaveTextContent('$');
+    await userEvent.click(button('Put it in the set'));
+    await waitFor(() => expect(puts(seen)).toEqual([['i003'], IN.slice(0, 2)]));
+    expect(ordersIn(seen)).toHaveLength(1);
+  });
+
+  it('a view from an earlier look says which take is of the chosen one, and only its own button would redraw it', async () => {
+    const seen = recordRequests();
+    await openViews(draftOf([view('i003', 'three-quarter', { parentId: OLD }), THREE[1]!, THREE[2]!, view('i006', 'three-quarter')], IN));
+    expect(slot(/^three-quarter/i)).toHaveAccessibleName('Three-quarter view, done, take 1 of 2, from an earlier look');
+    expect(screen.queryByRole('button', { name: /^(generate|redraw) \d/i })).not.toBeInTheDocument();
+    await userEvent.click(slot(/^three-quarter/i));
+    expect(screen.getByText('Take 2 is from your chosen look.')).toBeInTheDocument();
+    await userEvent.click(button('Next take'));
+    await waitFor(() => expect(slot(/^three-quarter/i)).toHaveAccessibleName('Three-quarter view, done, take 2 of 2'));
+    expect(screen.queryByText(textWith('is from your chosen look'))).not.toBeInTheDocument();
+    expect(puts(seen)).toEqual([['i006', 'i004', 'i005']]);
   });
 
   it('another take is one PUT with that one in its place — and two presses are two takes back', async () => {

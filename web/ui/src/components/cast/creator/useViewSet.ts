@@ -27,7 +27,6 @@ export interface ViewSet {
 }
 
 const slotOf = (draft: CastDraft, view: CastViewId, added: CastViewRequest[]) => buildSlots(draft, added).find((s) => s.view === view);
-const fromLook = (draft: CastDraft, slot: Slot | undefined) => slot?.takes.filter((i) => i.parentId === draft.selection.hero).at(-1);
 
 export function useViewSet(draft: CastDraft, write: WriteSelection): ViewSet {
   const { id } = draft;
@@ -55,7 +54,7 @@ export function useViewSet(draft: CastDraft, write: WriteSelection): ViewSet {
     }
   };
   const putIn = (d: CastDraft, slot: Slot) => {
-    const best = fromLook(d, slot) ?? slot.takes.at(-1);
+    const best = slot.current ?? slot.takes.at(-1);
     return best && !slot.chosen ? setWith(d, null, best.id) : null;
   };
 
@@ -64,7 +63,7 @@ export function useViewSet(draft: CastDraft, write: WriteSelection): ViewSet {
     add: (view, text) => {
       const asked = text ? { view, text } : { view };
       // Drawn from this look before, and taken out: it goes back in, and is not offered for money again.
-      if (fromLook(draft, slotOf(draft, view, [asked]))) void change(view, putIn, [asked]);
+      if (slotOf(draft, view, [asked])?.current) void change(view, putIn, [asked]);
       else note([...latest().filter((a) => a.view !== view), asked]);
     },
     remove: (view) => {

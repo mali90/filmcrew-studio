@@ -30,11 +30,13 @@ export function CreatorStepper({ steps, current, onSelect }: { steps: CreatorSte
           const lineId = `${labelId}-line`;
           const line = locked ? s.lockedReason : s.sub;
           return (
-            <li key={s.key} className={clsx('flex items-center', i > 0 && 'flex-1')}>
+            // On a phone, the words of the step the person is on are cut short where they do not fit: a stepper
+            // wider than the window has the whole page scroll sideways.
+            <li key={s.key} className={clsx('flex items-center', i > 0 && 'flex-1', here && 'max-sm:min-w-0 max-sm:flex-initial')}>
               {i > 0 && (
                 <span
                   aria-hidden
-                  className={clsx('mx-1.5 h-0.5 min-w-3 flex-1 rounded-full md:mx-3 md:min-w-6', i <= currentIdx ? 'bg-accent-strong' : 'bg-line')}
+                  className={clsx('mx-1 h-0.5 min-w-2 flex-1 rounded-full sm:mx-1.5 sm:min-w-3 md:mx-3 md:min-w-6', i <= currentIdx ? 'bg-accent-strong' : 'bg-line')}
                 />
               )}
               <button
@@ -46,7 +48,7 @@ export function CreatorStepper({ steps, current, onSelect }: { steps: CreatorSte
                 aria-disabled={locked || undefined}
                 title={locked ? s.lockedReason : undefined}
                 onClick={() => { if (!locked) onSelect(s.key); }}
-                className={clsx('flex items-center rounded-r2 px-1 py-1 text-left', locked ? 'cursor-not-allowed' : 'hover:bg-surface-2')}
+                className={clsx('flex min-w-0 items-center rounded-r2 px-1 py-1 text-left', locked ? 'cursor-not-allowed' : 'hover:bg-surface-2')}
               >
                 <span
                   aria-hidden
@@ -62,9 +64,9 @@ export function CreatorStepper({ steps, current, onSelect }: { steps: CreatorSte
                 </span>
                 {/* Where five steps' words do not fit, only the step the person is on keeps its own in view.
                     The reason is never dimmed with the step it locks: it is there to be read. */}
-                <span className={clsx('ml-2 flex-col items-start leading-none', here ? 'flex' : 'hidden md:flex')}>
+                <span className={clsx('ml-2 min-w-0 flex-col items-start leading-none', here ? 'flex' : 'hidden md:flex')}>
                   <span id={labelId} className={clsx('text-label', here ? 'text-ink' : 'text-ink-muted', locked && 'opacity-45')}>{s.label}</span>
-                  {line && <span id={lineId} className={clsx('tnum mt-0.5 whitespace-nowrap text-caption text-ink-muted', !here && 'hidden lg:block')}>{line}</span>}
+                  {line && <span id={lineId} className={clsx('tnum mt-0.5 max-w-full truncate text-caption text-ink-muted', !here && 'hidden lg:block')}>{line}</span>}
                 </span>
               </button>
             </li>
