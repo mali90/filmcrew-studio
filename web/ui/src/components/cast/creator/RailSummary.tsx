@@ -19,7 +19,7 @@ export function RailSummary(props: CharacterSoFar) {
           <span className="sr-only">No look yet</span>
         </span>
       )}
-      <div className="min-w-0 flex-1">
+      <div className="min-w-24 flex-1">
         <p className="truncate text-label text-ink">{brief.name.trim() || UNNAMED}</p>
         <p className="truncate text-caption text-ink-muted">{styleName(brief.style) ?? '—'}</p>
       </div>

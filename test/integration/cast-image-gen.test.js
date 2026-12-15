@@ -480,6 +480,13 @@ test('Segmind: a provable rejection is not billed; an expired record is final; a
     assert.match(x.error.message, /generated image/);
     assert.match(x.error.message, /content_policy_violation/);
     assert.doesNotMatch(x.error.message, /video/i, 'the render wording does not leak into an image refusal');
+
+    const said = 'This image was withheld by our safety system, because it may show a real person or a protected character.';
+    sg.opts.contentPolicy = said;
+    const b = await makeBatch(STUDIO, { model: 'nano-banana-3@segmind', body: { kind: 'looks', count: 1 }, prices: PRICES });
+    await runBatch(b.draftDir, 'b001', {});
+    const { error } = readJournal(b.draftDir, 'b001').images.i001;
+    assert.ok(error.message.includes(`"msg":"${said}"`), `its reason, whole — the render wording keeps 160 characters: ${error.message}`);
   } finally { sg.opts.contentPolicy = false; }
 });
 

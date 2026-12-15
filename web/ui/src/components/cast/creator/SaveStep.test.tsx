@@ -86,6 +86,8 @@ const ready = () => waitFor(() => expect(save()).toBeEnabled(), { timeout: 3000 
 const named = () => screen.getByRole('textbox', { name: 'Name' });
 const commits = (seen: SeenRequest[]) => requestsTo(seen, 'POST', `${DRAFT}/commit`).map((r) => (r.json as { expect: CastCommitExpect }).expect);
 const reads = (seen: SeenRequest[], path: string) => requestsTo(seen, 'GET', path).length;
+/** What stands under each image of the set, line by line. */
+const captions = () => within(screen.getByRole('list', { name: 'Files a save writes' })).getAllByRole('listitem').map((li) => [...li.querySelectorAll('p')].map((p) => p.textContent));
 const missing = () => within(screen.getByRole('list', { name: 'Before you can save' })).getAllByRole('listitem').map((li) => li.textContent);
 const files = () => within(screen.getByRole('list', { name: 'Files a save writes' })).getAllByRole('listitem');
 /** The draft's stream says that it was changed. */
@@ -144,9 +146,10 @@ describe('Save — what it sends', () => {
     await ready();
     const old = rev();
     await userEvent.clear(named());
+    expect(captions()[0], 'without a name there is no file yet').toEqual(['front']);
     await userEvent.type(named(), 'Old Keeper ');
     expect(save(), 'not saved yet').toBeDisabled();
-    expect(screen.getByText('old-keeper-01.png · front')).toBeInTheDocument();
+    expect(captions()[0]).toEqual(['old-keeper-01.png', 'front']);
     await ready();
     await userEvent.click(save());
     await waitFor(() => expect(commits(seen)).toHaveLength(1));
@@ -298,7 +301,7 @@ describe('Save — what it shows', () => {
     serve(complete({ brief: { name: 'Old Keeper', description: 'd', look: '', style: 'anime' } }));
     await openStep();
     const files = within(screen.getByRole('list', { name: 'Files a save writes' })).getAllByRole('listitem');
-    expect(files.map((li) => li.textContent)).toEqual(['old-keeper-01.png · front', 'old-keeper-02.png · full body', 'old-keeper-03.png · three-quarter', 'old-keeper-04.png · profile']);
+    expect(captions()).toEqual([['old-keeper-01.png', 'front'], ['old-keeper-02.png', 'full body'], ['old-keeper-03.png', 'three-quarter'], ['old-keeper-04.png', 'profile']]);
     expect(files.map((li) => within(li).getByRole('img').getAttribute('src')), 'the addresses the server gave').toEqual(['i002', 'i007', 'i005', 'i006'].map((id) => makeCastImage({ id }).url));
     const facts = [...document.querySelectorAll('main dl > div, dl.divide-y > div')].map((row) => row.textContent);
     expect(facts.find((f) => f?.startsWith('Style'))).toBe('StyleAnime remembered for new views');

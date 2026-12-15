@@ -243,6 +243,13 @@ test('imageContentPolicyError: "generated image" wording, the token kept, kind "
   assert.match(sg.message, /content_policy_violation/);
 });
 
+test('imageContentPolicyError: the provider\'s sentence is kept whole behind a real request id and endpoint — and a page of an answer is not', P, () => {
+  const t2i = 'openai/gpt-image-2.6/sunburst/text-to-image';
+  const answer = `fal job 764cabcf-b745-4b3e-ae38-1200304cf45b on ${t2i}: HTTP 422 on the result request: [{"loc":["body","generated_image"],"msg":"Output image has sensitive content.","type":"content_policy_violation"}]`;
+  assert.ok(imageContentPolicyError(new Error(answer), t2i).message.endsWith(`[${answer}]`));
+  assert.ok(imageContentPolicyError(new Error(answer + '<p>'.repeat(2000)), t2i).message.length < 800, 'it goes into a journal, and onto a page');
+});
+
 // ── pre-send classification (mirrors segmind.js PRE_SEND_CODES) ─────────────
 const causedBy = (code) => Object.assign(new TypeError('fetch failed'), { cause: Object.assign(new Error(code), { code }) });
 

@@ -22,8 +22,11 @@ export interface StepProps {
   brief: CreatorBrief;
   /** Keep what the person has just written or picked — in this browser, or on the draft. */
   onBrief: (brief: CreatorBrief) => void;
-  /** To another step: its heading takes the focus — or, going to Describe to reword it, the description. */
+  /** To another step: its heading takes the focus — or, going to Describe to reword it, the description. A locked
+   *  step does not open, so a button that leads to one is off while it is, and says why. */
   go: (step: CreatorStep, focus?: 'description') => void;
+  /** Why each step is locked, in words; null for one that opens. */
+  locks: Record<CreatorStep, string | null>;
   /** Where Describe puts "Who are they?", for that. */
   descriptionRef: RefObject<HTMLTextAreaElement>;
   /** How far a draft's words are saved; null on /cast/new. */

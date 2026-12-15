@@ -13,6 +13,8 @@ import type { CastBatch, CastBatchState, CastDraft, CastImage, CastImageStatus }
 import { STYLE_PRESETS } from '../../../shared/cast-styles';
 // The engine's own prompts: the style is read back out of what it really asks the image model for.
 import { heroPrompt, styleById, variationPrompt } from '../../../../src/lib/cast-prompts.js';
+// …and its own words for a refusal, with the provider's answer in them.
+import { imageContentPolicyError } from '../../../../src/lib/queue-transport.js';
 import { makeCastBatch, makeCastDraft, makeCastImage } from '../test/fixtures';
 import {
   canCheck, checksOn, currentBatchIds, failureCopy, isCalledOff, lookBatches, modelNames, newsOf, refusalCopy, refusalReason, retryBody, tileCost, tileStateOf, unsentCopy, type TileState,
@@ -93,10 +95,32 @@ describe('the words', () => {
     expect(refusalReason('content_policy_violation: violence')).toBe('violence');
     expect(refusalReason(wrapped('the result holds no image'))).toBe('the result holds no image');
     expect(refusalReason(wrapped('fal job req_1 on m/t2i: HTTP 422 on the result request: [{"loc":["body"],"msg":"Output image has sensitive content.","type":"x"}]'))).toBe('Output image has sensitive content');
-    expect(refusalReason(wrapped('fal job req_1 on m/t2i: HTTP 422 on the result request: [{"loc":["body"],"msg":"Output image has sensi')), 'the engine cuts it at 160 characters').toBe('Output image has sensi…');
+    expect(refusalReason(wrapped('fal job req_1 on m/t2i: HTTP 422 on the result request: [{"loc":["body"],"msg":"Output image has sensi')), 'the engine keeps the start of an answer').toBe('Output image has sensi…');
     expect(refusalReason(wrapped('HTTP 422: {"detail":[{"loc":["body","generated_im')), 'better none than half an answer').toBeNull();
     expect(refusalReason('content_policy_violation')).toBeNull();
     expect(refusalReason(null)).toBeNull();
+  });
+
+  // As the two transports word a refusal (src/lib/fal.js, segmind.js), at the length a real one has.
+  const JOB = '764cabcf-b745-4b3e-ae38-1200304cf45b';
+  const T2I = 'openai/gpt-image-2.6/sunburst/text-to-image';
+  const SLUG = 'gpt-image-2.6-sunburst';
+  const FLAGGED = JSON.stringify([{ loc: ['body', 'generated_image'], msg: 'Output image has sensitive content.', type: 'content_policy_violation' }]);
+  it.each([
+    ['the image, on fal', 'fal', T2I, `fal job ${JOB} on ${T2I}: HTTP 422 on the result request: ${FLAGGED}`],
+    ['the prompt, on fal', 'fal', T2I, `fal ${T2I}: the request was rejected (HTTP 422): ${FLAGGED}`],
+    ['the image, on Segmind', 'Segmind', SLUG, `Segmind job ${JOB} on ${SLUG} FAILED: ${FLAGGED}`],
+    ['the image, on Segmind, in plain text', 'Segmind', SLUG, `Segmind job ${JOB} on ${SLUG} FAILED: Output image has sensitive content.`],
+  ])('the provider\'s sentence arrives whole behind a real job id: %s', (_what, provider, target, answer) => {
+    const message: string = imageContentPolicyError(new Error(answer), target, provider).message;
+    expect(refusalReason(message)).toBe('Output image has sensitive content');
+    expect(refusalReason(message.slice(0, -1)), 'a message whose end was cut off still holds it').toBe('Output image has sensitive content');
+  });
+
+  it('a long reason is cut to what a tile holds', () => {
+    const reason = refusalReason(imageContentPolicyError(new Error(`Segmind job ${JOB} on ${SLUG} FAILED: ${'on and on '.repeat(30)}`), SLUG, 'Segmind').message)!;
+    expect(reason).toMatch(/^on and on .*…$/);
+    expect(reason.length).toBeLessThanOrEqual(81);
   });
 
   it('a refusal says who refused, why if that is known, and that it may still bill', () => {
@@ -114,6 +138,16 @@ describe('the words', () => {
       .toBe('Not queued — connect ECONNREFUSED. Nothing was billed. We never retry on our own.');
     const taken = makeCastImage({ status: 'failed', error: { kind: 'download', message: 'the file is not an image' } });
     expect(failureCopy(taken, 'fal.ai')).toBe('fal.ai could not finish this image — the file is not an image. It may still have been billed. We never retry on our own.');
+  });
+
+  it('a failure of a job says what the provider said of it, not which job it was', () => {
+    const failed = (message: string, provider: string) => failureCopy(makeCastImage({ status: 'failed', error: { kind: 'validation', message } }), provider);
+    expect(failed(`fal job ${JOB} on ${T2I}: HTTP 422 on the result request: [{"loc":["body"],"msg":"The model did not generate an image.","type":"no_media_generated"}]`, 'fal.ai'))
+      .toBe('fal.ai could not finish this image — The model did not generate an image. It may still have been billed. We never retry on our own.');
+    expect(failed(`Segmind job ${JOB} on ${SLUG} FAILED: the reference image could not be read`, 'Segmind'))
+      .toBe('Segmind could not finish this image — the reference image could not be read. It may still have been billed. We never retry on our own.');
+    expect(failed(`fal job ${JOB} on ${T2I} ended FAILED: out of memory`, 'fal.ai'))
+      .toBe('fal.ai could not finish this image — out of memory. It may still have been billed. We never retry on our own.');
   });
 
   it('an image that was never sent says why it was not', () => {

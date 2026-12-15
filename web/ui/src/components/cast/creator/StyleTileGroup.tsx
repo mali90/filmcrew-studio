@@ -78,7 +78,8 @@ export function StyleTileGroup({ value, onChange, styles = STYLE_PRESETS, defaul
                 {s.label}
                 {s.recommended && <span className="rounded-full bg-surface-2 px-1.5 py-px text-caption font-medium text-ink">Recommended</span>}
               </span>
-              <span id={blurbId} className="line-clamp-2 px-1 pb-1 text-caption text-ink-muted">{s.blurb}</span>
+              {/* margins, not padding: a clamped text shows the top of its next line in its own bottom padding */}
+              <span id={blurbId} className="mx-1 mb-1 line-clamp-2 text-caption text-ink-muted">{s.blurb}</span>
             </button>
           );
         })}

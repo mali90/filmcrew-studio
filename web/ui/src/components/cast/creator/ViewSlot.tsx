@@ -86,7 +86,7 @@ export function ViewSlot({ slot, selected, onSelect, actions }: ViewSlotProps) {
         return (
           <div key={image.id} className="space-y-1.5 px-1 text-caption text-ink-secondary">
             {words.map((line, k) => <p key={line} title={k === 0 ? image.error?.message : undefined}>{line}</p>)}
-            {canCheck && <CheckAgain checking={checking || actions.isChecking(batchId)} onClick={() => actions.check(batchId)} />}
+            {canCheck && <CheckAgain className="-ml-2.5" checking={checking || actions.isChecking(batchId)} onClick={() => actions.check(batchId)} />}
             {problem && <p role="alert" className="text-status-failed">{problem}</p>}
           </div>
         );

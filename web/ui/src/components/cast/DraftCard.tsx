@@ -57,7 +57,7 @@ export function DraftCard({ draft: d }: { draft: CastDraftRow }) {
           <DiscardDraftDialog
             open={discarding}
             onClose={closeDiscard}
-            draft={{ id: d.id, name: d.name, images: d.images, totals: d.totals, pending }}
+            draft={{ id: d.id, name: d.name, images: d.images, done: d.done, totals: d.totals, pending }}
             onDiscarded={leave}
           />
         </>

@@ -223,11 +223,9 @@ const journal = mode === 'jerr-unsent' || mode === 'jerr-receipt'
     images: { [id]: { status: 'submitted', submits: 1, requestId: 'req_fake', submittedAt: at, error: null } } }
   : { v: 1, batchId: bid, pid: process.pid, startedAt: at, endedAt: at, state: 'done',
     images: { [id]: { status: 'done', submits: 1, requestId: 'req_fake', submittedAt: at, completedAt: at, file: 'images/' + id + '.png', width: 4, height: 4, error: null } } };
-fs.writeFileSync(path.join(dir, 'batches', bid + '.journal.json'), JSON.stringify(journal));
-// eacces: the journal is written — and then nobody can read the batches folder any more.
-if (mode === 'eacces') fs.chmodSync(path.join(dir, 'batches'), 0o000);
 // jerr-cancel: it keeps running until it is cancelled; on SIGTERM it prints what it bought (the final
-// journal write having failed) and exits, as cast-images does.
+// journal write having failed) and exits, as cast-images does. Listening BEFORE the journal exists: the
+// test cancels as soon as it sees that file.
 if (mode === 'jerr-cancel') {
   process.on('SIGTERM', () => {
     const t = { ok: false, journalError: 'batch ' + bid + ' ran, but its journal could not be written (disk full).', draftId: req.draftId, batchId: bid, state: 'cancelled',
@@ -235,6 +233,11 @@ if (mode === 'jerr-cancel') {
       submits: 1, estUsd: 0.0527, billedUsd: 0.07, journal: 'batches/' + bid + '.journal.json' };
     process.stdout.write(JSON.stringify(t) + '\\n', () => process.exit(0));
   });
+}
+fs.writeFileSync(path.join(dir, 'batches', bid + '.journal.json'), JSON.stringify(journal));
+// eacces: the journal is written — and then nobody can read the batches folder any more.
+if (mode === 'eacces') fs.chmodSync(path.join(dir, 'batches'), 0o000);
+if (mode === 'jerr-cancel') {
   setInterval(() => {}, 1000);
 } else {
 process.stderr.write('▶ Cast batch ' + bid + ' — 1 × ' + req.model + ' (' + req.kind + ')\\n');

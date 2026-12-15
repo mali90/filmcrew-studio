@@ -107,19 +107,25 @@ const inShort = (text: string, max = 140): string => {
 /** A full stop, unless the words were cut off. */
 const stopped = (text: string): string => (text.endsWith('…') ? text : `${text}.`);
 
-/** The engine names the endpoint first, and that the request was rejected: a tile says both itself. */
-const bare = (message: string): string => message.replace(/^(fal|Segmind) \S+: /, '').replace(/^the request was rejected(?: as invalid)? \((HTTP \d{3})\)/, '$1');
+/** The engine names the endpoint first — with the job and how it ended, once there is one — and that the request was
+ *  rejected: a tile says all of that itself, and a request id beside an endpoint would fill it. */
+const bare = (message: string): string => message.replace(/^(fal|Segmind) (job \S+ on \S+( ended)?( [A-Z_]+:)?|\S+:) /, '').replace(/^the request was rejected(?: as invalid)? \((HTTP \d{3})\)/, '$1');
+
+/** The sentence in a provider's answer that came as JSON, under "msg"; null without one. */
+function sentenceIn(answer: string): string | null {
+  const [, msg, closed] = /"msg"\s*:\s*"([^"]+)("?)/.exec(answer) ?? [];
+  return msg ? `${msg}${closed ? '' : '…'}` : null; // not closed: the engine cut it off there
+}
 
 /**
  * Why a provider refused an image, in the provider's words — or null when it gave none a person could
- * read. The engine's message is a sentence of its own with those words in [brackets] at the end, cut off at
- * 160 characters; behind an HTTP status they are often JSON, with the sentence under "msg".
+ * read. The engine's message is a sentence of its own with the start of the answer in [brackets] at the end (400
+ * characters, or fewer where the message was cut): the job or the HTTP status comes first, then the words.
  */
 export function refusalReason(message: string | null | undefined): string | null {
   if (!message) return null;
-  const detail = (/\[(.*)\]$/.exec(message)?.[1] ?? message).replace(/^.*\bHTTP \d{3}\b[^:]*:\s*/, '');
-  const [, msg, closed] = /"msg"\s*:\s*"([^"]+)("?)/.exec(detail) ?? [];
-  const said = msg ? `${msg}${closed ? '' : '…'}` : detail.replace(/\bcontent_policy_violation\b[\s:—-]*/gi, '');
+  const detail = (/\[(.*?)\]?$/s.exec(message)?.[1] ?? message).replace(/^(.*\bHTTP \d{3}\b|(fal|Segmind) job \S+ on )[^:]*:\s*/, '');
+  const said = sentenceIn(detail) ?? detail.replace(/\bcontent_policy_violation\b[\s:—-]*/gi, '');
   return said.trim() && !/[{}[\]"]/.test(said) ? inShort(said, 80) : null;
 }
 
@@ -132,7 +138,8 @@ export function refusalCopy(image: CastImage, model: string, provider: string): 
 /** What a failed image's tile says. "Rejected" is only for a request the provider turned down; one it took
  *  and could not finish may be on the bill, and one that never left is not. */
 export function failureCopy(image: CastImage, provider: string): string {
-  const why = inShort(bare(image.error?.message ?? 'no reason given'));
+  const message = image.error?.message ?? 'no reason given';
+  const why = inShort((wasSent(image) && sentenceIn(message)) || bare(message));
   if (wasSent(image)) return `${provider} could not finish this image — ${stopped(why)} It may still have been billed. We never retry on our own.`;
   if (/^not (sent|queued)\b/i.test(why)) return `${stopped(why)} Nothing was billed. We never retry on our own.`;
   return `${provider} rejected this request — ${stopped(why)} We never retry on our own.`;

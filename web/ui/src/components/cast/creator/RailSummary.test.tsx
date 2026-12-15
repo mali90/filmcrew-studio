@@ -38,7 +38,7 @@ describe('RailSummary', () => {
   it('an unknown price is said, and so is what may have been billed', () => {
     mount(makeCastDraft({ totals: { ...makeCastDraft().totals, estUsd: 0, unpriced: true, counts: { refused: 2, unconfirmed: 0 } } }));
     expect(screen.getByText('spent so far: unpriced images')).toBeInTheDocument();
-    expect(screen.getByText('may have billed: rate not on file — 2 refused')).toBeInTheDocument();
+    expect(screen.getByText('may have billed: part of that, rate not on file — 2 refused')).toBeInTheDocument();
     expect(pageText()).not.toMatch(/\$0/);
   });
 });

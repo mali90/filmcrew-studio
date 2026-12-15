@@ -5,12 +5,12 @@
 // a step is held here: the words not saved yet, and the purchase that creates the draft.
 import { useCallback, useEffect, useRef, useState, type ComponentType, type ReactNode } from 'react';
 import { Link, useNavigate, useParams } from 'react-router-dom';
-import { useQuery } from '@tanstack/react-query';
+import { useQuery, useQueryClient } from '@tanstack/react-query';
 import { ArrowLeft, UserX } from 'lucide-react';
 import type { CastDraft, CastImageModelsResponse } from '../../../shared/api-types';
 import { api, ApiClientError } from '../api/client';
 import { useDraftEvents } from '../api/useDraftEvents';
-import { CharacterRail, ForwardButton, UNNAMED, type ForwardAction } from '../components/cast/creator/CharacterRail';
+import { CharacterRail, ForwardButton, RailFooter, UNNAMED, type ForwardAction } from '../components/cast/creator/CharacterRail';
 import { TEXT_LINK } from '../components/cast/creator/common';
 import { CreatorStepper } from '../components/cast/creator/CreatorStepper';
 import { clearBrief, forgetDraft, readBrief, readLastDraft, readStep, readVisit, writeBrief, writeLastDraft, writeStep, writeVisit, type CreatorBrief } from '../components/cast/creator/creator-storage';
@@ -79,7 +79,8 @@ export default function CastCreatorPage() {
 function NewCreator({ first }: { first: FirstBatch }) {
   const [brief, setBrief] = useState(readBrief);
   const onBrief = (next: CreatorBrief) => { writeBrief(next); setBrief(next); };
-  const [step, go] = useState<CreatorStep>('describe');
+  const [step, setStep] = useState<CreatorStep>('describe');
+  const go = (next: CreatorStep) => { if (!stepLocks({ description: brief.description, hero: null })[next]) setStep(next); };
   const nameIssue = useNameCheck(settlesName(step));
   return (
     <CreatorFrame
@@ -149,6 +150,7 @@ function DraftCreator({ id, ...rest }: { id: string } & Opened) {
 
 function OpenDraft({ draft, first, landing }: { draft: CastDraft } & Opened) {
   const navigate = useNavigate();
+  const qc = useQueryClient();
   const [step, setStep] = useState(() => resumeStep(draft, readStep(draft.id)));
   const checkName = useNameCheck(settlesName(step));
   const nameIssue: NameIssue = (name) => (draft.status === 'open' ? checkName(name) : null); // once it is being saved, that name in the cast is its own
@@ -157,6 +159,9 @@ function OpenDraft({ draft, first, landing }: { draft: CastDraft } & Opened) {
   const profileDraft = useProfileDraft(draft, text, landing?.profile ?? null);
   const [notice, setNotice] = useState(landing?.notice ?? null);
   const go = (next: CreatorStep) => {
+    // asked of the newest draft: a look chosen this very moment opens Views before this page has it
+    const { selection } = qc.getQueryData<{ draft: CastDraft }>(['cast-draft', draft.id])?.draft ?? draft;
+    if (stepLocks({ description: autosave.brief.description, hero: selection.hero })[next]) return;
     autosave.flush(); // the next step works on the draft, so it must not wait for the typing to rest
     text.flush();
     setNotice(null);
@@ -205,14 +210,14 @@ function OpenDraft({ draft, first, landing }: { draft: CastDraft } & Opened) {
       <DiscardDraftDialog
         open={discarding}
         onClose={closeDiscard}
-        draft={{ id: draft.id, name: draft.brief.name, images: draft.images.length, totals: draft.totals, pending }}
+        draft={{ id: draft.id, name: draft.brief.name, images: draft.images.length, done: draft.images.filter((i) => i.status === 'done').length, totals: draft.totals, pending }}
         onDiscarded={() => navigate('/cast')}
       />
     </>
   );
 }
 
-function CreatorFrame({ step, go: goTo, keptAs, onDiscard, beside, ...stepProps }: Omit<StepProps, 'go' | 'descriptionRef'> & {
+function CreatorFrame({ step, go: goTo, keptAs, onDiscard, beside, ...stepProps }: Omit<StepProps, 'go' | 'locks' | 'descriptionRef'> & {
   step: CreatorStep;
   go: (step: CreatorStep) => void;
   /** Where the person's words are kept right now. */
@@ -263,8 +268,12 @@ function CreatorFrame({ step, go: goTo, keptAs, onDiscard, beside, ...stepProps 
           {/* the margin keeps the heading clear of the two sticky bars when focus scrolls it into view */}
           <h2 ref={heading} tabIndex={-1} className="scroll-mt-32 text-title text-ink outline-none">{HEADINGS[step]}</h2>
           {stuck && <p role="alert" className="max-w-[640px] text-caption text-status-warn">{stuck}</p>}
-          <Body {...stepProps} go={go} descriptionRef={description} />
-          {forward && <div className="lg:hidden"><ForwardButton forward={forward} /></div>}
+          <Body {...stepProps} go={go} locks={locks} descriptionRef={description} />
+          {/* what ends the rail, where there is no rail */}
+          <div className="space-y-4 lg:hidden">
+            {forward && <ForwardButton forward={forward} />}
+            <RailFooter autosave={keptAs} onDiscard={onDiscard} />
+          </div>
         </div>
         <CharacterRail
           draft={draft}

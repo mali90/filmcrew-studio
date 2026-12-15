@@ -1,7 +1,7 @@
 // Step 5 — what will be in the cast (ux-spec §3.5): the name, the files a save writes, in the order they are
 // sent to a video model, and what still stands in the way. The save itself (useCharacterSave) is the button
 // in the rail; it writes local files and buys nothing.
-import type { ReactNode } from 'react';
+import { useId, type ReactNode } from 'react';
 import { Link } from 'react-router-dom';
 import type { CastDraft } from '../../../../../shared/api-types';
 import { VIEWS } from '../../../../../shared/cast-styles';
@@ -19,7 +19,8 @@ import type { StepProps } from './step-props';
 import { saveBlockers } from './useCharacterSave';
 import type { ProfileText } from './useProfileText';
 
-export function SaveStep({ draft, brief, onBrief, go, autosave, first, nameIssue, profile, save }: StepProps) {
+export function SaveStep({ draft, brief, onBrief, go, locks, autosave, first, nameIssue, profile, save }: StepProps) {
+  const lockId = useId();
   if (draft?.status === 'committed') {
     return (
       <p className="text-body text-ink-secondary">
@@ -50,8 +51,9 @@ export function SaveStep({ draft, brief, onBrief, go, autosave, first, nameIssue
         </Row>
         <Row label="Images">{draft?.selection.hero ? <Images draft={draft} name={issue ? '' : brief.name} /> : '—'}</Row>
         <Row label="Profile">
-          {text ? <ProfileExcerpt text={text} name={brief.name} /> : 'Nothing written yet.'}
-          <Button variant="quiet" size="sm" className="-ml-2.5 mt-1" onClick={() => go('profile')}>Edit the profile</Button>
+          {text ? <ProfileExcerpt text={text} name={brief.name} /> : <p>Nothing written yet.</p>}
+          <Button variant="quiet" size="sm" className="-ml-2.5 mt-1" disabled={!!locks.profile} aria-describedby={locks.profile ? lockId : undefined} onClick={() => go('profile')}>Edit the profile</Button>
+          {locks.profile && <p id={lockId} className="text-caption text-ink-muted">{locks.profile}</p>}
         </Row>
         <Row label="Spent so far">{castSpendLabel(draft?.totals)}</Row>
       </dl>
@@ -80,16 +82,19 @@ function Row({ label, children }: { label: string; children: ReactNode }) {
   );
 }
 
-/** Each image of the set with the file it becomes; before there is a name, only with what it shows. */
+/** Each image of the set with the file it becomes and what it shows; before there is a name, with that alone. */
 function Images({ draft, name }: { draft: CastDraft; name: string }) {
   return (
     <ul aria-label="Files a save writes" className="flex flex-wrap gap-3">
       {savedImages(draft, name).map(({ image, view, file }) => {
         const shows = VIEWS.find((v) => v.id === view)?.label ?? 'Extra';
         return (
-          <li key={image.id} className="w-28">
+          <li key={image.id} className="min-w-28 max-w-full">
             {image.url && <img src={image.url} alt={`${shows} view`} className="h-[72px] w-[72px] rounded-r1 border border-line bg-stage object-contain" />}
-            <p className="mt-1 break-words font-mono text-caption text-ink-secondary">{name.trim() && `${file} · `}{shows.toLowerCase()}</p>
+            <div className="mt-1 text-caption text-ink-muted">
+              {name.trim() && <p className="break-words font-mono text-ink-secondary">{file}</p>}
+              <p>{shows.toLowerCase()}</p>
+            </div>
           </li>
         );
       })}
@@ -99,7 +104,7 @@ function Images({ draft, name }: { draft: CastDraft; name: string }) {
 
 /** The text a save would write, as it was last read: the save sends back the revision of this one. */
 function ProfileExcerpt({ text: { current, unread }, name }: { text: ProfileText; name: string }) {
-  if (!current) return <span className="text-ink-muted">{unread ? '—' : 'Reading…'}</span>;
+  if (!current) return <p className="text-ink-muted">{unread ? '—' : 'Reading…'}</p>;
   const written = current.source === 'template' ? '' : current.text ?? '';
   const note = profileNameNote(written, name);
   return (

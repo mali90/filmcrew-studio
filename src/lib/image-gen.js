@@ -185,11 +185,11 @@ function acceptedFailure(err, { provider, who, requestId }) {
 }
 
 // segmind.js is shared with the video renders and is used here exactly as it is. Its submit errors
-// carry only `noRetry` and its wait errors carry nothing, so the facts the journal needs ("this
-// submit MAY have queued a job", "the job itself ended FAILED", "the record expired") are read from
-// its own sentences. The real segmind.js runs against the mock in cast-images-money #1/#2/#6 and
-// cast-image-gen "a FAILED job is final", so a reworded message fails a test instead of quietly
-// changing what the ledger says may have been billed.
+// carry only `noRetry` and its wait errors carry nothing (a moderation flag, the answer behind it as
+// its `cause`), so the facts the journal needs ("this submit MAY have queued a job", "the job itself
+// ended FAILED", "the record expired") are read from its own sentences. The real segmind.js runs
+// against the mock in cast-images-money #1/#2/#6 and cast-image-gen "a FAILED job is final", so a
+// reworded message fails a test instead of quietly changing what the ledger says may have been billed.
 /** The only submit answers that PROVE nothing was queued: 401/403/404/406 and a 400/422 (a 400/422
  *  that flagged the prompt comes back already reworded by contentPolicyError). */
 const SG_REJECTED_RE = /^Segmind \S+: (insufficient credits|HTTP 40[134] |the request was rejected as invalid |the generated video was flagged by content moderation )/;
@@ -198,8 +198,6 @@ const SG_JOB_END_RE = /^Segmind job \S+ on \S+ ([A-Z_]+): /;
 const SG_EXPIRED_RE = /request record has expired \(HTTP 404\)/;
 /** contentPolicyError's sentence — only ever built from Segmind's own FAILED or 400/422 answer. */
 const SG_FLAGGED_RE = /^Segmind \S+: the generated video was flagged by content moderation /;
-/** contentPolicyError keeps the provider's own words in a trailing [ … ]. */
-const SG_WRAPPED_RE = / \[([^]*)\]$/;
 
 /** Annotate a Segmind error with the flags submitOutcome/acceptedFailure read (fal's carry them already). */
 function segmindFacts(err, phase) {
@@ -215,9 +213,7 @@ function segmindFacts(err, phase) {
   }
   if (SG_FLAGGED_RE.test(String(err.message))) {
     // segmind.js's contentPolicyError: Segmind's own verdict (a FAILED job, or a 400/422 on the
-    // submit), worded for a generated VIDEO; the image wording is rebuilt from its own detail.
-    const inner = SG_WRAPPED_RE.exec(err.message)?.[1];
-    if (inner && err.cause == null) err.cause = new Error(inner);
+    // submit), worded for a generated VIDEO; the image wording is rebuilt from its `cause`.
     if (phase === 'wait') err.jobState = 'FAILED';
     return err;
   }

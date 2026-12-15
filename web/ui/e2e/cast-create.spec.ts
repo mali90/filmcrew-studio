@@ -375,7 +375,7 @@ test('an image that was accepted and never came back is fetched by "Check again"
   await expect(check).toBeVisible({ timeout: 60_000 });
   await expect(page.getByRole('group', { name: 'Look 1', exact: true })).toContainText('Outcome unknown');
   await expect(page.getByText(/fal\.ai may have accepted this request, so it may have been billed/)).toBeVisible();
-  await expect(rail(page)).toContainText('up to ≈ $0.05 — 1 unconfirmed');
+  await expect(rail(page)).toContainText('≈ $0.05 of that — 1 unconfirmed');
   await expect(page.getByRole('button', { name: /try again|retry/i }), 'nothing here offers to buy it again').toHaveCount(0);
 
   await page.reload(); // …and coming back to it sends nothing either
@@ -401,7 +401,7 @@ test('a refused look says who refused it and that it may still bill, and is neve
   const refused = page.getByText(/^GPT Image 2\.6 Sunburst on fal\.ai refused this image — reason: .+ It may still bill — the provider doesn't say\.$/);
   await expect(refused).toBeVisible({ timeout: 60_000 });
   await expect(radios(page), 'the other one arrived').toHaveCount(1, { timeout: 60_000 });
-  await expect(rail(page)).toContainText('up to ≈ $0.05 — 1 refused');
+  await expect(rail(page)).toContainText('≈ $0.05 of that — 1 refused');
   await expect(page.getByRole('button', { name: /try again|check again/i })).toHaveCount(0);
   await page.waitForTimeout(1500);
   expect((await draft(request, id)).images.map((i) => i.status).sort()).toEqual(['done', 'refused']);

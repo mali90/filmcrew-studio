@@ -93,10 +93,10 @@ function Row({ batch: b, isNew, actions, children }: { batch: LookBatch; isNew: 
       {b.batch?.instruction && <p className="truncate text-caption text-ink-muted" title={b.batch.instruction}>“{b.batch.instruction}”</p>}
       <div className="flex flex-wrap gap-2">{children}</div>
       {missing && (
-        <div className="flex flex-wrap items-center gap-x-2 gap-y-1">
+        <div className="flex flex-wrap items-center gap-x-4 gap-y-1">
           <p className="tnum text-caption text-ink-muted">{missing}</p>
           {b.tiles.some((t) => t.canCheck) && (
-            <CheckAgain checking={actions.isChecking(b.id) || b.tiles.some((t) => t.checking)} onClick={() => actions.check(b.id)} />
+            <CheckAgain className="-ml-2.5" checking={actions.isChecking(b.id) || b.tiles.some((t) => t.checking)} onClick={() => actions.check(b.id)} />
           )}
         </div>
       )}

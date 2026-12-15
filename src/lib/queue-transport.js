@@ -69,9 +69,11 @@ export function contentPolicyError(err, endpoint, provider = 'fal') {
  * The same refusal for a generated IMAGE (cast creation). Same token, so isContentPolicyError and the
  * web banner still recognise it; `kind: 'refused'` is what the draft records. It never suggests a
  * free retry: a refused image may still bill, and generating again is a new paid image.
+ * It keeps more of the answer than its twin: the image's tile quotes the provider's own sentence, which
+ * comes after the job id and the endpoint — with a real id, 160 characters end before it.
  */
 export function imageContentPolicyError(err, target, provider = 'fal') {
-  return Object.assign(new Error(`${provider} ${target}: the generated image was flagged by content moderation as sensitive (content_policy_violation) — often a false positive on a benign description. Reword the description and generate again; the provider may still charge for refused images. [${String(err?.message ?? '').slice(0, 160)}]`), { kind: 'refused' });
+  return Object.assign(new Error(`${provider} ${target}: the generated image was flagged by content moderation as sensitive (content_policy_violation) — often a false positive on a benign description. Reword the description and generate again; the provider may still charge for refused images. [${String(err?.message ?? '').slice(0, 400)}]`), { kind: 'refused' });
 }
 
 /**

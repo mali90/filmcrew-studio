@@ -1,6 +1,7 @@
 // The creator's side rail: who this character is so far, what they have cost, and the one way forward
 // (ux-spec §3.0, §5.3). Paid buttons never live here — they sit at their decision in the main column —
-// so whatever this button does is a local change. Below lg the rail gives way to RailSummary.
+// so whatever this button does is a local change. Below lg the rail gives way to RailSummary, and what stands at
+// its end — the way forward, and the footer — to a second copy at the end of the main column.
 import { useId } from 'react';
 import { UserPlus } from 'lucide-react';
 import clsx from 'clsx';
@@ -57,6 +58,23 @@ export function ForwardButton({ forward }: { forward: ForwardAction }) {
   );
 }
 
+/** Where the person's words are kept, and the way to be rid of the draft. Rendered twice, as ForwardButton is, and
+ *  each copy must stand INSIDE what CSS hides (display: none): its live region would be read out beside the other's. */
+export function RailFooter({ autosave, onDiscard }: {
+  /** Where the person's words are kept right now ("Draft saved · 2m ago"). */
+  autosave?: string;
+  /** Opens the discard dialog. Offered only for a draft: before one there is nothing on disk. */
+  onDiscard?: (() => void) | null;
+}) {
+  if (!autosave && !onDiscard) return null;
+  return (
+    <div className="flex items-center justify-between gap-3 border-t border-line pt-3">
+      <p role="status" className="text-caption text-ink-muted">{autosave}</p>
+      {onDiscard && <Button variant="destructive" size="sm" className="shrink-0" onClick={onDiscard}>Discard draft</Button>}
+    </div>
+  );
+}
+
 /** Square, but never so tall that a laptop screen pushes the way forward below its edge: the button is in
  *  a sticky rail to stay in reach. The image is fitted, not cropped — this is where it is looked at. */
 const PREVIEW = 'aspect-square max-h-[30vh] w-full rounded-r2 border border-line';
@@ -108,9 +126,7 @@ export function CharacterRail({ draft, brief, selected, modelName, forward, auto
   /** "GPT Image 2.6 Sunburst on fal.ai"; null while it is not known. */
   modelName: string | null;
   forward?: ForwardAction | null;
-  /** Where the person's words are kept right now ("Draft saved · 2m ago"). */
   autosave?: string;
-  /** Opens the discard dialog. Offered only for a draft: before one there is nothing on disk. */
   onDiscard?: () => void;
 }) {
   const inDoubt = mayHaveBilledLabel(draft?.totals);
@@ -141,12 +157,7 @@ export function CharacterRail({ draft, brief, selected, modelName, forward, auto
       </dl>
       {draft && <SetStrip draft={draft} />}
       {forward && <ForwardButton forward={forward} />}
-      {(autosave || (draft && onDiscard)) && (
-        <div className="flex items-center justify-between gap-3 border-t border-line pt-3">
-          <p role="status" className="text-caption text-ink-muted">{autosave}</p>
-          {draft && onDiscard && <Button variant="destructive" size="sm" className="shrink-0" onClick={onDiscard}>Discard draft</Button>}
-        </div>
-      )}
+      <RailFooter autosave={autosave} onDiscard={draft && onDiscard} />
     </aside>
   );
 }

@@ -37,15 +37,16 @@ export const castSpendLabel = (totals: CastTotals | null | undefined) => {
   return submits ? usd(0) : 'nothing yet'; // sent and known to be $0, or never sent at all
 };
 
-/** What refused and unconfirmed images may have added to the bill; null when nothing is in doubt. (A
- *  refused image whose receipt arrived is not in doubt: it is in the billed figure already.) */
+/** How much of castSpendLabel's sum stands for refused and unconfirmed images, which may or may not have been
+ *  charged. The sum has it already (ledgerTotals), so it is worded as a part of it. Null when nothing is in doubt:
+ *  a refused image whose receipt arrived is not. */
 export const mayHaveBilledLabel = (totals: CastTotals | null | undefined) => {
   if (!totals) return null;
   const { mayHaveBilledUsd, unpriced, counts: { refused, unconfirmed } } = totals;
   const why = [refused ? `${refused} refused` : '', unconfirmed ? `${unconfirmed} unconfirmed` : ''].filter(Boolean).join(', ');
   if (!why || (!mayHaveBilledUsd && !unpriced)) return null;
-  if (!mayHaveBilledUsd) return `rate not on file — ${why}`;
-  return `up to ≈ ${usd(mayHaveBilledUsd)}${unpriced ? ' + unpriced images' : ''} — ${why}`;
+  if (!mayHaveBilledUsd) return `part of that, rate not on file — ${why}`;
+  return `≈ ${usd(mayHaveBilledUsd)} of that${unpriced ? ', unpriced images not counted' : ''} — ${why}`;
 };
 
 export const elapsed = (ms: number | null | undefined) => {

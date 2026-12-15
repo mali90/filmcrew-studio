@@ -94,7 +94,7 @@ describe('CharacterRail — the facts', () => {
   it('refused and unconfirmed images may have been billed, and it says how much', () => {
     const totals = { ...makeCastDraft().totals, mayHaveBilledUsd: 0.1054, counts: { refused: 1, unconfirmed: 1 } };
     mount(makeCastDraft({ totals }));
-    expect(fact('may have billed')).toBe('up to ≈ $0.11 — 1 refused, 1 unconfirmed');
+    expect(fact('may have billed')).toBe('≈ $0.11 of that — 1 refused, 1 unconfirmed');
   });
 
   it('before a draft nothing has been spent', () => {

@@ -48,9 +48,9 @@ function Well({ tone = 'quiet', pill, children, foot }: { tone?: keyof typeof TO
 /** Where the keyboard's place goes when a tile's button is gone: the picture that came of it, or the tile. */
 const pictureOrTile = (root: HTMLElement) => root.querySelector<HTMLElement>('[role="radio"]') ?? root;
 
-/** Free: it fetches what the provider may already have made. */
-export const CheckAgain = ({ checking, onClick }: { checking: boolean; onClick: () => void }) => (
-  <Button variant="ghost" size="sm" loading={checking} onClick={onClick}>{checking ? 'Checking…' : 'Check again'}</Button>
+/** Free: it fetches what the provider may already have made. (Under a text: `-ml-2.5`, so that its words line up.) */
+export const CheckAgain = ({ checking, onClick, className }: { checking: boolean; onClick: () => void; className?: string }) => (
+  <Button variant="ghost" size="sm" className={className} loading={checking} onClick={onClick}>{checking ? 'Checking…' : 'Check again'}</Button>
 );
 
 function Outcome({ tile, onCheck, checking }: Pick<CandidateTileProps, 'tile' | 'onCheck' | 'checking'>) {

@@ -8,8 +8,8 @@
 //     own cover image, and 'Generating' while work is pending
 //   · with no characters but a draft, the 'No characters yet' empty state gives way to the
 //     'New character' tile
-//   · the card's discard asks in the same dialog as the creator's, with the count the LIST shows, and
-//     sends DELETE …/drafts/:id?images=<that count>; the card then goes
+//   · the card's discard asks in the same dialog as the creator's, speaks of the pictures the card counts, and
+//     sends DELETE …/drafts/:id?images=<every image the LIST says the draft has>; the card then goes
 import { render, screen, waitFor, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
@@ -97,7 +97,7 @@ describe('Cast — drafts in progress', () => {
     expect(screen.getAllByRole('link', { name: /new character/i })[0]).toHaveAttribute('href', '/cast/new');
   });
 
-  it('discarding from the card confirms the count the list showed, and the card goes', async () => {
+  it('discarding from the card names the pictures it counts, confirms all the list showed, and the card goes', async () => {
     withCharacters();
     const list = serveDrafts([makeCastDraftRow({ images: 11, done: 9, totals: { ...makeCastDraftRow().totals, estUsd: 0.5797, submits: 11 } })]);
     server.use(http.delete('/api/cast/drafts/:id', ({ params, request }) => {
@@ -109,7 +109,7 @@ describe('Cast — drafts in progress', () => {
     await screen.findByRole('link', { name: 'Continue Bea (draft)' });
     await userEvent.click(screen.getByRole('button', { name: /discard.*bea/i }));
     const dialog = await screen.findByRole('dialog', { name: 'Discard this draft?' });
-    expect(dialog).toHaveTextContent(/11 generated images/);
+    expect(dialog, 'two of the eleven never became a picture').toHaveTextContent(/\b9 generated images\b/);
     expect(dialog).toHaveTextContent('≈ $0.58');
     await userEvent.click(within(dialog).getByRole('button', { name: 'Discard draft' }));
     await waitFor(() => expect(requestsTo(seen, 'DELETE', `/api/cast/drafts/${D}`).map((r) => r.search)).toEqual(['?images=11']));

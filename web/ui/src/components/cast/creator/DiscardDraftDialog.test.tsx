@@ -2,8 +2,8 @@
 // the creator, and the new count after a 409, are in CastCreator.discard.test.tsx.)
 //
 // SPEC (A3-3, ux-spec §5.6 with the hard delete):
-//   · the count and the spend it names, and "can't be undone"; nothing about money when nothing was sent
-//   · 'Keep it' sends nothing; 'Discard draft' sends exactly DELETE …/drafts/:id?images=<the count shown>
+//   · the pictures there are and the spend, and "can't be undone"; nothing about money when nothing was sent
+//   · 'Keep it' sends nothing; 'Discard draft' sends exactly DELETE …/drafts/:id?images=<all the draft lists>
 //   · pending work — a batch, or a profile being drafted — turns the button off and says which
 //   · a refusal shows the server's words, reads the draft and the list again, and sends nothing more
 //   · only the draft that went is forgotten by this browser
@@ -19,7 +19,7 @@ import { DiscardDraftDialog, type DiscardTarget } from './DiscardDraftDialog';
 
 const OTHER = '20261212-120000-0001';
 const target = (over: Partial<DiscardTarget> = {}): DiscardTarget => ({
-  id: D, name: 'Bea', images: 11, totals: { ...makeCastDraft().totals, estUsd: 0.5474, submits: 11 }, pending: null, ...over,
+  id: D, name: 'Bea', images: 11, done: 9, totals: { ...makeCastDraft().totals, estUsd: 0.5474, submits: 11 }, pending: null, ...over,
 });
 
 /** The dialog over a client that already holds the draft, the list and another draft. */
@@ -47,13 +47,18 @@ beforeEach(() => { restoreStorage = installStorage({
 afterEach(() => restoreStorage());
 
 describe('DiscardDraftDialog — what it says', () => {
-  it('the count, the spend, and that it is final', () => {
+  it('the pictures there are, the spend, and that it is final', () => {
     const { box } = mount();
-    expect(box).toHaveTextContent("This deletes Bea and its 11 generated images from disk. It can't be undone, and the ≈ $0.55 already spent isn't refunded.");
+    expect(box).toHaveTextContent("This deletes Bea and its 9 generated images from disk. It can't be undone, and the ≈ $0.55 already spent isn't refunded.");
+  });
+
+  it('requests that brought no picture: none is spoken of, what they may have cost is', () => {
+    const { box } = mount(target({ images: 2, done: 0, totals: { ...makeCastDraft().totals, estUsd: 0.1054, submits: 2 } }));
+    expect(box).toHaveTextContent("This deletes Bea from disk. It can't be undone, and the ≈ $0.11 already spent isn't refunded.");
   });
 
   it('an unnamed draft nothing was sent for: no images, no money', () => {
-    const { box } = mount(target({ name: ' ', images: 0, totals: { ...makeCastDraft().totals, estUsd: 0, submits: 0 } }));
+    const { box } = mount(target({ name: ' ', images: 0, done: 0, totals: { ...makeCastDraft().totals, estUsd: 0, submits: 0 } }));
     expect(box).toHaveTextContent("This deletes this character from disk. It can't be undone.");
     expect(box).not.toHaveTextContent(/spent|\$/);
   });
@@ -85,7 +90,7 @@ describe('DiscardDraftDialog — what it sends', () => {
     expect(changesIn(seen)).toEqual([]);
   });
 
-  it('Discard draft: one DELETE confirming the count shown; this draft is forgotten, no other', async () => {
+  it('Discard draft: one DELETE confirming all the draft lists; this draft is forgotten, no other', async () => {
     const seen = recordRequests();
     answerDelete(() => HttpResponse.json({ deleted: D, images: 11 }));
     const { discard, stale, onDiscarded } = mount();

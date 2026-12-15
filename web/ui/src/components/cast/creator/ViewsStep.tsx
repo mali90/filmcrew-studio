@@ -25,7 +25,7 @@ import { useBatchActions, type BatchActions } from './useBatchActions';
 import { rootItself, useKeptFocus } from './useKeptFocus';
 import type { ViewSet } from './useViewSet';
 
-export function ViewsStep({ draft, brief, go, autosave, set }: StepProps) {
+export function ViewsStep({ draft, brief, go, locks, autosave, set }: StepProps) {
   const modelsQ = useQuery({ queryKey: ['cast-image-models'], queryFn: api.castImageModels });
   const actions = useBatchActions(draft?.id);
   const [picked, setPicked] = useState<CastViewId | null>(null);
@@ -64,7 +64,7 @@ export function ViewsStep({ draft, brief, go, autosave, set }: StepProps) {
       </div>
 
       <SlotGrid slots={slots} selected={slot?.view ?? null} onSelect={setPicked} onAdd={isOpen ? set.add : undefined} actions={actions}>
-        {slot && <PickedSlot key={slot.view} slot={slot} set={isOpen ? set : null} order={order} onChangeLook={() => go('look')} />}
+        {slot && <PickedSlot key={slot.view} slot={slot} set={isOpen ? set : null} order={order} onChangeLook={() => go('look')} lookLock={locks.look} />}
       </SlotGrid>
       <p className="max-w-[640px] text-caption text-ink-muted">Kling uses the first four per character — Front as the face. Seedance can carry more.</p>
 
@@ -119,12 +119,14 @@ function UnderWay({ batch, draft, actions }: { batch: CastBatch; draft: CastDraf
 
 /** What can be done about the picked slot. A redraw is always drawn from the chosen look, never from the view
  *  it replaces: each step away from the look would drift a little further from the face. */
-function PickedSlot({ slot, set, order, onChangeLook }: {
+function PickedSlot({ slot, set, order, onChangeLook, lookLock }: {
   slot: Slot;
   /** Null where the set takes no more changes. */
   set: ViewSet | null;
   order: { terms: DraftTerms | null; hero: string; onPlaced: (batchId: string) => void };
   onChangeLook: () => void;
+  /** Why the Look step does not open. */
+  lookLock: string | null;
 }) {
   const id = useId();
   const { view, label, locked, takes, chosen, coming, request, removable } = slot;
@@ -145,7 +147,8 @@ function PickedSlot({ slot, set, order, onChangeLook }: {
         {view === 'custom' && request?.text && <p className="min-w-0 truncate text-caption text-ink-muted" title={request.text}>“{request.text}”</p>}
         {set && (
           <div className="ml-auto flex items-center gap-2">
-            {locked && <Button variant="ghost" size="sm" onClick={onChangeLook}>Change look</Button>}
+            {locked && lookLock && <p id={`${id}-lock`} className="text-caption text-ink-muted">{lookLock}</p>}
+            {locked && <Button variant="ghost" size="sm" disabled={!!lookLock} aria-describedby={lookLock ? `${id}-lock` : undefined} onClick={onChangeLook}>Change look</Button>}
             {!locked && !chosen && takes.length > 0 && <Button variant="ghost" size="sm" onClick={() => set.keep(view)}>Put it in the set</Button>}
             {removable && <Button variant="destructive" size="sm" onClick={() => set.remove(view)}>Remove from set</Button>}
           </div>

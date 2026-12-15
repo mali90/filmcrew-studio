@@ -88,6 +88,10 @@ function detailOf(body) {
 /** Mark an error as "asking again cannot help" — the submit loop must not retry it. */
 const noRetry = (err) => Object.assign(err, { noRetry: true });
 
+/** A moderation flag, worded for a render. The message keeps the start of Segmind's answer; all of it is the
+ *  `cause`, which cast images word their own refusal from. */
+const flagged = (err, slug) => Object.assign(contentPolicyError(err, slug, 'Segmind'), { cause: err });
+
 /** Classify a non-2xx answer to a SUBMIT. Nothing is queued yet, so only `noRetry` is at stake. */
 function submitError(slug, { status, body }) {
   const detail = detailOf(body);
@@ -103,7 +107,7 @@ function submitError(slug, { status, body }) {
   if (status === 400 || status === 422) {
     const err = new Error(`Segmind ${slug}: the request was rejected as invalid (HTTP ${status}): ${detail}`);
     // Moderation can bite at submit time too — keep the token so the web banner still lights up.
-    return noRetry(isContentPolicyError(err) ? contentPolicyError(err, slug, 'Segmind') : err);
+    return noRetry(isContentPolicyError(err) ? flagged(err, slug) : err);
   }
   if (status === 429) {
     // Rate-limited IS a rejection — nothing was queued, a resubmit is safe.
@@ -270,7 +274,7 @@ export async function awaitSegmind(job, { timeoutMs, intervalMs, signal, bodyDea
   if (state !== 'COMPLETED') {
     const err = new Error(`Segmind job ${requestId} on ${slug} ${state}: ${detailOf(status)}`);
     // A moderation flag is never re-rolled automatically — a resubmit is a fresh paid generation.
-    if (isContentPolicyError(err)) throw Object.assign(contentPolicyError(err, slug, 'Segmind'), { metrics });
+    if (isContentPolicyError(err)) throw Object.assign(flagged(err, slug), { metrics });
     throw Object.assign(err, { metrics });
   }
 

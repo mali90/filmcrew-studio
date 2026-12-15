@@ -79,7 +79,8 @@ const imageColour = (n) => [(n * 89 + 20) % 256, (n * 151 + 60) % 256, (n * 211 
  *     statusFailOnce    — the FIRST status poll answers 500 (transient; only GETs may retry)
  *     processingHits    — the first N status polls answer PROCESSING before COMPLETED
  *     failed            — the status poll answers HTTP 422 { status:'FAILED', detail }
- *     contentPolicy     — the status poll answers a FAILED blob carrying content_policy_violation
+ *     contentPolicy     — the status poll answers a FAILED blob carrying content_policy_violation (a
+ *                         string is the sentence it gives as the reason)
  *     expired           — status/result answer 404 (the ~1h record expiry)
  *     cost / remainingCredits — the terminal body's metrics
  *     upscaledBytes     — the bytes the Topaz download serves (default: videoBytes), so a test can
@@ -211,7 +212,7 @@ export async function startSegmindServer({ videoBytes = Buffer.from('FAKE-MP4'),
           ...failedMetrics,
           status: 'FAILED',
           detail: [image
-            ? { loc: ['body', 'generated_image'], msg: 'Output image has sensitive content.', type: 'content_policy_violation' }
+            ? { loc: ['body', 'generated_image'], msg: typeof opts.contentPolicy === 'string' ? opts.contentPolicy : 'Output image has sensitive content.', type: 'content_policy_violation' }
             : { loc: ['body', 'generated_video'], msg: 'Output video has sensitive content.', type: 'content_policy_violation' }],
         });
       }

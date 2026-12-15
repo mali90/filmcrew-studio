@@ -10,7 +10,8 @@
 //   · 'Pick up your last draft' is offered only for a draft that still answers and is unfinished, and
 //     opens it on its own step; opening a draft makes it the last one; a saved one is forgotten
 //   · a draft deleted elsewhere is gone here too; a read that merely failed is not, and can be repeated
-//   · Views and Profile lead on to the next step, from the rail and from the end of the main column
+//   · Views and Profile lead on to the next step, from the rail and from the end of the main column — which
+//     both end in how far the words are saved and the way to discard them: at any width, one of the two shows
 import { act, render, screen, waitFor, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
@@ -211,5 +212,19 @@ describe('CastCreator — the way forward', () => {
     await userEvent.click(railButton(/next: save/i));
     await focusedOnStep('save');
     expect(localStorage.getItem(STEP)).toBe('save');
+  });
+
+  it('what ends the rail ends the main column too, where there is no rail: a draft can be discarded at any width', async () => {
+    renderCreator(DRAFT_PATH);
+    await focusedOnStep('look');
+    const discard = screen.getAllByRole('button', { name: 'Discard draft' });
+    const saved = screen.getAllByRole('status').filter((el) => el.textContent!.startsWith('Draft saved'));
+    for (const copies of [screen.getAllByRole('button', { name: 'Use this look' }), discard, saved]) {
+      // No stylesheet here, so the classes say at which widths a copy is `display: none`. A live region that is not
+      // would be read out twice.
+      expect(copies.map((el) => [!!el.closest('.lg\\:hidden'), !!el.closest('.hidden.lg\\:block')])).toEqual([[true, false], [false, true]]);
+    }
+    await userEvent.click(discard[0]!);
+    expect(within(screen.getByRole('dialog', { name: 'Discard this draft?' })).getByText(/This deletes Bea/)).toBeInTheDocument();
   });
 });

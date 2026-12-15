@@ -132,7 +132,8 @@ describe('CastCreator — the rail', () => {
     }));
     renderCreator(DRAFT_PATH);
     await focusedOnStep('look');
-    expect(within(rail()).getByText(textWith('up to ≈ $0.11 — 1 refused, 1 unconfirmed'))).toBeInTheDocument();
+    const facts = [...rail().querySelectorAll('dl > div')].map((row) => [...row.children].map((c) => c.textContent));
+    expect(facts.slice(4, 6), 'the sum, and the part of it that is in doubt').toEqual([['spent so far', '≈ $0.16'], ['may have billed', '≈ $0.11 of that — 1 refused, 1 unconfirmed']]);
   });
 
   it('shows the chosen look, and offers to discard only once a draft exists', async () => {
@@ -146,7 +147,7 @@ describe('CastCreator — the rail', () => {
 
     renderCreator('/cast/new');
     await stepHeading('describe');
-    expect(within(rail()).queryByRole('button', { name: /discard draft/i })).not.toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: /discard draft/i }), 'in neither copy').not.toBeInTheDocument();
     expect(within(rail()).getByText(textWith('nothing yet'))).toBeInTheDocument();
   });
 });

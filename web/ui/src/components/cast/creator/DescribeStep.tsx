@@ -148,7 +148,8 @@ export function DescribeStep(props: StepProps) {
           <p className="flex flex-wrap items-center gap-x-4 gap-y-1">
             <Link to="/cast/new/blank" className={TEXT_LINK}>Create a blank character instead — you add images yourself.</Link>
             {onStartOver && !(blank && !brief.name) && (
-              <Button variant="quiet" size="sm" disabled={props.first.ordering} onClick={() => { onStartOver(); whoRef.current?.focus(); }}>Start over</Button>
+              // its words line up with the link's when there is no room beside it
+              <Button variant="quiet" size="sm" className="-ml-2.5" disabled={props.first.ordering} onClick={() => { onStartOver(); whoRef.current?.focus(); }}>Start over</Button>
             )}
           </p>
         )}

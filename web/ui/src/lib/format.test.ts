@@ -5,10 +5,12 @@
 //     and per-image figures visibly add up to the tag), usd() from $0.10 up; unknown is '—', never $0
 //   · castSpendLabel: '$0.15 billed + ≈ $0.21 est.' · '≈ $0.36' · '$0.36' · '≈ $0.21 + unpriced images';
 //     no draft yet is 'nothing yet'; an unpriced image never reads as a confident '$0.00'
-//   · mayHaveBilledLabel: 'up to ≈ $0.11 — 1 refused, 1 unconfirmed', or null when nothing is in doubt
-//     (nothing refused or unconfirmed, or every one of them has its receipt)
+//   · mayHaveBilledLabel: '≈ $0.11 of that — 1 refused, 1 unconfirmed' — a part of the sum above it, never
+//     more on top — or null when nothing is in doubt (nothing refused or unconfirmed, or every one of them
+//     has its receipt)
 import { describe, expect, it } from 'vitest';
 import type { CastTotals } from '../../../shared/api-types';
+import { makeCastDraft, makeCastImage } from '../test/fixtures';
 import { castSpendLabel, mayHaveBilledLabel, usdFine } from './format';
 
 const totals = (over: Partial<CastTotals> = {}): CastTotals => ({
@@ -67,9 +69,17 @@ describe('castSpendLabel', () => {
 describe('mayHaveBilledLabel', () => {
   it('names how much, and why', () => {
     expect(mayHaveBilledLabel(totals({ estUsd: 0.1054, mayHaveBilledUsd: 0.1054, submits: 2, counts: { refused: 1, unconfirmed: 1 } })))
-      .toBe('up to ≈ $0.11 — 1 refused, 1 unconfirmed');
+      .toBe('≈ $0.11 of that — 1 refused, 1 unconfirmed');
     expect(mayHaveBilledLabel(totals({ estUsd: 0.0527, mayHaveBilledUsd: 0.0527, submits: 1, counts: { refused: 1, unconfirmed: 0 } })))
-      .toBe('up to ≈ $0.05 — 1 refused');
+      .toBe('≈ $0.05 of that — 1 refused');
+  });
+
+  it('is a part of what was spent, as the engine adds it up', () => {
+    const images = [1, 2, 3].map((n) => makeCastImage({ id: `i00${n}`, status: n === 1 ? 'done' : 'refused' }));
+    const sum = makeCastDraft({ images }).totals; // the engine's own ledgerTotals
+    expect([castSpendLabel(sum), mayHaveBilledLabel(sum)]).toEqual(['≈ $0.16', '≈ $0.11 of that — 2 refused']);
+    const unpriced = makeCastDraft({ images: images.map((i) => ({ ...i, provenance: { ...i.provenance, estUsd: null } })) }).totals;
+    expect([castSpendLabel(unpriced), mayHaveBilledLabel(unpriced)]).toEqual(['unpriced images', 'part of that, rate not on file — 2 refused']);
   });
 
   it('is absent when nothing is refused or unconfirmed', () => {
@@ -77,15 +87,13 @@ describe('mayHaveBilledLabel', () => {
     expect(mayHaveBilledLabel(null)).toBeNull();
   });
 
-  it('refused images with no known price are never "up to $0.00"', () => {
-    const label = mayHaveBilledLabel(totals({ unpriced: true, submits: 2, counts: { refused: 2, unconfirmed: 0 } }));
-    expect(label).toMatch(/2 refused/);
-    expect(label).not.toMatch(/\$0\.00/);
+  it('refused images with no known price are never "≈ $0.00"', () => {
+    expect(mayHaveBilledLabel(totals({ unpriced: true, submits: 2, counts: { refused: 2, unconfirmed: 0 } }))).toBe('part of that, rate not on file — 2 refused');
   });
 
-  it('a ceiling that leaves unpriced images out says so', () => {
+  it('a figure that leaves unpriced images out says so', () => {
     expect(mayHaveBilledLabel(totals({ estUsd: 0.0527, mayHaveBilledUsd: 0.0527, unpriced: true, submits: 2, counts: { refused: 1, unconfirmed: 1 } })))
-      .toBe('up to ≈ $0.05 + unpriced images — 1 refused, 1 unconfirmed');
+      .toBe('≈ $0.05 of that, unpriced images not counted — 1 refused, 1 unconfirmed');
   });
 
   it('a refused image whose receipt arrived is in the billed figure, not in doubt', () => {

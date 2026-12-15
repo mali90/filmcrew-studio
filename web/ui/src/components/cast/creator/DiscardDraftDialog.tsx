@@ -1,8 +1,8 @@
-// Discarding a draft deletes paid images from disk, so the dialog says exactly what goes and what it
-// cost (ux-spec §5.6), and the request confirms the count it SAID: the server deletes nothing when its
-// own count is another one. It is the hard delete (DELETE …/drafts/:id?images=n) — the server's other
-// route, POST …/discard, keeps every file, and "deletes from disk" would be untrue of it. Shared by the
-// creator and the Cast page's draft cards.
+// Discarding a draft deletes paid images from disk, so the dialog says exactly what goes — the pictures that are
+// there — and what it cost (ux-spec §5.6). The request confirms the count of everything the draft LISTS, refused
+// requests and all: the server deletes nothing when its own is another one. It is the hard delete (DELETE
+// …/drafts/:id?images=n) — the server's other route, POST …/discard, keeps every file, and "deletes from disk"
+// would be untrue of it. Shared by the creator and the Cast page's draft cards.
 import { useCallback } from 'react';
 import { useMutation, useQueryClient } from '@tanstack/react-query';
 import type { CastTotals } from '../../../../../shared/api-types';
@@ -18,6 +18,8 @@ export interface DiscardTarget {
   name: string;
   /** Every image the draft lists, arrived or not — the count the server checks. */
   images: number;
+  /** The pictures among them: what there is to delete. */
+  done: number;
   totals: CastTotals;
   /** Work in flight, which the server will not delete under: its result is (or will be) paid for. */
   pending: 'batch' | 'profile' | null;
@@ -53,7 +55,7 @@ export function DiscardDraftDialog({ open, onClose, draft, onDiscarded }: {
   const close = useCallback(() => { reset(); onClose(); }, [reset, onClose]); // Dialog refocuses when it changes
 
   const who = draft.name.trim() || 'this character';
-  const images = draft.images ? ` and its ${draft.images} generated image${draft.images === 1 ? '' : 's'}` : '';
+  const images = draft.done ? ` and its ${draft.done} generated image${draft.done === 1 ? '' : 's'}` : '';
   const spent = draft.totals.submits ? `, and the ${castSpendLabel(draft.totals)} already spent isn't refunded` : '';
   return (
     <Dialog

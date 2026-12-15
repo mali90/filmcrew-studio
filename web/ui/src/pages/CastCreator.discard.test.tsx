@@ -1,11 +1,11 @@
 // Discarding a draft deletes paid images from disk, so the dialog says exactly what goes and how much
-// it cost, and the request confirms exactly that count: the server refuses a count that is not its own.
+// it cost, and the request confirms the count the draft lists: the server refuses one that is not its own.
 //
 // SPEC (A3-3, ux-spec §5.6 — with the HARD delete, DELETE …/drafts/:id?images=n, because the copy says
 // the images are deleted from disk and can't be undone; the server's POST …/discard keeps them):
-//   · the dialog 'Discard this draft?' states the image count, the spend and "can't be undone"
-//   · 'Keep it' sends nothing; 'Discard draft' sends one DELETE with the count shown, then /cast, and
-//     forgets this draft as the last one
+//   · the dialog 'Discard this draft?' states how many pictures there are, the spend and "can't be undone"
+//   · 'Keep it' sends nothing; 'Discard draft' sends one DELETE with the count of every image the draft lists,
+//     then /cast, and forgets this draft as the last one
 //   · while a batch is in flight the server would refuse: the dialog says to cancel or wait, and the
 //     button is off
 //   · a 409 (the count changed) deletes nothing: the dialog shows the server's words and the new count,
@@ -76,11 +76,11 @@ describe('CastCreator — discarding the draft', () => {
     expect(await dialog()).toHaveTextContent(/\b1 generated image\b/);
   });
 
-  it('an image that never arrived is counted too: the server counts every one the draft lists', async () => {
+  it('a refused image is no picture to delete — and is counted all the same: the server counts every one the draft lists', async () => {
     const seen = recordRequests();
     await open(makeCastDraft({ images: [makeCastImage({ id: 'i001' }), makeCastImage({ id: 'i002' }), makeCastImage({ id: 'i003', status: 'refused' })] }));
     const box = await dialog();
-    expect(box).toHaveTextContent(/3 generated images/);
+    expect(box).toHaveTextContent(/\b2 generated images\b/);
     await userEvent.click(within(box).getByRole('button', { name: 'Discard draft' }));
     await waitFor(() => expect(sent(seen)).toEqual(['?images=3']));
   });
