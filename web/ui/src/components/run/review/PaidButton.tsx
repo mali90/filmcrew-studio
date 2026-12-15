@@ -1,17 +1,19 @@
-// Every money-bearing button in the review flow goes through this wrapper: the price is stated
-// on the button (CostTag), the very first paid click per browser asks once, and the click is the
-// natural moment to request OS-notification permission ("I'll be waiting").
-import { useCallback, useState } from 'react';
+// Every money-bearing button in the review flow and the cast creator goes through this wrapper: the
+// price is stated on the button (CostTag), the very first paid click per browser asks once, and the
+// click is the natural moment to request OS-notification permission ("I'll be waiting").
+import { useCallback, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
 import { AlertTriangle } from 'lucide-react';
 import { Button, useFirstPaidConfirm, type ButtonProps } from '../../ui/Button';
 import { Dialog } from '../../ui/Dialog';
 import { requestNotifyPermission } from '../../../hooks/useNotifications';
 
-/** The one-time sentence, shared by both confirm shapes so the promise cannot drift between them. */
-const CONFIRM_TEXT = 'Rendering calls your configured provider (fal.ai or Segmind) with your key and bills that '
-  + 'account. Every paid button states its estimated price when a rate is on file — and says so when one isn\'t. '
-  + 'This is the only time we ask.';
+/** The one-time sentence, shared by everything that asks (both confirm shapes here, and the plan review's own
+ *  dialog) so the promise cannot drift between them. It is asked once for images AND video, so it names
+ *  both: whichever comes first, the other never asks. */
+export const CONFIRM_TEXT = 'Generating images and rendering video call your provider (fal.ai or Segmind) with your key and '
+  + 'bill that account. Every paid button states its estimated price when a rate is on file — and says so when one '
+  + 'isn\'t. This is the only time we ask.';
 
 export function PaidButton({
   onPaidClick, children, confirmMode = 'modal', confirmSlot = null, ...rest
@@ -29,6 +31,8 @@ export function PaidButton({
 }) {
   const { needsConfirm, confirm } = useFirstPaidConfirm();
   const [asking, setAsking] = useState(false);
+  const price = rest.costUnknown ? 'unknown' : rest.costUsd;
+  const clickedAt = useRef<typeof price>(undefined);
   // Stable identity on purpose: an inline arrow ref would detach/re-attach on EVERY re-render
   // (React 18 callback-ref semantics), and this page re-renders per SSE log line — the note would
   // yank the scroll position back down while the user re-reads a seam warning above it.
@@ -38,10 +42,23 @@ export function PaidButton({
     requestNotifyPermission();
     onPaidClick();
   };
-  const accept = () => { confirm(); setAsking(false); go(); };
+  const accept = () => {
+    setAsking(false);
+    // The modal covers the button, so a price that moved while it was up (another tab changed the
+    // order) was never seen: buy nothing, and let the button show it for a new click. Inline, the
+    // button and its price stay in view beside the question.
+    if (confirmMode === 'modal' && price !== clickedAt.current) return;
+    confirm();
+    go();
+  };
 
   // price gating lives in Button itself: costUsd === null renders "≈ $…" and disables the click
-  const button = <Button {...rest} onClick={() => (needsConfirm ? setAsking(true) : go())}>{children}</Button>;
+  const click = () => {
+    if (!needsConfirm) { go(); return; }
+    clickedAt.current = price;
+    setAsking(true);
+  };
+  const button = <Button {...rest} onClick={click}>{children}</Button>;
 
   if (confirmMode === 'inline') {
     const note = asking && needsConfirm ? (

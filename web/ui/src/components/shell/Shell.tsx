@@ -6,6 +6,7 @@ import { Settings, Moon, Sun } from 'lucide-react';
 import clsx from 'clsx';
 import { api } from '../../api/client';
 import { useGlobalEvents } from '../../hooks/useGlobalEvents';
+import { jobTarget, kindLabel } from '../../lib/job-target';
 import { useEffect, useState } from 'react';
 
 function HealthDot() {
@@ -24,17 +25,22 @@ function HealthDot() {
 function NowRenderingPill() {
   const { active } = useGlobalEvents();
   const navigate = useNavigate();
-  // Only a RUN has a page to open: a cast creator job (`cast:<draft>/<job>`) is not one.
-  const runs = active.filter((j) => !j.runId.startsWith('cast:'));
-  const job = runs.find((j) => j.lane === 'spend') ?? runs[0];
-  if (!job || job.runId.startsWith('voice-')) return null;
+  const jobs = active.map((job) => ({ job, target: jobTarget(job.runId) }));
+  /** The one that costs the most first. A job with no page of its own (a voice mint) is never the one. */
+  const working = (kind: 'run' | 'draft', paidLane: 'spend' | 'cast') => {
+    const some = jobs.filter(({ target }) => target.kind === kind && target.href);
+    return some.find(({ job }) => job.lane === paidLane) ?? some[0];
+  };
+  const run = working('run', 'spend');
+  const shown = run ?? working('draft', 'cast');
+  if (!shown) return null;
   return (
     <button
-      onClick={() => navigate(`/runs/${job.runId}`)}
+      onClick={() => navigate(shown.target.href!)}
       className="flex h-7 items-center gap-2 rounded-full bg-[var(--accent-soft)] px-3 text-caption font-medium text-accent hover:bg-[var(--accent-soft)]"
     >
       <span className="pulse-dot h-1.5 w-1.5 rounded-full bg-status-active" aria-hidden />
-      {job.kind === 'plan' || job.kind === 'revise' ? 'Planning' : 'Rendering'}…
+      {run ? (run.job.kind === 'plan' || run.job.kind === 'revise' ? 'Planning' : 'Rendering') : kindLabel(shown.job.kind)}…
     </button>
   );
 }

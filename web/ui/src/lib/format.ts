@@ -1,7 +1,16 @@
+import type { CastTotals } from '../../../shared/api-types';
+
 // Small shared formatters — every number the UI shows goes through these (tnum class handles the
 // typography; these handle the words).
 export const usd = (n: number | null | undefined) =>
   n == null ? '—' : `$${n.toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`;
+
+/** A price so small that cents would misstate it: three decimals below $0.10, usd() from there. So
+ *  "4 looks × ≈ $0.053" visibly adds up to its tag, and a $0.007 voice mint does not read as a cent. */
+export const usdFine = (n: number | null | undefined) =>
+  n == null || Number(n.toFixed(3)) >= 0.1
+    ? usd(n)
+    : `$${n.toLocaleString('en-US', { minimumFractionDigits: 3, maximumFractionDigits: 3 })}`;
 
 export const seconds = (s: number | null | undefined) => (s == null ? 'auto' : `${s}s`);
 
@@ -13,6 +22,30 @@ export const spendLabel = (ledger: { estUsd?: number | null; unpriced?: boolean 
   const total = ledger.reduce((sum, e) => sum + (e.estUsd ?? 0), 0);
   if (!ledger.some((e) => e.unpriced)) return usd(total);
   return total > 0 ? `${usd(total)} + unpriced work` : 'not on file';
+};
+
+/** What a cast draft has spent so far. Receipts and estimates are said apart, and images sent at a
+ *  price nobody published are named beside them: the sum is then a floor, never a confident figure. */
+export const castSpendLabel = (totals: CastTotals | null | undefined) => {
+  if (!totals) return 'nothing yet';
+  const { billedUsd, estUsd, unpriced, submits } = totals;
+  const parts: string[] = [];
+  if (billedUsd > 0) parts.push(estUsd > 0 ? `${usd(billedUsd)} billed` : usd(billedUsd));
+  if (estUsd > 0) parts.push(billedUsd > 0 ? `≈ ${usd(estUsd)} est.` : `≈ ${usd(estUsd)}`);
+  if (unpriced) parts.push('unpriced images');
+  if (parts.length) return parts.join(' + ');
+  return submits ? usd(0) : 'nothing yet'; // sent and known to be $0, or never sent at all
+};
+
+/** What refused and unconfirmed images may have added to the bill; null when nothing is in doubt. (A
+ *  refused image whose receipt arrived is not in doubt: it is in the billed figure already.) */
+export const mayHaveBilledLabel = (totals: CastTotals | null | undefined) => {
+  if (!totals) return null;
+  const { mayHaveBilledUsd, unpriced, counts: { refused, unconfirmed } } = totals;
+  const why = [refused ? `${refused} refused` : '', unconfirmed ? `${unconfirmed} unconfirmed` : ''].filter(Boolean).join(', ');
+  if (!why || (!mayHaveBilledUsd && !unpriced)) return null;
+  if (!mayHaveBilledUsd) return `rate not on file — ${why}`;
+  return `up to ≈ ${usd(mayHaveBilledUsd)}${unpriced ? ' + unpriced images' : ''} — ${why}`;
 };
 
 export const elapsed = (ms: number | null | undefined) => {

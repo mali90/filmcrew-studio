@@ -2,7 +2,10 @@
 // with server.use(...).
 import { setupServer } from 'msw/node';
 import { http, HttpResponse } from 'msw';
-import { ESTIMATE, makeRun, promptView, sentPromptView, SETUP_COMPLETE, SPEC } from './fixtures';
+import type { CastBatchBody } from '../../../shared/api-types';
+import {
+  CAST_IMAGE_MODELS, ESTIMATE, makeCastDraft, makeCastEstimate, makeCastProfile, makeRun, promptView, sentPromptView, SETUP_COMPLETE, SPEC,
+} from './fixtures';
 
 export const handlers = [
   http.get('/api/health', () => HttpResponse.json({ ok: true, setupComplete: true })),
@@ -43,6 +46,15 @@ export const handlers = [
   http.get('/api/cast/profiles', () => HttpResponse.json({ profiles: [] })),
   http.get('/api/cast/characters', () => HttpResponse.json({ characters: [], unassigned: { references: [], voices: [] } })),
   http.get('/api/environments', () => HttpResponse.json({ environments: [] })),
+  // The cast creator's READS and its free estimate only. Every paid or changing route (batches,
+  // profile draft, commit, PATCH, PUT, DELETE, discard, cancel, retrieve) is left unhandled on
+  // purpose: an unexpected one fails the test (onUnhandledRequest: 'error') instead of passing quietly.
+  http.get('/api/cast/image-models', () => HttpResponse.json(CAST_IMAGE_MODELS)),
+  http.get('/api/cast/drafts', () => HttpResponse.json({ drafts: [] })),
+  http.get('/api/cast/drafts/:id', ({ params }) => HttpResponse.json({ draft: makeCastDraft({ id: String(params.id) }) })),
+  http.get('/api/cast/drafts/:id/profile', () => HttpResponse.json(makeCastProfile())),
+  http.post('/api/cast/drafts/:id/estimate', async ({ params, request }) =>
+    HttpResponse.json(makeCastEstimate((await request.json()) as CastBatchBody, {}, String(params.id)))),
   http.post('/api/doctor', () => HttpResponse.json({ checks: [{ ok: true, label: 'FAL_KEY set', hint: '', soft: false }], hard: 0 })),
 ];
 

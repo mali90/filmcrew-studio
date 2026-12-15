@@ -6,10 +6,14 @@
 //     that demo.js mentions it;
 //   * /__demo/segmind-opts writes through to the mock's live `opts`, which is how a failure-mode
 //     spec ("insufficient credits", "content policy") arms the Segmind side at runtime.
+// …and the two the cast creator's spec depends on: /__demo/image-requests reports the bytes the mocks
+// really received, and /__demo/llm-calls the calls a real child really made.
 // The child is killed with SIGTERM at the end — which also exercises the handler that closes both
 // mocks, the thing that otherwise wedges the next `npm run demo` on EADDRINUSE.
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { createHash } from 'node:crypto';
+import fs from 'node:fs';
 import net from 'node:net';
 import path from 'node:path';
 import { spawn } from 'node:child_process';
@@ -17,6 +21,8 @@ import { setTimeout as sleep } from 'node:timers/promises';
 import { fileURLToPath } from 'node:url';
 
 const HOST_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../../../..');
+const { IMAGE_MODELS } = await import(path.join(HOST_ROOT, 'src/lib/image-models.js'));
+const { solidPng } = await import(path.join(HOST_ROOT, 'test/helpers/png.js'));
 
 /** An OS-assigned free port, released before the child claims it (demo.js takes a fixed port). */
 const freePort = () => new Promise((resolve, reject) => {
@@ -151,6 +157,80 @@ test('the demo serves both provider mocks and lets e2e arm the Segmind one', asy
     const reset = await imageOpts({ fal: { imageRefusal: null }, segmind: { imageShape: null } });
     assert.equal(reset.status, 200);
   } finally {
+    child.kill('SIGTERM');
+    await new Promise((r) => child.on('exit', r));
+  }
+});
+
+test('the demo reports what each image was drawn from, as the mocks received it', async () => {
+  const port = await freePort();
+  const { child, health } = await startDemo(port);
+  const read = async (p) => (await fetch(`http://127.0.0.1:${port}${p}`)).json();
+  // straight to the mocks, the way a child submits
+  const submit = async (url, args) => {
+    const headers = { 'content-type': 'application/json', authorization: 'Key demo-key', 'x-api-key': 'demo-key' };
+    const res = await fetch(url, { method: 'POST', headers, body: JSON.stringify({ prompt: 'p', ...args }) });
+    assert.ok(res.ok, `POST ${url}: ${res.status}`);
+  };
+  try {
+    assert.deepEqual(await read('/__demo/image-requests'), { fal: [], segmind: [] });
+    const { fal, segmind } = IMAGE_MODELS['gpt-image-2.6-sunburst'].providers;
+    const look = solidPng(16, 16, [180, 40, 90]);
+    const image_urls = [`data:image/png;base64,${look.toString('base64')}`];
+    const drawnFrom = [createHash('sha256').update(look).digest('hex')];
+    await submit(`${health.fal}/${fal.t2i}`, {});
+    await submit(`${health.fal}/${fal.edit}`, { image_urls });
+    await submit(`${health.segmind}/v2/${segmind.edit}`, { image_urls });
+    await submit(`${health.fal}/submit`, { image_urls }); // a render with a picture: not an image submit
+
+    const expected = {
+      fal: [{ path: `/${fal.t2i}`, inputs: [] }, { path: `/${fal.edit}`, inputs: drawnFrom }],
+      segmind: [{ path: `/v2/${segmind.edit}`, inputs: drawnFrom }],
+    };
+    assert.deepEqual(await read('/__demo/image-requests'), expected);
+    assert.deepEqual(await read('/__demo/image-requests'), expected, 'reading the log adds nothing to it');
+    assert.deepEqual(await read('/__demo/image-submits'), { fal: 2, segmind: 1 }, 'one row per submit counted');
+    assert.deepEqual(await read('/__demo/submits'), { fal: 1, segmind: 0 });
+  } finally {
+    child.kill('SIGTERM');
+    await new Promise((r) => child.on('exit', r));
+  }
+});
+
+test('the demo counts the LLM calls its own children make, from zero at every boot', async () => {
+  // what the last demo left behind
+  const dump = path.join(HOST_ROOT, 'runs-demo', '.llm-calls');
+  fs.mkdirSync(dump, { recursive: true });
+  fs.writeFileSync(path.join(dump, 'prompt-000-1.txt'), '# CAST PROFILE DRAFT');
+
+  const port = await freePort();
+  const { child } = await startDemo(port);
+  const call = async (method, p, body) => {
+    const res = await fetch(`http://127.0.0.1:${port}${p}`, {
+      method, ...(body && { headers: { 'content-type': 'application/json' }, body: JSON.stringify(body) }),
+    });
+    assert.ok(res.ok, `${method} ${p}: ${res.status}`);
+    return res.json();
+  };
+  let draft;
+  try {
+    assert.deepEqual(await call('GET', '/__demo/llm-calls'), { total: 0, profile: 0 }, 'an earlier demo\'s calls are not this one\'s');
+
+    ({ draft } = await call('POST', '/api/cast/drafts', { name: `Smoke ${port}`, description: 'A lamplighter who counts every lamp', style: '3d-animated' }));
+    await call('POST', `/api/cast/drafts/${draft.id}/profile`, { clientToken: `smoke-${port}` });
+    const state = async () => (await call('GET', `/api/cast/drafts/${draft.id}`)).draft.profile.state;
+    for (let i = 0; i < 100 && ['queued', 'running'].includes(await state()); i += 1) await sleep(100);
+    assert.equal(await state(), 'ready', 'a real cast-profile child asked the fake LLM and recorded its answer');
+    assert.deepEqual(await call('GET', '/__demo/llm-calls'), { total: 1, profile: 1 });
+
+    fs.writeFileSync(path.join(dump, 'notes.txt'), '# CAST PROFILE DRAFT');
+    assert.deepEqual(await call('GET', '/__demo/llm-calls'), { total: 1, profile: 1 }, 'only the prompts themselves are calls');
+    assert.deepEqual(await call('GET', '/__demo/image-submits'), { fal: 0, segmind: 0 }, 'a profile is not an image');
+    const runs = await call('GET', '/api/runs');
+    assert.ok(!JSON.stringify(runs).includes('llm-calls'), 'the folder of prompts is not listed as a run');
+  } finally {
+    // the demo's workspace outlives this test; a draft left in it must not hide why the test failed
+    if (draft) await call('DELETE', `/api/cast/drafts/${draft.id}?images=0`).catch(() => {});
     child.kill('SIGTERM');
     await new Promise((r) => child.on('exit', r));
   }

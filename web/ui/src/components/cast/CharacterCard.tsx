@@ -13,11 +13,11 @@ import { useToast } from '../ui/Toast';
 const errText = (e: unknown) =>
   e instanceof ApiClientError ? `${e.message} — ${e.hint}` : e instanceof Error ? e.message : 'Something went wrong.';
 
-const initials = (name: string) =>
+export const initials = (name: string) =>
   name.split(/\s+/).filter(Boolean).slice(0, 2).map((w) => w[0]!.toUpperCase()).join('');
 
 /** First non-heading, non-empty line of the profile markdown — the card's two-line excerpt. */
-const excerptOf = (description: string) =>
+export const excerptOf = (description: string) =>
   description.split('\n').map((l) => l.trim()).find((l) => l !== '' && !l.startsWith('#')) ?? '';
 
 export function CharacterCard({ character: c }: { character: CharacterView }) {

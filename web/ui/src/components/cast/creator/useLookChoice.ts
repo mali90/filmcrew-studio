@@ -1,0 +1,57 @@
+// The look being weighed, and the act of choosing it (ux-spec §3.2). Weighing is free and local: it is kept
+// in this browser and shown in the rail. Choosing is a write to the draft — every view is drawn from the
+// chosen look — so the Views step waits until the server has it.
+import { useEffect, useRef, useState } from 'react';
+import type { CastDraft, CastImage } from '../../../../../shared/api-types';
+import { isUsableLook, looksOf } from '../../../lib/cast-tiles';
+import { useToast } from '../../ui/Toast';
+import { wordsOf } from './common';
+import { readCandidate, writeCandidate } from './creator-storage';
+import type { WriteSelection } from './useSelectionWriter';
+
+export interface LookChoice {
+  /** The look the person is looking at: the last one they picked, else the chosen one. */
+  image: CastImage | null;
+  pick: (imageId: string) => void;
+  use: () => void;
+  using: boolean;
+}
+
+/** `onChosen` runs once the draft holds the choice — and only while `open` (the person is still here). */
+export function useLookChoice(draft: CastDraft, { open, onChosen, write }: { open: boolean; onChosen: () => void; write: WriteSelection }): LookChoice {
+  const { toast } = useToast();
+  const [picked, setPicked] = useState(() => readCandidate(draft.id));
+  const [using, setUsing] = useState(false);
+  const busy = useRef(false);
+  const waiting = useRef(open);
+  useEffect(() => { waiting.current = open; return () => { waiting.current = false; }; }, [open]);
+
+  const { hero } = draft.selection;
+  // Checked against the draft: the remembered one comes from this browser's storage.
+  const usable = (id: string | null) => looksOf(draft).find((i) => i.id === id && isUsableLook(i)) ?? null;
+  const image = usable(picked) ?? usable(hero);
+
+  const use = async () => {
+    if (!image || busy.current) return;
+    if (image.id === hero) { onChosen(); return; } // the draft has it already
+    busy.current = true;
+    setUsing(true);
+    try {
+      // the set is kept as it is, less the look itself: an image is in the set only once
+      await write(({ selection }) => ({ hero: image.id, views: selection.views.filter((id) => id !== image.id) }));
+      if (waiting.current) onChosen();
+    } catch (e) {
+      toast({ kind: 'error', text: `Couldn't use this look — ${wordsOf(e)}` });
+    } finally {
+      busy.current = false;
+      setUsing(false);
+    }
+  };
+
+  return {
+    image,
+    pick: (id) => { writeCandidate(draft.id, id); setPicked(id); },
+    use: () => void use(),
+    using,
+  };
+}

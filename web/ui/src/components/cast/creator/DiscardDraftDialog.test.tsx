@@ -1,0 +1,124 @@
+// The one dialog that deletes paid images, alone: what it says and what it sends. (Where it stands in
+// the creator, and the new count after a 409, are in CastCreator.discard.test.tsx.)
+//
+// SPEC (A3-3, ux-spec §5.6 with the hard delete):
+//   · the count and the spend it names, and "can't be undone"; nothing about money when nothing was sent
+//   · 'Keep it' sends nothing; 'Discard draft' sends exactly DELETE …/drafts/:id?images=<the count shown>
+//   · pending work — a batch, or a profile being drafted — turns the button off and says which
+//   · a refusal shows the server's words, reads the draft and the list again, and sends nothing more
+//   · only the draft that went is forgotten by this browser
+import { render, screen, waitFor, within } from '@testing-library/react';
+import userEvent from '@testing-library/user-event';
+import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { changesIn, recordRequests, refusal } from '../../../test/cast';
+import { CAST_DRAFT_ID as D, makeCastDraft } from '../../../test/fixtures';
+import { http, HttpResponse, server } from '../../../test/msw';
+import { installStorage } from '../../../test/storage';
+import { DiscardDraftDialog, type DiscardTarget } from './DiscardDraftDialog';
+
+const OTHER = '20261212-120000-0001';
+const target = (over: Partial<DiscardTarget> = {}): DiscardTarget => ({
+  id: D, name: 'Bea', images: 11, totals: { ...makeCastDraft().totals, estUsd: 0.5474, submits: 11 }, pending: null, ...over,
+});
+
+/** The dialog over a client that already holds the draft, the list and another draft. */
+function mount(draft: DiscardTarget = target()) {
+  const qc = new QueryClient({ defaultOptions: { queries: { retry: false }, mutations: { retry: 2, retryDelay: 1 } } });
+  for (const key of [['cast-draft', D], ['cast-drafts'], ['cast-draft', OTHER]]) qc.setQueryData(key, {});
+  const onClose = vi.fn();
+  const onDiscarded = vi.fn();
+  render(
+    <QueryClientProvider client={qc}>
+      <DiscardDraftDialog open onClose={onClose} draft={draft} onDiscarded={onDiscarded} />
+    </QueryClientProvider>,
+  );
+  const box = screen.getByRole('dialog', { name: 'Discard this draft?' });
+  const stale = (key: string[]) => qc.getQueryState(key)!.isInvalidated;
+  return { box, stale, onClose, onDiscarded, discard: within(box).getByRole('button', { name: 'Discard draft' }) };
+}
+const answerDelete = (response: () => Response) => server.use(http.delete('/api/cast/drafts/:id', response));
+
+let restoreStorage: () => void;
+beforeEach(() => { restoreStorage = installStorage({
+  'kva-cast-last-draft': D, [`kva-cast-step:${D}`]: 'views', [`kva-cast-step:${OTHER}`]: 'save',
+  [`kva-cast-candidate:${D}`]: 'i001', [`kva-cast-candidate:${OTHER}`]: 'i002', [`kva-cast-visit:${D}`]: '2026-12-12T10:00:00.000Z',
+}); });
+afterEach(() => restoreStorage());
+
+describe('DiscardDraftDialog — what it says', () => {
+  it('the count, the spend, and that it is final', () => {
+    const { box } = mount();
+    expect(box).toHaveTextContent("This deletes Bea and its 11 generated images from disk. It can't be undone, and the ≈ $0.55 already spent isn't refunded.");
+  });
+
+  it('an unnamed draft nothing was sent for: no images, no money', () => {
+    const { box } = mount(target({ name: ' ', images: 0, totals: { ...makeCastDraft().totals, estUsd: 0, submits: 0 } }));
+    expect(box).toHaveTextContent("This deletes this character from disk. It can't be undone.");
+    expect(box).not.toHaveTextContent(/spent|\$/);
+  });
+
+  it('images sent at an unknown price are never called $0', () => {
+    const { box } = mount(target({ totals: { ...makeCastDraft().totals, estUsd: 0, unpriced: true, submits: 11 } }));
+    expect(box).toHaveTextContent('the unpriced images already spent');
+    expect(box).not.toHaveTextContent('$0');
+  });
+
+  it('pending work turns it off, and says which', async () => {
+    const seen = recordRequests();
+    const { box, discard } = mount(target({ pending: 'profile' }));
+    expect(box).toHaveTextContent('The profile is still being drafted — wait for it to finish first.');
+    expect(box, 'no image is in flight').not.toHaveTextContent(/batch/);
+    expect(discard).toBeDisabled();
+    await userEvent.click(discard);
+    expect(changesIn(seen)).toEqual([]);
+  });
+});
+
+describe('DiscardDraftDialog — what it sends', () => {
+  it('Keep it: nothing', async () => {
+    const seen = recordRequests();
+    const { box, onClose, onDiscarded } = mount();
+    await userEvent.click(within(box).getByRole('button', { name: 'Keep it' }));
+    expect(onClose).toHaveBeenCalledTimes(1);
+    expect(onDiscarded).not.toHaveBeenCalled();
+    expect(changesIn(seen)).toEqual([]);
+  });
+
+  it('Discard draft: one DELETE confirming the count shown; this draft is forgotten, no other', async () => {
+    const seen = recordRequests();
+    answerDelete(() => HttpResponse.json({ deleted: D, images: 11 }));
+    const { discard, stale, onDiscarded } = mount();
+    await userEvent.click(discard);
+    await waitFor(() => expect(onDiscarded).toHaveBeenCalledTimes(1));
+    expect(changesIn(seen).map((r) => `${r.method} ${r.path}${r.search}`)).toEqual([`DELETE /api/cast/drafts/${D}?images=11`]);
+    expect(stale(['cast-drafts']), 'the Cast page reads its list again').toBe(true);
+    expect(localStorage.getItem('kva-cast-last-draft')).toBeNull();
+    for (const kept of ['step', 'candidate', 'visit']) expect(localStorage.getItem(`kva-cast-${kept}:${D}`), kept).toBeNull();
+    expect(localStorage.getItem(`kva-cast-step:${OTHER}`)).toBe('save');
+    expect(localStorage.getItem(`kva-cast-candidate:${OTHER}`)).toBe('i002');
+  });
+
+  it('another draft stays the last one', async () => {
+    localStorage.setItem('kva-cast-last-draft', OTHER);
+    answerDelete(() => HttpResponse.json({ deleted: D, images: 11 }));
+    const { discard, onDiscarded } = mount();
+    await userEvent.click(discard);
+    await waitFor(() => expect(onDiscarded).toHaveBeenCalled());
+    expect(localStorage.getItem('kva-cast-last-draft')).toBe(OTHER);
+  });
+
+  it('a refusal is shown, what it showed is read again, and it is never sent again by itself', async () => {
+    const seen = recordRequests();
+    answerDelete(() => refusal(409, 'this draft has 12 images, not 11 — nothing was deleted', 'check what will go, and confirm again'));
+    const { box, discard, stale, onDiscarded } = mount();
+    await userEvent.click(discard);
+    await waitFor(() => expect(box).toHaveTextContent('this draft has 12 images, not 11 — nothing was deleted'));
+    expect([stale(['cast-draft', D]), stale(['cast-drafts']), stale(['cast-draft', OTHER])]).toEqual([true, true, false]);
+    await new Promise((r) => setTimeout(r, 100));
+    expect(changesIn(seen)).toHaveLength(1);
+    expect(onDiscarded).not.toHaveBeenCalled();
+    expect(localStorage.getItem('kva-cast-last-draft')).toBe(D);
+    expect(discard, 'a person may confirm the new count').toBeEnabled();
+  });
+});

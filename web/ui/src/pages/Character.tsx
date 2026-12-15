@@ -1,24 +1,23 @@
-// Character create/edit — /cast/new (create) and /cast/:slug (edit). One page owns a character:
-// the profile markdown (whose first heading is the display name), the reference images linked to
-// it by filename prefix, and the voice bound to its name. The Cast index only lists cards.
+// Character create/edit — /cast/new/blank (a character written by hand; /cast/new is the AI creator,
+// pages/CastCreator.tsx) and /cast/:slug (edit). One page owns a character: the profile markdown (whose
+// first heading is the display name), the reference images linked to it by filename prefix, and the
+// voice bound to its name. The Cast index only lists cards.
 import { useEffect, useMemo, useRef, useState } from 'react';
-import { useNavigate, useParams } from 'react-router-dom';
+import { useNavigate, useParams, useSearchParams } from 'react-router-dom';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import clsx from 'clsx';
 import { ArrowLeft, ImagePlus, Mic, UserX, X, XCircle } from 'lucide-react';
 import type { CharacterView, ReferenceRow, VoiceRow } from '../../../shared/api-types';
+import { profileTemplate } from '../../../shared/cast-styles';
 import { api, ApiClientError } from '../api/client';
 import { Button } from '../components/ui/Button';
 import { EmptyState } from '../components/ui/EmptyState';
 import { Spinner } from '../components/ui/Spinner';
 import { useToast } from '../components/ui/Toast';
+import { DUPLICATE_HINT, isTaken, nameProblem } from '../lib/character-name';
+import { usdFine } from '../lib/format';
 
-const NAME_RE = /^[A-Za-z0-9][A-Za-z0-9 ._-]{0,63}$/;
 const MAX_REFS = 7; // Kling's per-job model cap — a character can never use more in one render
-const NAME_HINT = 'Start with a letter or number; then letters, numbers, spaces, dots, underscores or dashes (max 64).';
-const DUPLICATE_HINT = 'A character with this name already exists.';
-const TEMPLATE = '# Appearance\n\n\n# Wardrobe\n\n\n# Mannerisms & voice\n';
-const PLACEHOLDER = '# Appearance\n…\n# Wardrobe\n…\n# Mannerisms & voice\n…';
 const NAME_INPUT =
   'h-8 w-full rounded-r2 border border-line-strong bg-surface-2 px-2.5 text-dense text-ink outline-none placeholder:text-ink-faint focus:border-accent';
 
@@ -36,7 +35,10 @@ function stripHeading(md: string) {
   return lines.join('\n');
 }
 
-const slugOf = (name: string) => name.trim().toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-+|-+$/g, '');
+/** The blank profile to write into, without its name heading — and the same sections as the hint of an
+ *  empty box. One source with what a creator save writes (web/shared/cast-styles.ts). */
+const templateFor = (name: string) => stripHeading(profileTemplate(name));
+const PLACEHOLDER = templateFor('').split('\n').filter((l) => l.startsWith('## ')).map((h) => `${h}\n…`).join('\n');
 
 export default function CharacterPage() {
   const { slug } = useParams();
@@ -77,11 +79,9 @@ export default function CharacterPage() {
   const trimmed = name.trim();
   const nameError = useMemo(() => {
     if (isEdit || trimmed === '') return null;
-    if (!NAME_RE.test(trimmed)) return NAME_HINT;
-    const lower = trimmed.toLowerCase();
-    const asSlug = slugOf(trimmed);
-    if (characters.some((c) => c.name.toLowerCase() === lower || c.slug === asSlug)) return DUPLICATE_HINT;
-    return null;
+    const problem = nameProblem(trimmed);
+    if (problem) return problem;
+    return isTaken(trimmed, characters) ? DUPLICATE_HINT : null;
   }, [isEdit, trimmed, characters]);
 
   const save = useMutation({
@@ -169,7 +169,7 @@ export default function CharacterPage() {
             <div className="mb-1 flex items-end justify-between">
               <label htmlFor="char-description" className="block text-label text-ink-secondary">Description</label>
               {description === '' && (
-                <Button variant="quiet" size="sm" onClick={() => setDescription(TEMPLATE)}>Insert template</Button>
+                <Button variant="quiet" size="sm" onClick={() => setDescription(templateFor(char?.name ?? trimmed))}>Insert template</Button>
               )}
             </div>
             <textarea
@@ -188,6 +188,7 @@ export default function CharacterPage() {
           {isEdit && char && (
             <>
               <ReferencesEditor char={char} unassigned={charsQuery.data?.unassigned.references ?? []} />
+              <WelcomeNote name={char.name} />
               <VoiceEditor char={char} unassignedVoices={charsQuery.data?.unassigned.voices ?? []} />
             </>
           )}
@@ -346,6 +347,28 @@ function ReferencesEditor({ char, unassigned }: { char: CharacterView; unassigne
         Only add photos and voices of people who&rsquo;ve said yes.
       </p>
     </section>
+  );
+}
+
+/** Where the creator's save lands (?welcome=1): the one thing the new character still lacks. It waits for
+ *  the mint's price, so it never mentions a paid step without saying what it costs — or that the cost is
+ *  not known. The address holds whether it shows, so a reload after putting it away does not bring it back. */
+function WelcomeNote({ name }: { name: string }) {
+  const [params, setParams] = useSearchParams();
+  const welcome = params.get('welcome') === '1';
+  const voices = useQuery({ queryKey: ['cast-voices'], queryFn: api.voices, enabled: welcome });
+  if (!welcome || voices.isPending) return null;
+  const mintUsd = voices.data?.mintUsd;
+  const dismiss = () => setParams((p) => { p.delete('welcome'); return p; }, { replace: true });
+  return (
+    <div className="mt-6 flex items-start gap-3 rounded-r2 bg-[var(--accent-soft)] px-3 py-2.5">
+      <p className="flex-1 text-dense text-ink">
+        {name} is in your cast. Give them a voice below — choosing a clip is free; {mintUsd == null ? 'minting one costs money' : `minting one is ≈ ${usdFine(mintUsd)}`}.
+      </p>
+      <button type="button" aria-label="Dismiss" onClick={dismiss} className="rounded-r1 text-ink-muted transition-colors duration-[120ms] hover:text-ink">
+        <X size={14} aria-hidden />
+      </button>
+    </div>
   );
 }
 

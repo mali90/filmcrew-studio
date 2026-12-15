@@ -1,7 +1,7 @@
 // Button with the CostTag pattern: money-bearing actions carry their price INSIDE the button,
-// stated calmly before the click — never a surprise charge. The first paid click per session asks
+// stated calmly before the click — never a surprise charge. The first paid click per browser asks
 // once (see useFirstPaidConfirm in this file).
-import { forwardRef, useState, type ButtonHTMLAttributes, type ReactNode } from 'react';
+import { forwardRef, useSyncExternalStore, type ButtonHTMLAttributes, type ReactNode } from 'react';
 import clsx from 'clsx';
 import { Spinner } from './Spinner';
 import { usd } from '../../lib/format';
@@ -16,11 +16,11 @@ export interface ButtonProps extends ButtonHTMLAttributes<HTMLButtonElement> {
   /** Estimated cost in USD — renders the integrated CostTag segment. */
   costUsd?: number | null;
   /**
-   * The action costs money but NO per-second rate is on file for its provider. This is a
-   * different state from `costUsd === null`, which means "the estimate is still loading" and rightly
-   * disables the button: an unknown rate never resolves, so blocking would strand a perfectly
-   * renderable backend behind a spinner forever. The button stays clickable and the tag stops
-   * pretending to know a number — warn, don't block.
+   * The action costs money but NO rate is on file for it — per second for a render, per image for
+   * the cast creator. This is a different state from `costUsd === null`, which means "the estimate is
+   * still loading" and rightly disables the button: an unknown rate never resolves, so blocking would
+   * strand a perfectly usable model behind a spinner forever. The button stays clickable and the tag
+   * stops pretending to know a number — warn, don't block.
    */
   costUnknown?: boolean;
 }
@@ -48,7 +48,7 @@ export const Button = forwardRef<HTMLButtonElement, ButtonProps>(function Button
       type={type} // default "button": a Button inside a <form> must never submit it implicitly
       disabled={disabled || loading || awaitingPrice}
       title={awaitingPrice ? 'Waiting for the price estimate…'
-        : costUnknown ? 'This spends real money — the provider publishes no per-second rate, so there is no estimate to show.'
+        : costUnknown ? 'This spends real money — there is no rate on file, so there is no estimate to show.'
         : title}
       className={clsx(
         'inline-flex items-center gap-2 rounded-r2 font-medium transition-colors duration-[120ms] select-none whitespace-nowrap',
@@ -75,16 +75,24 @@ export const Button = forwardRef<HTMLButtonElement, ButtonProps>(function Button
 
 const PAID_KEY = 'kva-paid-confirmed';
 
-/** One-time "this calls fal.ai and costs money" confirmation per browser, for the FIRST paid action. */
+// The answer is the browser's, not a button's: every paid button on the page reads the same one, so that
+// answering at one of them is answering at all ("This is the only time we ask").
+let confirmedUnsaved = false; // answered, in a browser that would not keep it (private mode)
+const paidWatchers = new Set<() => void>();
+const watchPaid = (tell: () => void) => {
+  paidWatchers.add(tell);
+  window.addEventListener('storage', tell); // answered in another tab
+  return () => { paidWatchers.delete(tell); window.removeEventListener('storage', tell); };
+};
+const isPaidConfirmed = () => {
+  try { return confirmedUnsaved || localStorage.getItem(PAID_KEY) === '1'; } catch { return true; }
+};
+const confirmPaid = () => {
+  try { localStorage.setItem(PAID_KEY, '1'); } catch { confirmedUnsaved = true; }
+  for (const tell of paidWatchers) tell();
+};
+
+/** One-time "this calls your provider and costs money" confirmation per browser, for the FIRST paid action. */
 export function useFirstPaidConfirm() {
-  const [confirmed, setConfirmed] = useState(() => {
-    try { return localStorage.getItem(PAID_KEY) === '1'; } catch { return true; }
-  });
-  return {
-    needsConfirm: !confirmed,
-    confirm() {
-      try { localStorage.setItem(PAID_KEY, '1'); } catch { /* private mode */ }
-      setConfirmed(true);
-    },
-  };
+  return { needsConfirm: !useSyncExternalStore(watchPaid, isPaidConfirmed), confirm: confirmPaid };
 }

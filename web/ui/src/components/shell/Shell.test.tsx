@@ -1,11 +1,13 @@
-// The header's now-rendering pill opens the RUN that is working. A cast creator job
-// (`cast:<draft>/<job>`, leg A2) shares the global queue but is not a run: the pill must never send
-// the person to /runs/cast:… — and must still find a real run working beside it.
+// The header's now-rendering pill opens what is working: the RUN, or while none is, the character draft a
+// cast creator job (`cast:<draft>/<job>`) belongs to. Such a job shares the global queue but is not a run:
+// the pill must never send the person to /runs/cast:… or call it a render — and must still find a real run
+// working beside it. A voice mint has no page, so it has no pill.
 import { render, screen } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { describe, expect, it, vi } from 'vitest';
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
 import { MemoryRouter, Route, Routes, useParams } from 'react-router-dom';
+import type { QueueItem } from '../../../../shared/api-types';
 import type { GlobalLive } from '../../hooks/useGlobalEvents';
 import { Shell } from './Shell';
 
@@ -20,6 +22,10 @@ function RunProbe() {
   const { id } = useParams();
   return <div>run page {id}</div>;
 }
+function DraftProbe() {
+  const { id } = useParams();
+  return <div>draft page {id}</div>;
+}
 
 function renderShell() {
   const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } });
@@ -30,6 +36,7 @@ function renderShell() {
           <Route element={<Shell />}>
             <Route path="/" element={<div>home</div>} />
             <Route path="/runs/:id" element={<RunProbe />} />
+            <Route path="/cast/drafts/:id" element={<DraftProbe />} />
           </Route>
         </Routes>
       </MemoryRouter>
@@ -37,19 +44,50 @@ function renderShell() {
   );
 }
 
+const D = '20261212-100000-abcd';
+const at = '2026-12-12T10:00:00.000Z';
+const working = (...active: QueueItem[]) => { globalLive.state = { active, queued: [], lastRunStatus: null }; };
+const LOOKS: QueueItem = { id: 'j1', runId: `cast:${D}/b001`, lane: 'cast', kind: 'cast-looks', startedAt: at };
+const PROFILE: QueueItem = { id: 'j2', runId: `cast:${D}/p1`, lane: 'plan', kind: 'cast-profile', startedAt: at };
+const VOICE: QueueItem = { id: 'j3', runId: 'voice-keeper', lane: 'spend', kind: 'mint-voice', startedAt: at };
+const pill = () => screen.queryByRole('button', { name: /…$/ });
+
 describe('Shell — the now-rendering pill and cast creator jobs', () => {
-  it('shows no pill when only cast creator jobs are working (they have no run page)', async () => {
-    globalLive.state = {
-      active: [
-        { id: 'j1', runId: 'cast:20261212-100000-abcd/b001', lane: 'cast', kind: 'cast-looks', startedAt: '2026-12-12T10:00:00.000Z' },
-        { id: 'j2', runId: 'cast:20261212-100000-abcd/p1', lane: 'plan', kind: 'cast-profile', startedAt: '2026-12-12T10:00:00.000Z' },
-      ],
-      queued: [],
-      lastRunStatus: null,
-    };
+  it('with only cast jobs working it says what they do, and opens their draft', async () => {
+    working(PROFILE, LOOKS);
     renderShell();
     await screen.findByText('home');
-    expect(screen.queryByRole('button', { name: /Rendering…|Planning…/ })).not.toBeInTheDocument();
+    expect(pill(), 'the images first: they are what is being paid for').toHaveTextContent(/^Generating looks…$/);
+    await userEvent.click(pill()!);
+    expect(await screen.findByText(`draft page ${D}`)).toBeInTheDocument();
+  });
+
+  it('a profile being drafted is no film being planned, though it is on the same lane', async () => {
+    working(PROFILE);
+    renderShell();
+    await screen.findByText('home');
+    expect(pill()).toHaveTextContent(/^Drafting a profile…$/);
+    await userEvent.click(pill()!);
+    expect(await screen.findByText(`draft page ${D}`)).toBeInTheDocument();
+  });
+
+  it('a voice mint shows no pill, and hides nobody else\'s', async () => {
+    working(VOICE);
+    const { unmount } = renderShell();
+    await screen.findByText('home');
+    expect(pill()).not.toBeInTheDocument();
+    unmount();
+    working(VOICE, LOOKS);
+    renderShell();
+    await screen.findByText('home');
+    expect(pill()).toHaveTextContent(/^Generating looks…$/);
+  });
+
+  it('a cast job that names no draft has nowhere to send anyone', async () => {
+    working({ ...LOOKS, runId: 'cast:../../evil/b001' });
+    renderShell();
+    await screen.findByText('home');
+    expect(pill()).not.toBeInTheDocument();
   });
 
   it('with a run working beside a cast job, the pill opens the RUN', async () => {

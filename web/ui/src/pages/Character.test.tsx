@@ -1,5 +1,12 @@
 // Character page: create-mode validation + payloads, edit-mode heading stripping, reference
 // link/unlink/upload, voice mint/unlink, and the not-found state.
+//
+// SPEC (A3-3): the bare create form now lives at /cast/new/blank (/cast/new is the creator).
+//   · 'Insert template' is the engine's Wren-heading template (web/shared/cast-styles.ts) — no
+//     "Appearance"/"Wardrobe" sections, which fought the reference images
+//   · a character called "new" could never be opened (/cast/new is taken): refused here in words
+//   · /cast/<slug>?welcome=1 (where the creator's save lands) shows a dismissible note above Voice,
+//     with the voice mint's price, and no toast
 import { fireEvent, render, screen, waitFor } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
@@ -43,7 +50,7 @@ function renderAt(path: string, { probeSlug = false } = {}) {
         <MemoryRouter initialEntries={[path]}>
           <Routes>
             <Route path="/cast" element={<div>cast index</div>} />
-            <Route path="/cast/new" element={<CharacterPage />} />
+            <Route path="/cast/new/blank" element={<CharacterPage />} />
             <Route path="/cast/:slug" element={probeSlug ? <SlugProbe /> : <CharacterPage />} />
           </Routes>
         </MemoryRouter>
@@ -75,7 +82,7 @@ function useCharacters(over: Partial<CharactersResponse> = {}) {
 describe('Character — create mode', () => {
   it('flags invalid and duplicate names with a persistent caption and disables Create', async () => {
     useCharacters(); // Keeper exists — used for the duplicate check
-    renderAt('/cast/new');
+    renderAt('/cast/new/blank');
 
     const nameInput = await screen.findByLabelText('Name');
     await userEvent.type(nameInput, '.bad');
@@ -95,7 +102,7 @@ describe('Character — create mode', () => {
       body = await request.json();
       return HttpResponse.json({ slug: 'aria' }, { status: 201 });
     }));
-    renderAt('/cast/new', { probeSlug: true });
+    renderAt('/cast/new/blank', { probeSlug: true });
 
     await userEvent.type(await screen.findByLabelText('Name'), 'Aria');
     await userEvent.type(screen.getByLabelText('Description'), 'A quiet navigator.');
@@ -107,20 +114,38 @@ describe('Character — create mode', () => {
   });
 
   it('Insert template fills the textarea and the button disappears', async () => {
-    renderAt('/cast/new');
+    renderAt('/cast/new/blank');
 
     await userEvent.click(await screen.findByRole('button', { name: 'Insert template' }));
     const textarea = screen.getByLabelText('Description') as HTMLTextAreaElement;
-    expect(textarea.value).toContain('# Appearance');
-    expect(textarea.value).toContain('# Wardrobe');
-    expect(textarea.value).toContain('# Mannerisms & voice');
+    for (const heading of ['## Personality & voice', '## Behaviour & running gags', '## World & style', "## Do / Don't"]) {
+      expect(textarea.value).toContain(heading);
+    }
+    expect(textarea.value, 'the look comes from the reference images').not.toMatch(/appearance|wardrobe/i);
+    expect(textarea.value, 'the name is its own field; the page re-attaches the heading').not.toMatch(/^# /m);
+    expect(textarea.placeholder).not.toMatch(/appearance|wardrobe/i);
     expect(screen.queryByRole('button', { name: 'Insert template' })).not.toBeInTheDocument();
+  });
+
+  it('a character called "new" could never be opened, so it is refused here', async () => {
+    renderAt('/cast/new/blank');
+    const nameInput = await screen.findByLabelText('Name');
+    for (const name of ['new', 'New', 'NEW ']) {
+      await userEvent.clear(nameInput);
+      await userEvent.type(nameInput, name);
+      expect(await screen.findByText('“new” is reserved — try another name.'), name).toBeInTheDocument();
+      expect(screen.getByRole('button', { name: /create character/i }), name).toBeDisabled();
+    }
+    await userEvent.clear(nameInput);
+    await userEvent.type(nameInput, 'Newt');
+    expect(screen.queryByText('“new” is reserved — try another name.')).not.toBeInTheDocument();
+    expect(screen.getByRole('button', { name: /create character/i })).toBeEnabled();
   });
 
   it('surfaces a createProfile failure as a persistent role=alert next to the buttons', async () => {
     server.use(http.post('/api/cast/profiles', () =>
       HttpResponse.json({ error: 'profile exists', hint: 'pick another name' }, { status: 409 })));
-    renderAt('/cast/new');
+    renderAt('/cast/new/blank');
 
     await userEvent.type(await screen.findByLabelText('Name'), 'Aria');
     await userEvent.click(screen.getByRole('button', { name: /create character/i }));
@@ -321,6 +346,39 @@ describe('Character — voice', () => {
 });
 
 describe('Character — not found', () => {
+  it('arriving from a save, a note offers the voice with its real price — no toast, and it can be put away', async () => {
+    useCharacters();
+    renderAt('/cast/keeper?welcome=1');
+    const note = await screen.findByText(/is in your cast\. Give them a voice below/);
+    const box = note.closest('[class*="accent-soft"]') ?? note;
+    expect(box.textContent).toContain('Keeper is in your cast. Give them a voice below — choosing a clip is free; minting one is ≈ $0.007.');
+    const voice = screen.getByRole('heading', { name: /voice/i });
+    expect(box.compareDocumentPosition(voice) & Node.DOCUMENT_POSITION_FOLLOWING, 'above Voice').toBeTruthy();
+    expect(screen.queryByText(/saved to profiles/i)).not.toBeInTheDocument();
+    await userEvent.click(screen.getByRole('button', { name: /dismiss|close|got it/i }));
+    expect(screen.queryByText(/is in your cast/)).not.toBeInTheDocument();
+  });
+
+  it('the note waits for that price, and without one says that a mint costs money — never that it is free', async () => {
+    useCharacters();
+    let answer!: () => void;
+    const asked = new Promise<void>((resolve) => { answer = resolve; });
+    server.use(http.get('/api/cast/voices', async () => { await asked; return HttpResponse.json({ error: 'disk trouble', hint: 'h' }, { status: 500 }); }));
+    renderAt('/cast/keeper?welcome=1');
+    await screen.findByRole('heading', { level: 1, name: 'Keeper' });
+    await new Promise((r) => setTimeout(r, 50));
+    expect(screen.queryByText(/is in your cast/), 'nothing is said about a price nobody has yet').not.toBeInTheDocument();
+    answer();
+    expect(await screen.findByText(/is in your cast\./)).toHaveTextContent('Keeper is in your cast. Give them a voice below — choosing a clip is free; minting one costs money.');
+  });
+
+  it('opened any other way, there is no welcome note', async () => {
+    useCharacters();
+    renderAt('/cast/keeper');
+    await screen.findByRole('heading', { level: 1, name: 'Keeper' });
+    expect(screen.queryByText(/is in your cast/)).not.toBeInTheDocument();
+  });
+
   it('an unknown slug shows the No such character empty state with a way back', async () => {
     renderAt('/cast/ghost'); // default handler: no characters at all
 

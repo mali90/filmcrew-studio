@@ -1,0 +1,633 @@
+// The Profile step inside its page, judged by what leaves the browser: every request is recorded at msw and
+// counted. (The first claims about the step are in pages/CastCreator.profile.test.tsx; here are the requests
+// it makes, every way one can go wrong, and what becomes of the person's own words.)
+//
+// SPEC (A3-7, ux-spec §3.4, §5.1):
+//   · drafting uses the person's LLM: no price on the button, what it uses under it, never "free"; it buys no
+//     image, ever
+//   · a click is one POST …/profile with a key of its own. Nothing is sent again by itself; after an answer
+//     that got lost the button repeats the SAME key; a refusal, or 'Draft again', gets a new one
+//   · what the LLM is told is on the draft first: the name, and the words typed into the text
+//   · the text is saved as PUT {markdown}, once the typing rests (or the person moves on). A refusal is said
+//     and not repeated. Nothing typed is lost to a draft that lands: 'Restore your previous text'
+//   · on /cast/new the click creates the draft first (free), and the address becomes the draft's
+import { act, fireEvent, screen, waitFor, within } from '@testing-library/react';
+import userEvent from '@testing-library/user-event';
+import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import type { CastDraft, CastProfileView, PatchCastDraftBody, QueueItem } from '../../../../../shared/api-types';
+import { CLIENT_TOKEN_RE, PROFILE_EDIT_MAX, PROFILE_SAVE_MAX } from '../../../lib/cast-limits';
+import { changesIn, gate, ordersIn, recordRequests, refusal, requestsTo, type SeenRequest } from '../../../test/cast';
+import { arrivedAt, cameBy, focusedOnStep, here, rail, renderCreator, stepButton, stepHeading } from '../../../test/creator';
+import { CAST_DRAFT_ID as D, makeCastDraft, makeCastProfile } from '../../../test/fixtures';
+import { MockEventSource } from '../../../test/mock-event-source';
+import { http, HttpResponse, server } from '../../../test/msw';
+import { installStorage, PAID_CONFIRMED } from '../../../test/storage';
+import { pageText, textWith } from '../../../test/text';
+
+const PATH = `/cast/drafts/${D}`;
+const DRAFT = `/api${PATH}`;
+const PROFILE = `${DRAFT}/profile`;
+const COST = 'Uses your LLM, no image spend · typ. 10–40 s · drafted from your description only — the LLM never sees the images.';
+const drafted = (n: number) => `# Bea\n\nDraft ${n}: she bakes through the night.\n\n## Personality & voice\n\nWarm and quick.\n`;
+const sleep = (ms: number) => act(() => new Promise((r) => { setTimeout(r, ms); }));
+
+/** The server's side: one draft, its LLM drafts, and the person's own text over them. */
+function serve(over: Partial<CastDraft> = {}, { drafts = 0, edited = null as string | null } = {}) {
+  const state = { draft: makeCastDraft(over), texts: Array.from({ length: drafts }, (_, k) => drafted(k + 1)), edited };
+  let revision = 0;
+  const touch = (profile: Partial<CastDraft['profile']> = {}) => {
+    revision += 1;
+    const own = state.edited?.trim() ? 'profile/edited.md' : null;
+    const files = state.texts.map((_, k) => ({ n: k + 1, file: `profile/draft-${k + 1}.md` }));
+    const file = own ?? files.at(-1)?.file ?? null;
+    state.draft = {
+      ...state.draft,
+      updatedAt: `2026-12-12T12:00:${String(revision).padStart(2, '0')}.000Z`,
+      profile: { state: own ? 'edited' : files.length ? 'ready' : 'none', jobId: null, error: null, drafts: files, file, ...profile },
+    };
+  };
+  touch(over.profile);
+  const view = (): CastProfileView => {
+    const { file, state: at } = state.draft.profile;
+    const text = file === 'profile/edited.md' ? state.edited! : state.texts.at(-1) ?? null;
+    return text === null ? makeCastProfile({ state: at }) : makeCastProfile({ state: at, file, source: file!, text });
+  };
+  const put = (markdown: string) => { state.edited = markdown; touch(); return HttpResponse.json({ draft: state.draft }); };
+  const ask = () => {
+    touch({ state: 'queued', jobId: `cast:${D}/p${state.texts.length + 1}` });
+    return HttpResponse.json({ queued: { id: 'j3', position: 0 }, profile: state.draft.profile, note: 'Uses your LLM, no image spend' }, { status: 202 });
+  };
+  server.use(
+    http.get('/api/cast/drafts/:id', () => HttpResponse.json({ draft: state.draft })),
+    http.get('/api/cast/drafts/:id/profile', () => HttpResponse.json(view())),
+    http.put('/api/cast/drafts/:id/profile', async ({ request }) => put(((await request.json()) as { markdown: string }).markdown)),
+    http.post('/api/cast/drafts/:id/profile', ask),
+    http.patch('/api/cast/drafts/:id', async ({ request }) => {
+      const { brief } = (await request.json()) as PatchCastDraftBody;
+      state.draft = { ...state.draft, brief: { ...state.draft.brief, ...brief } };
+      touch();
+      return HttpResponse.json({ draft: state.draft });
+    }),
+  );
+  const tell = (event: string) => act(() => { MockEventSource.emit(`${DRAFT}/events`, { type: 'profile', draftId: D, state: event }); });
+  return {
+    state, touch, put, ask, tell,
+    /** The LLM answers: its draft replaces the text, whoever wrote that. */
+    land: () => { state.edited = null; state.texts.push(drafted(state.texts.length + 1)); touch(); tell('ready'); },
+    fail: (error: string) => { touch({ state: state.edited ? 'edited' : 'failed', error }); tell('failed'); },
+  };
+}
+async function openProfile() {
+  localStorage.setItem(`kva-cast-step:${D}`, 'profile');
+  const page = renderCreator(PATH);
+  await focusedOnStep('profile');
+  return page;
+}
+const box = () => screen.getByRole('textbox', { name: 'Profile text' }) as HTMLTextAreaElement;
+const shows = (text: string) => waitFor(() => expect(box().value).toBe(text), { timeout: 3000 });
+const button = (name: string) => screen.getByRole('button', { name });
+const working = () => screen.findByText('Drafting the profile…');
+/** The button once it can be pressed. */
+const ready = async (name: string) => { await waitFor(() => expect(button(name)).toBeEnabled(), { timeout: 3000 }); return button(name); };
+const asks = (seen: SeenRequest[]) => requestsTo(seen, 'POST', PROFILE).map((r) => (r.json as { clientToken: string }).clientToken);
+const saves = (seen: SeenRequest[]) => requestsTo(seen, 'PUT', PROFILE).map((r) => (r.json as { markdown: string }).markdown);
+const reads = (seen: SeenRequest[]) => requestsTo(seen, 'GET', PROFILE).length;
+/** Two presses with no time for the page to show the first. */
+const pressTwice = (b: HTMLElement) => act(() => { b.click(); b.click(); });
+
+let restoreStorage: () => void;
+beforeEach(() => { restoreStorage = installStorage(PAID_CONFIRMED); sessionStorage.clear(); });
+afterEach(() => restoreStorage());
+
+describe('Profile — asking the LLM', () => {
+  it('says what it uses instead of a price, and nothing leaves before the click', async () => {
+    const seen = recordRequests();
+    serve();
+    await openProfile();
+    expect((await ready('Draft the profile')).textContent).toBe('Draft the profile');
+    expect(screen.getByText(COST)).toBeInTheDocument();
+    expect(pageText()).not.toMatch(/\bfree\b/i);
+    expect(screen.getByText(/^How they behave, sound and fit into a story\./)).toBeInTheDocument();
+    await sleep(900);
+    expect(changesIn(seen)).toEqual([]);
+  });
+
+  it('a double click is one request with one key; the draft it brings is read and shown', async () => {
+    const seen = recordRequests();
+    const { land } = serve();
+    await openProfile();
+    pressTwice(await ready('Draft the profile'));
+    await working();
+    expect(box()).toHaveAttribute('readonly');
+    const before = reads(seen);
+    land();
+    await shows(drafted(1));
+    expect(reads(seen)).toBeGreaterThan(before);
+    expect(box()).not.toHaveAttribute('readonly');
+    expect(asks(seen)).toEqual([expect.stringMatching(CLIENT_TOKEN_RE)]);
+    expect(ordersIn(seen)).toEqual([]);
+    expect(changesIn(seen).map((r) => `${r.method} ${r.path}`), 'and nothing else').toEqual([`POST ${PROFILE}`]);
+    await waitFor(() => expect(screen.getByTestId('announcer')).toHaveTextContent('The profile is drafted.'));
+  });
+
+  it('Draft again is another request, and the text it replaces can be brought back — and back again', async () => {
+    const seen = recordRequests();
+    const { land } = serve();
+    await openProfile();
+    await userEvent.click(await ready('Draft the profile'));
+    await working();
+    land();
+    await shows(drafted(1));
+    expect(screen.queryByRole('button', { name: 'Restore your previous text' }), 'nothing was replaced yet').not.toBeInTheDocument();
+
+    await userEvent.click(await ready('Draft again'));
+    await working();
+    expect(box().value, 'still there while the next one is written').toBe(drafted(1));
+    land();
+    await shows(drafted(2));
+    const [first, second] = asks(seen);
+    expect(second).toMatch(CLIENT_TOKEN_RE);
+    expect(second).not.toBe(first);
+
+    await userEvent.click(button('Restore your previous text'));
+    await shows(drafted(1));
+    await waitFor(() => expect(saves(seen), 'it is the profile again').toEqual([drafted(1)]), { timeout: 3000 });
+    await userEvent.click(button('Restore your previous text'));
+    await shows(drafted(2));
+    await waitFor(() => expect(saves(seen)).toEqual([drafted(1), drafted(2)]), { timeout: 3000 });
+    expect(asks(seen)).toHaveLength(2);
+  });
+
+  it('one that landed while the stream was down is shown once it is back — and the next words are typed into that one', async () => {
+    const seen = recordRequests();
+    const { state, touch } = serve({}, { drafts: 1 });
+    await openProfile();
+    await shows(drafted(1));
+    state.texts.push(drafted(2)); // nobody was told
+    touch();
+    act(() => { MockEventSource.emit(`${DRAFT}/events`, { type: 'snapshot', draft: state.draft }); });
+    await shows(drafted(2));
+    fireEvent.change(box(), { target: { value: `${drafted(2)}She hums.` } });
+    await waitFor(() => expect(saves(seen)).toEqual([`${drafted(2)}She hums.`]), { timeout: 3000 });
+  });
+
+  it.each([
+    ['a 5xx', () => refusal(502, 'bad gateway')],
+    ['no connection', () => HttpResponse.error()],
+    ['an answer cut short', () => HttpResponse.json({})],
+  ])('after %s it is not asked again by itself, and Retry is the same request', async (_what, lost) => {
+    const seen = recordRequests();
+    const { ask } = serve();
+    let calls = 0;
+    server.use(http.post('/api/cast/drafts/:id/profile', () => { calls += 1; return calls === 1 ? lost() : ask(); }));
+    await openProfile();
+    await userEvent.click(await ready('Draft the profile'));
+    expect(await screen.findByRole('alert')).toHaveTextContent(/^No clear answer came back \(.+\) — your LLM may have been asked already\. Retry repeats the same request, which never asks it twice\.$/);
+    await sleep(1200);
+    expect(asks(seen)).toHaveLength(1);
+    await userEvent.click(await ready('Retry'));
+    await working();
+    const [first, second] = asks(seen);
+    expect(second, 'the same key').toBe(first);
+    expect(screen.queryByRole('alert')).not.toBeInTheDocument();
+  });
+
+  it('a request that had arrived after all is not offered again', async () => {
+    const seen = recordRequests();
+    const { ask, land } = serve();
+    server.use(http.post('/api/cast/drafts/:id/profile', () => { ask(); return refusal(502, 'bad gateway'); }));
+    await openProfile();
+    await userEvent.click(await ready('Draft the profile'));
+    await working();
+    expect(screen.queryByRole('button', { name: 'Retry' })).not.toBeInTheDocument();
+    land();
+    await shows(drafted(1));
+    expect(button('Draft again')).toBeInTheDocument();
+    expect(screen.queryByRole('alert')).not.toBeInTheDocument();
+    expect(asks(seen)).toHaveLength(1);
+  });
+
+  it('a refusal is said in the server\'s words; the next click is a new request', async () => {
+    const seen = recordRequests();
+    serve();
+    server.use(http.post('/api/cast/drafts/:id/profile', () => refusal(409, 'a profile draft is already being written for this draft', 'wait for it to finish')));
+    await openProfile();
+    await userEvent.click(await ready('Draft the profile'));
+    expect(await screen.findByRole('alert')).toHaveTextContent("Couldn't draft the profile — a profile draft is already being written for this draft — wait for it to finish");
+    await sleep(300);
+    expect(asks(seen)).toHaveLength(1);
+    await userEvent.click(await ready('Draft the profile'));
+    await waitFor(() => expect(asks(seen)).toHaveLength(2));
+    expect(new Set(asks(seen)).size).toBe(2);
+  });
+
+  it('a draft that failed says why, and leaves the person\'s text as it was', async () => {
+    const { fail } = serve({}, { edited: '# Bea\n\nMine.' });
+    await openProfile();
+    await shows('# Bea\n\nMine.');
+    await userEvent.click(await ready('Draft the profile'));
+    await working();
+    fail('cast-profile stopped: your LLM may have been called for it.');
+    expect(await screen.findByText('cast-profile stopped: your LLM may have been called for it.')).toBeInTheDocument();
+    await shows('# Bea\n\nMine.');
+    expect(screen.queryByRole('button', { name: 'Restore your previous text' }), 'it was never replaced').not.toBeInTheDocument();
+    await ready('Draft the profile');
+  });
+
+  it('behind a film in the planner, it says that it is waiting — and for how long it has run once it does', async () => {
+    const jobId = `cast:${D}/p1`;
+    serve({ profile: { ...makeCastDraft().profile, state: 'queued', jobId } });
+    await openProfile();
+    await working();
+    const job = (over: Partial<QueueItem>): QueueItem => ({ id: 'j1', runId: 'run-1', lane: 'plan', kind: 'plan', startedAt: '2026-12-12T10:00:00.000Z', ...over });
+    const mine = job({ id: 'j2', runId: jobId, kind: 'cast-profile', startedAt: null });
+    const queue = (active: QueueItem[], queued: QueueItem[]) => act(() => { MockEventSource.emit('/api/events', { type: 'queue', active, queued }); });
+    queue([job({ lane: 'spend', kind: 'render' })], [mine]);
+    expect(screen.getByText('Drafting the profile…'), 'a render is in another lane').toBeInTheDocument();
+    queue([job({})], [mine]);
+    expect(screen.getByText('Waiting for the planner — a film is being planned first.')).toBeInTheDocument();
+    queue([job({ runId: 'cast:20261212-100000-0001/p1', kind: 'cast-profile' })], [mine]);
+    expect(screen.getByText('Waiting for the planner — another profile is being drafted first.')).toBeInTheDocument();
+    queue([{ ...mine, startedAt: new Date(Date.now() - 65_000).toISOString() }], []);
+    expect(within(screen.getByText('Drafting the profile…').parentElement!).getByText(/^1:0\d$/)).toBeInTheDocument();
+  });
+});
+
+describe('Profile — what the LLM is told is on the draft first', () => {
+  it('a name given here is saved before anything can be asked, and the field stays while it is typed', async () => {
+    const seen = recordRequests();
+    serve({ brief: { name: '', description: 'A night-shift baker', look: '', style: '3d-animated' } });
+    await openProfile();
+    expect(button('Draft the profile')).toBeDisabled();
+    expect(button('Draft the profile')).toHaveAccessibleDescription('Give them a name first.');
+    expect(screen.getByText('The profile talks about them by name.')).toBeInTheDocument();
+    await userEvent.type(screen.getByRole('textbox', { name: 'Name' }), 'Bea');
+    expect(button('Draft the profile'), 'not on the draft yet').toBeDisabled();
+    await userEvent.click(await ready('Draft the profile'));
+    await working();
+    expect(changesIn(seen).map((r) => [r.method, r.path])).toEqual([['PATCH', DRAFT], ['POST', PROFILE]]);
+    expect(changesIn(seen)[0]!.json).toEqual({ brief: { name: 'Bea' } });
+    expect(screen.getByRole('textbox', { name: 'Name' })).toHaveAttribute('readonly');
+  });
+
+  it('a taken name is refused here, not after the LLM has been asked', async () => {
+    const seen = recordRequests();
+    server.use(http.get('/api/cast/characters', () => HttpResponse.json({ characters: [{ slug: 'bea', name: 'Bea', description: '', refs: [], voice: null }], unassigned: { references: [], voices: [] } })));
+    serve();
+    await openProfile();
+    expect(await screen.findByText('A character with this name already exists.')).toBeInTheDocument();
+    expect(button('Draft the profile')).toBeDisabled();
+    expect(button('Draft the profile')).toHaveAccessibleDescription('Fix the name first.');
+    expect(changesIn(seen)).toEqual([]);
+  });
+
+  it('a name the server turned down is said, with a way to try again', async () => {
+    serve({ brief: { name: '', description: 'A night-shift baker', look: '', style: '3d-animated' } });
+    server.use(http.patch('/api/cast/drafts/:id', () => refusal(409, 'cannot save: bea-01.png already exists', 'rename the character')));
+    await openProfile();
+    await userEvent.type(screen.getByRole('textbox', { name: 'Name' }), 'Bea');
+    expect(await screen.findByRole('alert', {}, { timeout: 3000 })).toHaveTextContent("Couldn't save the draft — cannot save: bea-01.png already exists — rename the character");
+    expect(button('Draft the profile')).toHaveAccessibleDescription('Your last change is not on the draft yet.');
+    expect(button('Save again')).toBeEnabled();
+  });
+
+  it('words typed a moment ago are saved before the new draft replaces them', async () => {
+    const seen = recordRequests();
+    const { land } = serve({}, { drafts: 1 });
+    await openProfile();
+    await shows(drafted(1));
+    fireEvent.change(box(), { target: { value: `${drafted(1)}Mine.` } });
+    await userEvent.click(button('Draft again'));
+    await working();
+    expect(changesIn(seen).map((r) => r.method)).toEqual(['PUT', 'POST']);
+    expect(saves(seen)).toEqual([`${drafted(1)}Mine.`]);
+    land();
+    await shows(drafted(2));
+    await userEvent.click(button('Restore your previous text'));
+    await shows(`${drafted(1)}Mine.`);
+    await waitFor(() => expect(saves(seen)).toHaveLength(2), { timeout: 3000 });
+  });
+
+  it('… and so are words typed while an earlier save was still out', async () => {
+    const seen = recordRequests();
+    const { put } = serve({}, { drafts: 1 });
+    const { open, opened } = gate();
+    server.use(http.put('/api/cast/drafts/:id/profile', async ({ request }) => {
+      const { markdown } = (await request.json()) as { markdown: string };
+      if (markdown === 'Mine.') await opened;
+      return put(markdown);
+    }));
+    await openProfile();
+    await shows(drafted(1));
+    fireEvent.change(box(), { target: { value: 'Mine.' } });
+    await waitFor(() => expect(saves(seen)).toEqual(['Mine.']), { timeout: 3000 });
+    fireEvent.change(box(), { target: { value: 'Mine. All of it.' } });
+    await userEvent.click(button('Draft again'));
+    await sleep(100);
+    expect(asks(seen), 'the LLM waits for the words').toEqual([]);
+    open();
+    await working();
+    expect(saves(seen)).toEqual(['Mine.', 'Mine. All of it.']);
+    expect(asks(seen)).toHaveLength(1);
+    expect(screen.queryByText(textWith('were not saved, so')), 'and there is nothing to complain of').not.toBeInTheDocument();
+  });
+
+  it('while they cannot be saved, the LLM is not asked', async () => {
+    const seen = recordRequests();
+    serve({}, { drafts: 1 });
+    server.use(http.put('/api/cast/drafts/:id/profile', () => refusal(409, 'another command holds this draft', 'wait for it')));
+    await openProfile();
+    await shows(drafted(1));
+    fireEvent.change(box(), { target: { value: 'Mine.' } });
+    await userEvent.click(button('Draft again'));
+    expect(await screen.findByText(textWith('Your last changes to the text are not saved, so your LLM was not asked.'))).toBeInTheDocument();
+    expect(asks(seen)).toEqual([]);
+    expect(box().value).toBe('Mine.');
+  });
+});
+
+describe('Profile — the text', () => {
+  it('a burst of typing is one PUT with the whole text, once it rests', async () => {
+    const seen = recordRequests();
+    serve({}, { drafts: 1 });
+    await openProfile();
+    await shows(drafted(1));
+    for (const more of ['a', 'ab', 'abc']) { fireEvent.change(box(), { target: { value: drafted(1) + more } }); await sleep(200); }
+    expect(saves(seen)).toEqual([]);
+    expect(rail()).toHaveTextContent('Saving…');
+    await sleep(400);
+    expect(saves(seen), '600 ms after the last key').toEqual([]);
+    await waitFor(() => expect(saves(seen)).toEqual([`${drafted(1)}abc`]));
+    await waitFor(() => expect(rail()).toHaveTextContent('Draft saved'));
+    await sleep(1000);
+    expect(saves(seen)).toHaveLength(1);
+    expect(box().value).toBe(`${drafted(1)}abc`);
+  });
+
+  it('typed and taken back, there is nothing to save', async () => {
+    const seen = recordRequests();
+    serve({}, { drafts: 1 });
+    await openProfile();
+    await shows(drafted(1));
+    fireEvent.change(box(), { target: { value: 'x' } });
+    fireEvent.change(box(), { target: { value: drafted(1) } });
+    await sleep(1000);
+    expect(changesIn(seen), 'the LLM\'s draft is not made the person\'s own by that').toEqual([]);
+    await waitFor(() => expect(rail()).toHaveTextContent('Draft saved'));
+  });
+
+  it('moving on does not wait for the typing to rest', async () => {
+    const seen = recordRequests();
+    serve({}, { drafts: 1 });
+    await openProfile();
+    await shows(drafted(1));
+    fireEvent.change(box(), { target: { value: 'Mine.' } });
+    await userEvent.click(stepButton('Describe'));
+    await waitFor(() => expect(saves(seen)).toEqual(['Mine.']), { timeout: 500 });
+    await userEvent.click(stepButton('Profile'));
+    await shows('Mine.');
+    expect(saves(seen)).toHaveLength(1);
+  });
+
+  it('nor does leaving the page: the last words go with the person', async () => {
+    const seen = recordRequests();
+    serve({}, { drafts: 1 });
+    const page = await openProfile();
+    await shows(drafted(1));
+    fireEvent.change(box(), { target: { value: 'Mine.' } });
+    page.unmount();
+    await waitFor(() => expect(saves(seen)).toEqual(['Mine.']), { timeout: 500 });
+  });
+
+  it('what is typed while a save is out stays on screen and is saved after it', async () => {
+    const seen = recordRequests();
+    const { put } = serve({}, { drafts: 1 });
+    const { open, opened } = gate();
+    server.use(http.put('/api/cast/drafts/:id/profile', async ({ request }) => {
+      const { markdown } = (await request.json()) as { markdown: string };
+      if (markdown === 'One.') await opened;
+      return put(markdown);
+    }));
+    await openProfile();
+    await shows(drafted(1));
+    fireEvent.change(box(), { target: { value: 'One.' } });
+    await waitFor(() => expect(saves(seen)).toEqual(['One.']), { timeout: 3000 });
+    fireEvent.change(box(), { target: { value: 'One. Two.' } });
+    open();
+    await waitFor(() => expect(saves(seen), 'one at a time, the last one whole').toEqual(['One.', 'One. Two.']), { timeout: 3000 });
+    await waitFor(() => expect(rail()).toHaveTextContent('Draft saved'));
+    expect(box().value).toBe('One. Two.');
+  });
+
+  it('a 409 is said and not repeated; the words are kept, and kept apart when a new draft lands', async () => {
+    const seen = recordRequests();
+    const { touch, land, put } = serve({}, { drafts: 1 });
+    server.use(http.put('/api/cast/drafts/:id/profile', () => {
+      touch({ state: 'running', jobId: `cast:${D}/p2` }); // asked for in another tab
+      return refusal(409, 'a profile draft is already being written for this draft — nothing was written', 'wait for it to finish');
+    }));
+    await openProfile();
+    await shows(drafted(1));
+    fireEvent.change(box(), { target: { value: 'Mine.' } });
+    expect(await screen.findByRole('alert', {}, { timeout: 3000 })).toHaveTextContent("Couldn't save the profile — a profile draft is already being written for this draft — nothing was written — wait for it to finish");
+    await working();
+    expect(box().value).toBe('Mine.');
+    expect(screen.queryByRole('button', { name: 'Save again' }), 'it would be refused again').not.toBeInTheDocument();
+    await sleep(2500);
+    expect(saves(seen)).toHaveLength(1);
+
+    land();
+    await shows(drafted(2));
+    await sleep(1000);
+    expect(saves(seen), 'the old words never go over the new draft by themselves').toHaveLength(1);
+    expect(screen.queryByRole('alert')).not.toBeInTheDocument();
+    server.use(http.put('/api/cast/drafts/:id/profile', () => put('Mine.')));
+    await userEvent.click(button('Restore your previous text'));
+    await shows('Mine.');
+    await waitFor(() => expect(saves(seen), 'now they are asked for').toHaveLength(2), { timeout: 3000 });
+  }, 15_000);
+
+  it('a save without an answer is sent again until it has one', async () => {
+    const seen = recordRequests();
+    const { put } = serve({}, { drafts: 1 });
+    let calls = 0;
+    server.use(http.put('/api/cast/drafts/:id/profile', () => { calls += 1; return calls === 1 ? refusal(500, 'disk trouble') : put('Mine.'); }));
+    await openProfile();
+    await shows(drafted(1));
+    fireEvent.change(box(), { target: { value: 'Mine.' } });
+    expect(await screen.findByText("Couldn't save the profile — retrying.", {}, { timeout: 3000 })).toBeInTheDocument();
+    await waitFor(() => expect(screen.queryByText("Couldn't save the profile — retrying.")).not.toBeInTheDocument(), { timeout: 4000 });
+    expect(saves(seen)).toEqual(['Mine.', 'Mine.']);
+    expect(box().value).toBe('Mine.');
+  }, 10_000);
+
+  it('emptied, it stays empty — though a save would fall back on the last draft, and says so', async () => {
+    const seen = recordRequests();
+    serve({}, { drafts: 1, edited: '# Bea\n\nMine.' });
+    await openProfile();
+    await shows('# Bea\n\nMine.');
+    const before = reads(seen);
+    fireEvent.change(box(), { target: { value: '' } });
+    await waitFor(() => expect(saves(seen)).toEqual(['']), { timeout: 3000 });
+    await waitFor(() => expect(reads(seen)).toBeGreaterThan(before));
+    await sleep(200);
+    expect(box().value).toBe('');
+    expect(screen.getByText('Left empty, the last draft your LLM wrote is what gets saved.')).toBeInTheDocument();
+  });
+
+  it('Insert template is there for an empty text only, and the text is the person\'s from then on', async () => {
+    const seen = recordRequests();
+    serve();
+    await openProfile();
+    expect(screen.getByText('You can skip this: a blank profile is saved, to be filled in later.')).toBeInTheDocument();
+    await userEvent.click(button('Insert template'));
+    expect(box()).toHaveFocus();
+    expect(box().value).toMatch(/^# Bea\n/);
+    for (const heading of ['## Personality & voice', '## Behaviour & running gags', '## World & style', "## Do / Don't"]) expect(box().value).toContain(heading);
+    expect(box().value).not.toContain('Appearance');
+    expect(screen.queryByRole('button', { name: 'Insert template' })).not.toBeInTheDocument();
+    await waitFor(() => expect(saves(seen)).toEqual([box().value]), { timeout: 3000 });
+    expect(asks(seen)).toEqual([]);
+  });
+
+  it('says when a save will cut the end off, and keeps back what the server would not take', async () => {
+    const seen = recordRequests();
+    serve();
+    await openProfile();
+    fireEvent.change(box(), { target: { value: 'x'.repeat(PROFILE_SAVE_MAX - 1) } });
+    expect(screen.queryByText(/the end will be cut off/)).not.toBeInTheDocument();
+    fireEvent.change(box(), { target: { value: 'x'.repeat(PROFILE_SAVE_MAX) } });
+    expect(screen.getByText(/the end will be cut off/)).toBeInTheDocument();
+    fireEvent.change(box(), { target: { value: 'x'.repeat(PROFILE_EDIT_MAX + 1) } });
+    expect(screen.getByRole('alert')).toHaveTextContent(`The profile is ${PROFILE_EDIT_MAX + 1} characters long and the limit is ${PROFILE_EDIT_MAX}`);
+    await sleep(1000);
+    expect(saves(seen)).toEqual([]);
+    fireEvent.change(box(), { target: { value: 'x'.repeat(PROFILE_EDIT_MAX) } });
+    await waitFor(() => expect(saves(seen)).toHaveLength(1), { timeout: 3000 });
+  });
+
+  it('after a rename it says how often the profile still uses the old name', async () => {
+    serve({ brief: { name: 'Bo', description: 'd', look: '', style: 'anime' } }, { edited: '# Bea\n\nBea hums to Beatrix.' });
+    await openProfile();
+    expect(await screen.findByText('The profile still says “Bea” in 2 places.')).toBeInTheDocument();
+  });
+
+  it('a text that cannot be read cannot be edited over', async () => {
+    const seen = recordRequests();
+    serve({}, { drafts: 1 });
+    let broken = true;
+    server.use(http.get('/api/cast/drafts/:id/profile', () => (broken ? refusal(409, 'profile/draft-1.md is far past any profile') : HttpResponse.json(makeCastProfile({ state: 'ready', source: 'profile/draft-1.md', file: 'profile/draft-1.md', text: drafted(1) })))));
+    await openProfile();
+    expect(await screen.findByRole('alert')).toHaveTextContent('The profile could not be read — profile/draft-1.md is far past any profile');
+    expect(box()).toHaveAttribute('readonly');
+    expect(screen.queryByRole('button', { name: 'Insert template' })).not.toBeInTheDocument();
+    broken = false;
+    await userEvent.click(button('Try again'));
+    await shows(drafted(1));
+    expect(changesIn(seen)).toEqual([]);
+  });
+});
+
+describe('Profile on /cast/new', () => {
+  const brief = { name: 'Bea', description: 'A night-shift baker', look: 'silver hair', style: 'anime', model: null };
+  async function openNew(over: Partial<typeof brief> = {}) {
+    localStorage.setItem('kva-cast-brief', JSON.stringify({ ...brief, ...over }));
+    renderCreator('/cast/new');
+    await stepHeading('describe');
+    await userEvent.click(stepButton('Profile'));
+    await focusedOnStep('profile');
+  }
+  const creates = (seen: SeenRequest[]) => requestsTo(seen, 'POST', '/api/cast/drafts').map((r) => r.json);
+  /** Creating answers with the draft, as the server does. */
+  const creatable = () => server.use(http.post('/api/cast/drafts', () => HttpResponse.json({ draft: makeCastDraft({ images: [], batches: [] }) }, { status: 201 })));
+
+  it('the click creates the draft, then asks, once each — and the address is the draft\'s', async () => {
+    const seen = recordRequests();
+    const { land } = serve({ images: [], batches: [] });
+    creatable();
+    await openNew();
+    expect(screen.getByText(COST)).toBeInTheDocument();
+    expect(changesIn(seen)).toEqual([]);
+    pressTwice(button('Draft the profile'));
+    await arrivedAt(PATH);
+    expect(cameBy()).toBe('REPLACE');
+    await focusedOnStep('profile');
+    await working();
+    expect(creates(seen)).toEqual([{ kind: 'scratch', name: 'Bea', description: 'A night-shift baker', look: 'silver hair', style: 'anime' }]);
+    expect(asks(seen)).toEqual([expect.stringMatching(CLIENT_TOKEN_RE)]);
+    expect(changesIn(seen).map((r) => r.path), 'no image order').toEqual(['/api/cast/drafts', PROFILE]);
+    expect([localStorage.getItem('kva-cast-last-draft'), localStorage.getItem('kva-cast-brief')]).toEqual([D, null]);
+    land();
+    await shows(drafted(1));
+  });
+
+  it('an answer that got lost is said on the draft, and Retry there is the same request', async () => {
+    const seen = recordRequests();
+    const { ask } = serve({ images: [], batches: [] });
+    creatable();
+    let calls = 0;
+    server.use(http.post('/api/cast/drafts/:id/profile', () => { calls += 1; return calls === 1 ? refusal(502, 'bad gateway') : ask(); }));
+    await openNew();
+    await userEvent.click(button('Draft the profile'));
+    await arrivedAt(PATH);
+    expect(await screen.findByRole('alert')).toHaveTextContent('No clear answer came back (bad gateway)');
+    await sleep(300);
+    expect(asks(seen)).toHaveLength(1);
+    await userEvent.click(await ready('Retry'));
+    await working();
+    const [first, second] = asks(seen);
+    expect(second).toBe(first);
+    expect(creates(seen)).toHaveLength(1);
+  });
+
+  it('a draft that cannot be created is said in place, and the LLM is not asked', async () => {
+    const seen = recordRequests();
+    server.use(http.post('/api/cast/drafts', () => refusal(409, 'a character profile bea.md already exists', 'pick another name')));
+    await openNew();
+    await userEvent.click(button('Draft the profile'));
+    expect(await screen.findByRole('alert')).toHaveTextContent("Couldn't start the draft — a character profile bea.md already exists — pick another name");
+    expect(changesIn(seen)).toHaveLength(1);
+    expect(here()).toBe('/cast/new');
+    await ready('Draft the profile');
+  });
+
+  it('needs a name for that, which is kept with the brief', async () => {
+    const seen = recordRequests();
+    await openNew({ name: '' });
+    expect(button('Draft the profile')).toBeDisabled();
+    await userEvent.type(screen.getByRole('textbox', { name: 'Name' }), 'Gull');
+    await ready('Draft the profile');
+    expect(localStorage.getItem('kva-cast-brief')).toContain('"name":"Gull"');
+    expect(changesIn(seen)).toEqual([]);
+  });
+
+  it('Write it yourself makes the draft to write into, and asks nobody', async () => {
+    const seen = recordRequests();
+    serve({ images: [], batches: [] });
+    creatable();
+    await openNew();
+    expect(screen.queryByRole('textbox', { name: 'Profile text' }), 'nothing typed here could be saved yet').not.toBeInTheDocument();
+    await userEvent.click(button('Write it yourself'));
+    await arrivedAt(PATH);
+    await focusedOnStep('profile');
+    await userEvent.type(box(), '# Bea');
+    await waitFor(() => expect(saves(seen)).toEqual(['# Bea']), { timeout: 3000 });
+    expect(creates(seen)).toHaveLength(1);
+    expect(asks(seen)).toEqual([]);
+  });
+
+  it('someone who has left meanwhile is not fetched back', async () => {
+    const seen = recordRequests();
+    serve({ images: [], batches: [] });
+    const { open, opened } = gate();
+    server.use(http.post('/api/cast/drafts', async () => { await opened; return HttpResponse.json({ draft: makeCastDraft() }, { status: 201 }); }));
+    await openNew();
+    await userEvent.click(button('Draft the profile'));
+    await userEvent.click(button('Cast'));
+    await arrivedAt('/cast');
+    open();
+    await waitFor(() => expect(asks(seen)).toHaveLength(1));
+    await sleep(100);
+    expect(here()).toBe('/cast');
+  });
+});

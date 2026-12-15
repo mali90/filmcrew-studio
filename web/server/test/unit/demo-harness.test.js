@@ -14,6 +14,7 @@
 // TDD (red first): demo.js knows nothing about Segmind.
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { createHash } from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -23,8 +24,11 @@ const SRC = fs.readFileSync(path.join(ROOT, 'web/server/dev/demo.js'), 'utf8');
 // The submit predicates live in a pure module of their own (leg A2), so they are asserted by
 // BEHAVIOUR below; demo.js is still asserted at the source level for how it wires them.
 const SUBMITS_SRC = fs.readFileSync(path.join(ROOT, 'web/server/dev/demo-submits.js'), 'utf8');
-const { isImageSubmit, isRenderSubmit, imageOptsPatch, IMAGE_KNOBS } = await import('../../dev/demo-submits.js');
+const { isImageSubmit, isRenderSubmit, imageSubmitInputs, llmCallCounts, imageOptsPatch, IMAGE_KNOBS } = await import('../../dev/demo-submits.js');
 const { IMAGE_MODELS } = await import(path.join(ROOT, 'src/lib/image-models.js'));
+const { INPUT_ARG } = await import(path.join(ROOT, 'src/lib/image-args.js'));
+const { profilePrompt } = await import(path.join(ROOT, 'src/lib/cast-prompts.js'));
+const { solidPng } = await import(path.join(ROOT, 'test/helpers/png.js'));
 
 test('the demo boots the Segmind mock next to the fal mock', () => {
   assert.match(SRC, /test\/helpers\/segmind-server\.js/, 'it imports the same mock the suite uses');
@@ -197,6 +201,39 @@ test('/__demo/image-submits is a GET that counts both mocks with the one image p
     assert.match(SRC, new RegExp(`__demo/image-submits[\\s\\S]{0,240}${mock}\\.requests\\.filter\\(isImageSubmit\\)`),
       `it counts the ${mock} mock's log with isImageSubmit`);
   }
+});
+
+// ── what was sent, not only how often (leg A3) ─────────────────────────────
+// The counters say that three views were bought; only the request says what they were drawn FROM, and
+// only the LLM's own end says how often it was asked. demo-cast-hooks.test.js pins the two routes; here
+// the helpers are held to the registry, to the real argument name and to real picture bytes.
+const sha256 = (bytes) => createHash('sha256').update(bytes).digest('hex');
+
+test('an edit hands back exactly the pictures it was sent, on every image endpoint; a look from words hands back none', () => {
+  const look = solidPng(8, 8, [200, 30, 60]);
+  const other = solidPng(8, 8, [10, 120, 240]);
+  const uri = (png) => `data:image/png;base64,${png.toString('base64')}`;
+  for (const { provider, path: p } of registryImagePaths()) {
+    const send = (args) => ({ ...POST(p), body: JSON.stringify({ prompt: 'a view', ...args }) });
+    // INPUT_ARG is what the engine really puts them under: a renamed argument must fail here, not read as "no pictures"
+    const hashes = imageSubmitInputs(send({ [INPUT_ARG]: [uri(look), uri(other)] })).map((b64) => sha256(Buffer.from(b64, 'base64')));
+    assert.deepEqual(hashes, [sha256(look), sha256(other)], `${provider} ${p}: the bytes, in the order sent`);
+    assert.deepEqual(imageSubmitInputs(send({})), [], `${provider} ${p}: text to image was drawn from no picture`);
+  }
+});
+
+test('pictures are read off image submits alone — never a GET, a render, a voice mint or an unknown path', () => {
+  const body = JSON.stringify({ [INPUT_ARG]: [`data:image/png;base64,${solidPng(2, 2).toString('base64')}`] });
+  for (const { path: p } of registryImagePaths()) assert.deepEqual(imageSubmitInputs({ ...GET(p), body }), [], `GET ${p}`);
+  for (const p of [...configuredRenderPaths(), '/create-voice', '/storage/upload/initiate', '/v2/requests/1', '/elsewhere']) {
+    assert.deepEqual(imageSubmitInputs({ ...POST(p), body }), [], `POST ${p}`);
+  }
+});
+
+test('the prompt the engine really sends for a profile is counted as a profile draft, and any other as a call', () => {
+  const prompt = profilePrompt({ brief: { name: 'Bea', description: 'A night-shift baker' }, style: '3d-animated' });
+  assert.deepEqual(llmCallCounts([prompt, 'an agent prompt about a cast profile']), { total: 2, profile: 1 });
+  assert.deepEqual(llmCallCounts(['', '\n']), { total: 0, profile: 0 }, 'the setup check asks the command for its version, with no prompt: no LLM was called');
 });
 
 test('/__demo/image-opts checks the whole body first, then assigns onto both mocks\' opts', () => {

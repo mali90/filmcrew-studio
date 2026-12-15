@@ -282,7 +282,7 @@ describe('Home — queue strip', () => {
   // cast-looks…cast-profile). They are not runs: no /runs link, and their Cancel goes through the
   // queue's own route — by the job's runId, never the run route (which would take `cast:…` for a run
   // id) and never the queue number (j<N> restarts at j1 with every server start).
-  it('labels cast creator jobs, links none of them to a run page, and cancels one through the QUEUE route by its runId', async () => {
+  it('labels cast creator jobs, links each to its DRAFT (never a run page), and cancels one through the QUEUE route by its runId', async () => {
     const hits: string[] = [];
     server.use(
       http.post('/api/queue/:queueId/cancel', ({ params }) => {
@@ -309,8 +309,9 @@ describe('Home — queue strip', () => {
     for (const label of ['Generating looks', 'Generating views', 'Drafting a profile', 'Checking for finished images', 'Editing an image']) {
       expect(within(strip).getByText(label)).toBeInTheDocument();
     }
-    expect(within(strip).queryAllByRole('link'), 'a cast job has no run page').toHaveLength(0);
-    expect(within(strip).getByText('cast:20261212-100000-abcd/b001')).toBeInTheDocument();
+    // A3 gives cast jobs somewhere to go: the draft they work on (QueueStrip.cast.test.tsx has the rest).
+    const links = within(strip).getAllByRole('link');
+    expect(links.map((a) => a.getAttribute('href')), 'one link per job, all to the draft').toEqual(Array(5).fill('/cast/drafts/20261212-100000-abcd'));
     await userEvent.click(within(strip).getByRole('button', { name: /cancel queued generating views for cast:20261212-100000-abcd\/b002/i }));
     await vi.waitFor(() => expect(hits).toEqual(['queue cast:20261212-100000-abcd/b002']));
   });

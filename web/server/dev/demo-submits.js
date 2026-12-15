@@ -1,7 +1,7 @@
 // What the zero-spend demo counts as a SUBMIT — the requests a real provider would bill for — over
-// the mocks' request logs ({method, path}). Pure, and it imports only the zero-import image registry,
-// so dev/demo.js can load it statically without anything snapshotting env before the demo points the
-// transports at its mocks.
+// the mocks' request logs ({method, path, body}), and what those carried. Pure, and it imports only the
+// zero-import image registry, so dev/demo.js can load it statically without anything snapshotting env
+// before the demo points the transports at its mocks.
 //
 // Two predicates, because two kinds of paid request share one wire shape: a cast image on Segmind is a
 // POST /v2/<slug>, exactly like a render there. Counted together, a look generated in the demo would
@@ -23,6 +23,30 @@ export const isImageSubmit = (r) => r?.method === 'POST' && IMAGE_SUBMIT_PATHS.h
  *  are not renders, and neither is a cast image. */
 export const isRenderSubmit = (r) => r?.method === 'POST' && !isImageSubmit(r)
   && (/(submit|probe)$/.test(r.path) || r.path.startsWith('/v2/'));
+
+/**
+ * The pictures an image submit carried, as the mock received them: the base64 payload of every `data:`
+ * image in its `image_urls` (the one reference argument on all four endpoints, INPUT_ARG in
+ * src/lib/image-args.js), in order. The demo uploads as data URIs, so this is what the new image was
+ * drawn from, where an id or a url would only be the server's account of it. [] for text-to-image and
+ * for anything that is not an image submit.
+ */
+export function imageSubmitInputs(r) {
+  if (!isImageSubmit(r)) return [];
+  let urls;
+  try { urls = JSON.parse(r.body)?.image_urls; } catch { return []; }
+  return (Array.isArray(urls) ? urls : []).flatMap((url) => /^data:image\/[^;,]+;base64,(.+)$/s.exec(String(url))?.[1] ?? []);
+}
+
+/**
+ * The prompts the fake LLM was sent: how many there were, and how many asked for a cast profile. A blank
+ * one is not a call: the setup check runs the command with `--version` and nothing on stdin, every time
+ * a page opens, to see whether it is installed.
+ */
+export function llmCallCounts(prompts) {
+  const calls = prompts.filter((p) => p.trim());
+  return { total: calls.length, profile: calls.filter((p) => p.includes('# CAST PROFILE DRAFT')).length };
+}
 
 const MOCKS = ['fal', 'segmind'];
 /**

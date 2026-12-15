@@ -1,8 +1,10 @@
 // Typed same-origin API client. Every non-2xx response throws ApiClientError carrying the
 // server's {error, hint} body — surfaces verbatim in the UI's error states.
 import type {
-  ApproveBody, CharactersResponse, CliStatus, CreateRunBody, DoctorReport, EnvironmentsResponse, Estimate, EstimateParams,
-  InstallCliEvent, ModelsResponse, PromptView, PromptsResponse, ReferencesList, RerenderJobBody, RerenderJobResult,
+  ApproveBody, CastBatchBody, CastCancelResult, CastCommitExpect, CastCommitResult, CastDeleteResult, CastDraft, CastDraftRow,
+  CastDraftStatus, CastEstimate, CastImageModelsResponse, CastOrderBody, CastOrderResult, CastProfileDraftResult, CastProfileView, CastSelectionBody,
+  CharactersResponse, CliStatus, CreateRunBody, DoctorReport, EnvironmentsResponse, Estimate, EstimateParams,
+  CreateCastDraftBody, InstallCliEvent, ModelsResponse, PatchCastDraftBody, PromptView, PromptsResponse, ReferencesList, RerenderJobBody, RerenderJobResult,
   RunDetail, RunSummary, SetPromptBody, SetupStatus, UpscaleProvider, VoicesList,
 } from '../../../shared/api-types';
 
@@ -30,7 +32,12 @@ async function req<T>(path: string, init?: RequestInit): Promise<T> {
 
 const get = <T,>(p: string) => req<T>(p);
 const post = <T,>(p: string, body?: unknown) => req<T>(p, { method: 'POST', body: body === undefined ? undefined : JSON.stringify(body) });
+const put = <T,>(p: string, body: unknown) => req<T>(p, { method: 'PUT', body: JSON.stringify(body) });
 const del = <T,>(p: string) => req<T>(p, { method: 'DELETE' });
+
+// A cast draft's own routes. The id comes from the page's URL, so it is encoded: one that is not a
+// draft id must reach that route (and its refusal), never resolve to a different one.
+const draftPath = (id: string, rest = '') => `/cast/drafts/${encodeURIComponent(id)}${rest}`;
 
 export const api = {
   health: () => get<{ ok: boolean; bootId: string; setupComplete: boolean }>('/health'),
@@ -121,8 +128,8 @@ export const api = {
    *  timestamp in the manifest — the delivered file stays on disk and stays downloadable. */
   reopen: (id: string) => post<{ reopenedAt: string; final: string }>(`/runs/${id}/reopen`),
   cancel: (id: string) => post<{ cancelled: 'queued' | 'active' | 'stale' | false }>(`/runs/${id}/cancel`),
-  /** Cancel ONE job through the queue's own route — for work that is not a run (a cast creator job,
-   *  `cast:<draft>/<job>`, which the run route would take for a run id). Pass the job's runId: unlike
+  /** Cancel ONE job through the queue's own route — for work that is not a run (a voice mint, or a cast
+   *  creator job, `cast:<draft>/<job>`, which the run route would take for a run id). Pass the job's runId: unlike
    *  the queue number (j<N>, restarted every server start) it names that one job for good. */
   cancelQueued: (runId: string) => post<{ cancelled: unknown; jobId: string; runId: string }>(`/queue/${encodeURIComponent(runId)}/cancel`),
   dismissError: (id: string) => post<{ dismissed: boolean }>(`/runs/${id}/dismiss-error`),
@@ -145,6 +152,33 @@ export const api = {
   updateEnvironment: (slug: string, body: { description: string }) =>
     req<{ slug: string }>(`/environments/${slug}`, { method: 'PUT', body: JSON.stringify(body) }),
   deleteEnvironment: (slug: string) => del<{ deleted: string }>(`/environments/${slug}`),
+
+  // ── The cast creator (web/server/routes/cast-drafts.js) ──
+  castImageModels: () => get<CastImageModelsResponse>('/cast/image-models'),
+  castDrafts: (status?: CastDraftStatus) => get<{ drafts: CastDraftRow[] }>(`/cast/drafts${status ? `?status=${status}` : ''}`),
+  createCastDraft: (body: CreateCastDraftBody) => post<{ draft: CastDraft }>('/cast/drafts', body),
+  castDraft: (id: string) => get<{ draft: CastDraft }>(draftPath(id)),
+  patchCastDraft: (id: string, body: PatchCastDraftBody) =>
+    req<{ draft: CastDraft }>(draftPath(id), { method: 'PATCH', body: JSON.stringify(body) }),
+  /** Hard delete. `images` is the count the person confirmed: a stale page is a 409, nothing deleted. */
+  deleteCastDraft: (id: string, images: number) => del<CastDeleteResult>(draftPath(id, `?images=${images}`)),
+  /** Prices a batch; spends nothing and writes nothing. */
+  estimateCastBatch: (id: string, body: CastBatchBody) => post<CastEstimate>(draftPath(id, '/estimate'), body),
+  /** PAID. The estimate's body plus the quote it returned and one clientToken per click. A plan that
+   *  changed since is a 409 and buys nothing; a token already seen answers with the order it placed. */
+  orderCastBatch: (id: string, body: CastOrderBody) => post<CastOrderResult>(draftPath(id, '/batches'), body),
+  /** Never buys more — but images already with the provider may still bill. */
+  cancelCastBatch: (id: string, bid: string) => post<CastCancelResult>(draftPath(id, `/batches/${bid}/cancel`)),
+  /** "Check again": GETs only at the provider — never a new submission. */
+  retrieveCastBatch: (id: string, bid: string) => post<CastOrderResult>(draftPath(id, `/batches/${bid}/retrieve`)),
+  setCastSelection: (id: string, body: CastSelectionBody) => put<{ draft: CastDraft }>(draftPath(id, '/selection'), body),
+  castProfile: (id: string) => get<CastProfileView>(draftPath(id, '/profile')),
+  /** One LLM call (no image spend); the same clientToken again never calls it twice. */
+  draftCastProfile: (id: string, clientToken: string) => post<CastProfileDraftResult>(draftPath(id, '/profile'), { clientToken }),
+  saveCastProfile: (id: string, markdown: string) => put<{ draft: CastDraft }>(draftPath(id, '/profile'), { markdown }),
+  /** The save. `expect` is everything the person reviewed: anything that moved since is a 409. */
+  commitCastDraft: (id: string, expect: CastCommitExpect) => post<CastCommitResult>(draftPath(id, '/commit'), { expect }),
+  discardCastDraft: (id: string) => post<{ draft: CastDraft }>(draftPath(id, '/discard')),
 
   assignReference: (id: string, character: string | null) =>
     post<{ id: string }>(`/cast/references/${id}/assign`, character ? { character } : {}),

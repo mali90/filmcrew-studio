@@ -8,12 +8,13 @@
 // against exactly this. Every backend the UI offers must be drivable here: a Segmind entry in the
 // picker with no mock behind it would reach for the vendor's live queue — hanging on a fake key,
 // or billing on a real one.
+import { createHash } from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { buildApp } from '../app.js';
 import { SEAM_DEMO_RUN_ID, seedSeamDemoRun } from './seed-demo-run.js';
-import { imageOptsPatch, isImageSubmit, isRenderSubmit } from './demo-submits.js';
+import { imageOptsPatch, imageSubmitInputs, isImageSubmit, isRenderSubmit, llmCallCounts } from './demo-submits.js';
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const ROOT = path.resolve(HERE, '../../..');
@@ -72,8 +73,13 @@ const childEnv = {
   SEGMIND_TOPAZ_SLUG: 'topaz-video-upscale',
   SEGMIND_UPLOAD_MODE: 'data-uri', SEGMIND_MAX_RETRIES: '1',
   VIDEO_SHORT_SIDE: '270', VIDEO_FPS: '15', VIDEO_INTERPOLATE: 'false', // canvas shape follows each run's aspect
+  FAKE_LLM_DUMP: path.join(RUNS_DIR, '.llm-calls'), // the fake LLM writes down each prompt it is sent; the dot keeps the folder off the run list
   ...(process.env.FAKE_LLM_SLEEP_MS ? { FAKE_LLM_SLEEP_MS: process.env.FAKE_LLM_SLEEP_MS } : {}), // probes: hold completions open
 };
+
+// /__demo/llm-calls counts the calls of THIS demo, so the last one's prompts go before anything runs.
+fs.rmSync(childEnv.FAKE_LLM_DUMP, { recursive: true, force: true });
+fs.mkdirSync(childEnv.FAKE_LLM_DUMP, { recursive: true });
 
 // A run that already has a mixed cut, seeded before the app boots. Planning and rendering one by
 // hand is the demo's headline path, but it always lands on a cut whose joins are all intact — the
@@ -146,6 +152,18 @@ app.get('/__demo/image-submits', async () => ({
   fal: fal.requests.filter(isImageSubmit).length,
   segmind: segmind.requests.filter(isImageSubmit).length,
 }));
+// What each image submit was drawn from: the sha256 of every picture it carried, in the order sent ([]
+// for a look made from words alone). "Views are drawn from the chosen look" is a claim about bytes, so
+// it is settled by the bytes the provider's end received. One row per submit counted above.
+const sha256 = (base64) => createHash('sha256').update(base64, 'base64').digest('hex');
+const imageRequests = (requests) => requests.filter(isImageSubmit).map((r) => ({ path: r.path, inputs: imageSubmitInputs(r).map(sha256) }));
+app.get('/__demo/image-requests', async () => ({ fal: imageRequests(fal.requests), segmind: imageRequests(segmind.requests) }));
+// How often the LLM was called. The fake one is a command, so no mock's request log has it; what it
+// leaves is one file per prompt it was sent.
+app.get('/__demo/llm-calls', async () => llmCallCounts(
+  fs.readdirSync(childEnv.FAKE_LLM_DUMP).filter((f) => /^prompt-.*\.txt$/.test(f))
+    .map((f) => fs.readFileSync(path.join(childEnv.FAKE_LLM_DUMP, f), 'utf8')),
+));
 // The image failure modes (refusals, stalls, 429s, the result's shape), armed like /__demo/fal-opts but
 // limited to image knobs, so a cast spec can never flip a render failure mode by accident. The whole
 // body is checked before either mock is touched: a bad key is a 400 and changes nothing.

@@ -1,10 +1,13 @@
-// Cast — character-first: each card bundles a profile, its reference images and a voice.
+// Cast — character-first: each card bundles a profile, its reference images and a voice. Characters still
+// being made (the AI creator's unfinished drafts, which hold paid images) come first, under "In progress".
 // Loose assets live in the collapsed "Unassigned assets" parking lot below the grid.
 import { useQuery } from '@tanstack/react-query';
 import { Link } from 'react-router-dom';
 import { Mountain, UserPlus } from 'lucide-react';
 import { api, ApiClientError } from '../api/client';
 import { CharacterCard } from '../components/cast/CharacterCard';
+import { isUnfinished } from '../components/cast/creator/creator-steps';
+import { DraftCard } from '../components/cast/DraftCard';
 import { EnvironmentCard } from '../components/environments/EnvironmentCard';
 import { UnassignedAssets } from '../components/cast/UnassignedAssets';
 import { EmptyState } from '../components/ui/EmptyState';
@@ -17,6 +20,10 @@ export default function CastPage() {
   const q = useQuery({ queryKey: ['cast-characters'], queryFn: api.characters });
   const characters = q.data?.characters ?? [];
   const unassigned = q.data?.unassigned;
+  // All of them, and the creator's own rule for which are unfinished: the server filters on one status, and a
+  // draft whose save stopped half way is not `open` any more.
+  const draftsQ = useQuery({ queryKey: ['cast-drafts'], queryFn: () => api.castDrafts() });
+  const drafts = (draftsQ.data?.drafts ?? []).filter(isUnfinished);
 
   return (
     <div className="mx-auto max-w-[880px]">
@@ -27,6 +34,19 @@ export default function CastPage() {
         </p>
       </header>
 
+      {/* said aloud: a missing section would read as "nothing unfinished", over images already paid for */}
+      {draftsQ.isError && (
+        <p role="alert" className="mt-6 text-dense text-status-failed">Couldn't load the characters in progress — {errText(draftsQ.error)}</p>
+      )}
+      {drafts.length > 0 && (
+        <section aria-labelledby="cast-in-progress" className="mb-10 mt-6">
+          <h2 id="cast-in-progress" className="text-heading text-ink">In progress</h2>
+          <div className="mt-4 grid gap-3 sm:grid-cols-2 lg:grid-cols-3">
+            {drafts.map((d) => <DraftCard key={d.id} draft={d} />)}
+          </div>
+        </section>
+      )}
+
       {q.isLoading && (
         <p className="mt-6 flex items-center gap-2 text-caption text-ink-muted" aria-live="polite">
           <Spinner size={12} /> Loading cast…
@@ -36,8 +56,9 @@ export default function CastPage() {
         <p role="alert" className="mt-6 text-dense text-status-failed">{errText(q.error)}</p>
       )}
 
-      {q.isSuccess && (
-        characters.length === 0 ? (
+      {/* with no characters, wait for the drafts too: either one ends the empty state */}
+      {q.isSuccess && (characters.length > 0 || !draftsQ.isPending) && (
+        characters.length === 0 && drafts.length === 0 ? (
           <EmptyState
             icon={<UserPlus size={18} aria-hidden />}
             title="No characters yet"
