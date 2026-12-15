@@ -188,6 +188,90 @@ test('an order is bound to its quote: a model switched in another tab, a changed
   assert.equal(S.imagePosts() - p0, 2, 'exactly the two images quoted');
 });
 
+// A view is another matter than a look: four more looks are four more looks, but a second profile is bought by somebody
+// who has not heard of the first. Two tabs show one price for the same views, and one of them orders. The quote of
+// a views order therefore names the takes the draft lists of each view from that look: the other tab's is refused
+// like any order that changed, and it sees the views before it can buy again.
+const quoteFor = async (id, body) => {
+  const r = await api.post(`/api/cast/drafts/${id}/estimate`, body);
+  assert.equal(r.statusCode, 200, r.body);
+  return r.json().quote;
+};
+const orderAt = (id, body, quote) => api.post(batches(id), { ...body, clientToken: token(), quote });
+
+test('an order for views is bound to the takes the draft holds of them: another tab\'s order for the same views since → 409, ZERO POSTs, draft.json byte-identical — while they are drawn, and after; a Redraw at a fresh quote buys one', async (t) => {
+  const d = await S.newDraft({ name: 'Two Tabs', model: SUNBURST_FAL });
+  t.after(() => { releaseImages(); return S.waitIdle(d.id); }); // whatever it bought: a held batch would hold up the end of the file
+  await S.seedImages(d.id, 1);
+  const views = { kind: 'views', heroId: 'i001', views: [{ view: 'three-quarter' }, { view: 'profile' }] };
+  const shown = await quoteFor(d.id, views); // in both tabs
+  const staleTab = async (what) => {
+    const before = { bytes: S.draftBytes(d.id), posts: S.imagePosts(), queue: S.queueIds().length, files: tree(S.draftDir(d.id)) };
+    const r = await orderAt(d.id, views, shown);
+    assert.equal(r.statusCode, 409, `${what} → ${r.statusCode} ${r.body}`);
+    assert.match(r.json().error, /no longer the order that was quoted.*Nothing was sent and nothing was written/, what);
+    await sleep(50);
+    assert.deepEqual({ bytes: S.draftBytes(d.id), posts: S.imagePosts(), queue: S.queueIds().length, files: tree(S.draftDir(d.id)) }, before, `${what}: draft.json byte-identical, ZERO POSTs, nothing queued or written`);
+  };
+
+  await idleCastLane();
+  holdImages();
+  const p0 = S.imagePosts();
+  const a = await orderAt(d.id, views, shown);
+  assert.equal(a.statusCode, 202, a.body);
+  const A = a.json().batch.id;
+  await waitAccepted(d.id, A);
+  await staleTab('while they are being drawn');
+  const whileDrawn = await quoteFor(d.id, views);
+  assert.notEqual(whileDrawn, shown);
+  releaseImages();
+  await S.waitBatch(d.id, A);
+  assert.equal(await quoteFor(d.id, views), whileDrawn, 'an image that only moves on, from drawn to done, is the same image');
+  await staleTab('after they have been drawn, too');
+  assert.equal(S.imagePosts() - p0, 2, 'the two views, once');
+
+  const redraw = { kind: 'views', heroId: 'i001', views: [{ view: 'profile' }] };
+  const r = await orderAt(d.id, redraw, await quoteFor(d.id, redraw));
+  assert.equal(r.statusCode, 202, r.body);
+  await S.waitBatch(d.id, r.json().batch.id);
+  assert.equal(S.imagePosts() - p0, 3, 'another take, on purpose: exactly one more');
+});
+
+test('an order for views is bound to nothing else of the draft: looks, another view, the same view from another look, a custom view in other words — all of them ordered in between, and the price shown still buys', async () => {
+  const d = await S.newDraft({ name: 'In Between', model: SUNBURST_FAL });
+  await S.seedImages(d.id, 2);
+  const profile = { kind: 'views', heroId: 'i001', views: [{ view: 'profile' }] };
+  const waving = { kind: 'views', heroId: 'i001', views: [{ view: 'custom', text: 'waving' }] };
+  const shown = [await quoteFor(d.id, profile), await quoteFor(d.id, waving)];
+  for (const [what, body] of [
+    ['a batch of looks', { kind: 'looks', count: 1 }],
+    ['more like the look', { kind: 'more', imageId: 'i001', count: 1 }],
+    ['another view', { kind: 'views', heroId: 'i001', views: [{ view: 'back' }] }],
+    ['the same views from another look', { kind: 'views', heroId: 'i002', views: [{ view: 'profile' }, { view: 'custom', text: 'waving' }] }],
+    ['a custom view in other words', { kind: 'views', heroId: 'i001', views: [{ view: 'custom', text: 'asleep' }] }],
+  ]) {
+    const r = await S.order(d.id, { ...body, clientToken: token() });
+    assert.equal(r.statusCode, 202, `${what}: ${r.body}`);
+    await S.waitBatch(d.id, r.json().batch.id);
+    assert.deepEqual([await quoteFor(d.id, profile), await quoteFor(d.id, waving)], shown, what);
+  }
+  for (const [k, body] of [profile, waving].entries()) {
+    const r = await orderAt(d.id, body, shown[k]);
+    assert.equal(r.statusCode, 202, r.body);
+    await S.waitBatch(d.id, r.json().batch.id);
+    const again = await orderAt(d.id, body, shown[k]);
+    assert.equal(again.statusCode, 409, 'the same again at that price: it is there now');
+  }
+  // looks are never bound to the looks there are
+  const looks = { kind: 'looks', count: 1 };
+  const atPrice = await quoteFor(d.id, looks);
+  for (let n = 0; n < 2; n += 1) {
+    const r = await orderAt(d.id, looks, atPrice);
+    assert.equal(r.statusCode, 202, r.body);
+    await S.waitBatch(d.id, r.json().batch.id);
+  }
+});
+
 test('the bodiless routes take NO body — a cancel, a "Check again", a discard and a profile draft sent with options are a 400 that changes nothing (an option is refused, never dropped)', async () => {
   const d = await S.newDraft({ name: 'Bodiless', model: SUNBURST_FAL });
   // An ended batch whose one image the provider accepted and nobody fetched. Without the guards, each

@@ -7,6 +7,7 @@ import {
   VIEWS as ENGINE_VIEWS,
   profileTemplate as engineProfileTemplate,
   styleById as engineStyleById,
+  viewTextOfPrompt as engineViewTextOfPrompt,
 } from '../../src/lib/cast-prompts.js';
 import type { CastViewId } from './api-types';
 
@@ -34,10 +35,8 @@ export const styleById = engineStyleById as (id: string) => StylePreset;
 export const styleOfPrompt = (prompt: string): StylePreset | null =>
   STYLE_PRESETS.find((_, i) => prompt.includes((ENGINE_PRESETS as unknown as { fragment: string }[])[i]!.fragment)) ?? null;
 
-/** The words a custom view was asked for in, read back from its prompt (viewPrompt gives them a line of
- *  their own): the draft keeps them nowhere else. Null when the prompt is not a view's. */
-export const viewTextOfPrompt = (prompt: string): string | null =>
-  /^View: ([\s\S]*?)\.\n(?=Character: |Look: |Art style: )/m.exec(prompt)?.[1] ?? null;
+/** The words a custom view was asked for in, read back from its prompt. Null when it is not a view's. */
+export const viewTextOfPrompt = engineViewTextOfPrompt as (prompt: string) => string | null;
 
 /** Every view, in send order. */
 export const VIEWS = ENGINE_VIEWS as unknown as ViewInfo[];

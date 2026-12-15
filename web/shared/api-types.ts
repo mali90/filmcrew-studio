@@ -387,7 +387,8 @@ export interface CastEstimate {
   model: string;
   provider: string;
   skipped?: string[];
-  /** The plan's fingerprint: the order sends it back; a changed plan is a 409 and buys nothing. */
+  /** The plan's fingerprint: the order sends it back; a changed plan is a 409 and buys nothing. For views, the takes
+   *  the draft has of them are part of it: ordered by somebody else meanwhile, they are not bought again unseen. */
   quote: string;
 }
 /** POST …/batches: 202 for a new order, 200 {duplicate:true} for a repeated clientToken (nothing bought). */

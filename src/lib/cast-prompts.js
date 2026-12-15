@@ -192,6 +192,10 @@ export function viewPrompt({ brief, style, view, expression, text: customText } 
   ].join('\n');
 }
 
+/** The words a custom view was asked for in, read back from its prompt (viewPrompt gives them a line of their own):
+ *  the draft keeps them nowhere else. Null when the prompt is not a view's. */
+export const viewTextOfPrompt = (prompt) => /^View: ([\s\S]*?)\.\n(?=Character: |Look: |Art style: )/m.exec(prompt ?? '')?.[1] ?? null;
+
 /**
  * "Change something": the instruction, verbatim, and everything else held. The look is NOT restated:
  * it is usually what the instruction changes ("make the apron blue" against "yellow apron").

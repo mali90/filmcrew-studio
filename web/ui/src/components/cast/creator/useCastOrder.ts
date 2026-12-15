@@ -8,26 +8,28 @@
 //     nothing, retry() repeats the very same click, key and all, which cannot buy twice — whatever any
 //     other button has ordered, or settled, meanwhile;
 //   · an order nobody answered for is answered once the draft holds a batch with its key. The page then says
-//     so instead of offering to repeat it, and the next click is an order of its own.
+//     so instead of offering to repeat it, and the next click is an order of its own;
+//   · until then, a click on anything else first looks what became of it (orders.ts lookUp): one that had landed is
+//     said, and nothing is bought on top of it unseen; only one that never arrived makes way for the new order.
 import { useRef, useState, useSyncExternalStore } from 'react';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
-import type { CastBatch, CastBatchBody, CastEstimate, CastOrderResult } from '../../../../../shared/api-types';
+import type { CastBatch, CastBatchBody, CastBatchKind, CastEstimate, CastOrderResult } from '../../../../../shared/api-types';
 import { api, type ApiClientError } from '../../../api/client';
 import { newClientToken } from '../../../lib/client-token';
 import { messageOf } from './common';
-import { hasLanded, holdOrders, isHeld, isRefusal, isUnpriced, sendOrder, unansweredKey, watchHolds, type Clicked } from './orders';
+import { hasLanded, holdOrders, inDoubt, isHeld, isRefusal, isUnpriced, lookUp, sendOrder, watchHolds, type Clicked } from './orders';
 
 /** What the last order had to tell the person. `kind` picks the copy; `message` is the server's words. */
 export interface CastOrderNotice {
   /** 409: the plan changed since the price was shown — nothing was bought; the new price is loading. (The same
    *  behind the first-paid question, where nothing was even sent: PaidOrder.) */
   kind: 'price-changed'
-    /** Any other 4xx: refused, nothing was bought. */
+    /** Any other 4xx: refused, nothing was bought. Nor was it when an earlier order could not be looked up. */
     | 'rejected'
     /** Network error, 5xx or no answer: it MAY have been accepted. retry() re-sends the same order. */
     | 'unconfirmed'
     /** An unconfirmed order HAD been accepted: the draft holds it, or this click repeated it and bought
-     *  nothing more. */
+     *  nothing more. A click on something else that found it there bought nothing either. */
     | 'already-placed';
   message: string;
   hint?: string;
@@ -85,8 +87,14 @@ export const noticeOf = (e: unknown, click: Clicked): CastOrderNotice => (!isRef
 const ALREADY_PLACED: CastOrderNotice = {
   kind: 'already-placed', message: 'Your earlier order had gone through after all — this click bought nothing more.',
 };
-const wentThrough = ({ body }: Clicked): CastOrderNotice => ({
-  kind: 'already-placed', message: `Your order had gone through after all — ${body.kind === 'views' ? 'its views are on the Views' : 'its looks are on the Look'} step.`,
+const whereIts = (kind: CastBatchKind) => (kind === 'views' ? 'its views are on the Views step' : 'its looks are on the Look step');
+const wentThrough = ({ body }: Clicked): CastOrderNotice => ({ kind: 'already-placed', message: `Your order had gone through after all — ${whereIts(body.kind)}.` });
+const earlierWentThrough = ({ kind }: CastBatch): CastOrderNotice => ({
+  kind: 'already-placed',
+  message: `Your earlier order had gone through after all — ${whereIts(kind)}. Nothing more was bought: click again if you want this one, too.`,
+});
+const notLookedUp = (e: unknown): CastOrderNotice => ({
+  kind: 'rejected', message: `an earlier order was never answered, and it could not be checked (${messageOf(e)}), so nothing was bought`, hint: 'try again in a moment',
 });
 
 export function useCastOrder({ draftId, body, enabled, updatedAt, batches = [], landing = null }: UseCastOrderInput): UseCastOrder {
@@ -111,14 +119,28 @@ export function useCastOrder({ draftId, body, enabled, updatedAt, batches = [], 
   const notice = last?.click && hasLanded(batches, last.click.token) ? wentThrough(last.click) : last;
   const busy = useRef(false); // the guard itself: `ordering` is only seen by the next render
 
-  /** `isRepeat`: the person meant a new order, but it is one nobody has answered for yet. */
-  const send = async (clicked: Clicked, isRepeat: boolean): Promise<CastOrderResult | null> => {
+  /** A new order waits until it is known what became of earlier ones. What there is to say instead of placing it,
+   *  or null when none of them ever arrived. */
+  const lookFirst = async (id: string, tokens: string[]): Promise<CastOrderNotice | null> => {
+    try {
+      const { draft, landed } = await lookUp(id, tokens);
+      if (!landed) return null;
+      qc.setQueryData(['cast-draft', id], { draft });
+      return earlierWentThrough(landed);
+    } catch (e) { return notLookedUp(e); }
+  };
+
+  /** `isRepeat`: the person meant a new order, but it is one nobody has answered for yet. `after`: the keys of other
+   *  orders nobody has answered for, which this one has to wait for. */
+  const send = async (clicked: Clicked, { isRepeat = false, after = [] }: { isRepeat?: boolean; after?: string[] } = {}): Promise<CastOrderResult | null> => {
     if (busy.current || !draftId || isHeld(draftId)) return null;
     busy.current = true;
     holdOrders(draftId, Date.now());
     setOrdering(true);
     setNotice(null);
     try {
+      const instead = after.length ? await lookFirst(draftId, after) : null;
+      if (instead) { setNotice(instead); return null; }
       const result = await sendOrder(draftId, clicked);
       if (result.duplicate && isRepeat) setNotice(ALREADY_PLACED);
       return result;
@@ -159,10 +181,11 @@ export function useCastOrder({ draftId, body, enabled, updatedAt, batches = [], 
     // Only what is on the button right now can be bought: no current price, no order.
     order: async () => {
       if (!draftId || !estimate || !body) return null;
-      const earlier = unansweredKey(draftId, estimate.quote, batches);
-      return send({ body, quote: estimate.quote, token: earlier ?? newClientToken() }, !!earlier);
+      const { same, others } = inDoubt(draftId, estimate.quote, batches);
+      const { quote } = estimate;
+      return same ? send({ body, quote, token: same }, { isRepeat: true }) : send({ body, quote, token: newClientToken() }, { after: others });
     },
-    retry: async () => (last?.click ? send(last.click, false) : null),
+    retry: async () => (last?.click ? send(last.click) : null),
     ordering: ordering || held,
     notice,
   };

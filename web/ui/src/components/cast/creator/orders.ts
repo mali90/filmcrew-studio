@@ -3,7 +3,7 @@
 // (placeQuotedOrder). What must never happen is buying the same order twice, so the double-submit keys and
 // the double-click window are kept here and not in a component: both have to outlive the button that was
 // clicked, and the keys a reload, too.
-import type { CastBatch, CastBatchBody, CastEstimate, CastOrderResult } from '../../../../../shared/api-types';
+import type { CastBatch, CastBatchBody, CastDraft, CastEstimate, CastOrderResult } from '../../../../../shared/api-types';
 import { api, ApiClientError } from '../../../api/client';
 import { readUnanswered, writeUnanswered, type Unanswered } from './creator-storage';
 
@@ -13,25 +13,46 @@ export interface Clicked { body: CastBatchBody; quote: string; token: string }
 
 /**
  * Orders sent and not yet answered for certain, per draft: clientToken → quote. The quote is the server's own
- * fingerprint of everything an order buys (draft, kind, prompt, images, model, price), so one quote is
- * one purchase — asking for it again is the same order and carries the same token, whichever button
- * or page sends it, while a changed brief or count is a different purchase with a token of its own.
+ * fingerprint of everything an order buys (draft, kind, prompt, images, model, price), so asking for the same
+ * quote again is the same order and carries the same token, whichever button or page sends it. Another quote is
+ * another purchase (a changed brief or count) — or the same one, after it landed: the quote of a view moves once
+ * that view was ordered. So that one is not placed before it is known what became of these (lookUp).
  * The browser keeps them (creator-storage); the map stands in where it will not.
  */
 const unanswered = new Map<string, Unanswered>();
 const unansweredOn = (draftId: string): Unanswered => ({ ...unanswered.get(draftId), ...readUnanswered(draftId) });
 const keep = (draftId: string, orders: Unanswered) => { unanswered.set(draftId, orders); writeUnanswered(draftId, orders); };
+/** Drops the orders that are answered, and gives what is left. */
+function settle(draftId: string, isAnswered: (token: string) => boolean): Unanswered {
+  const open = Object.fromEntries(Object.entries(unansweredOn(draftId)).filter(([token]) => !isAnswered(token)));
+  keep(draftId, open);
+  return open;
+}
 
 type Placed = readonly Pick<CastBatch, 'clientToken'>[];
 /** Did the order of this click land? The draft names the click behind each of its batches. */
 export const hasLanded = (batches: Placed, token: string): boolean => batches.some((b) => b.clientToken === token);
 
-/** The key of an earlier send of this order that nobody has answered for: a click on it now is that order
- *  again. One that the draft holds by now is answered, and dropped here: a click after that is a new order. */
-export function unansweredKey(draftId: string, quote: string, batches: Placed = []): string | undefined {
-  const open = Object.fromEntries(Object.entries(unansweredOn(draftId)).filter(([token]) => !hasLanded(batches, token)));
-  keep(draftId, open);
-  return Object.keys(open).find((token) => open[token] === quote);
+/** What is in doubt on a draft when an order is clicked at `quote`: `same` is the key of an earlier send of this
+ *  very order, and a click on it now is that order again; `others` are the keys of different ones. One that the draft
+ *  holds by now (as far as it is on screen) is answered, and dropped here: a click after that is a new order. */
+export function inDoubt(draftId: string, quote: string, batches: Placed = []): { same: string | undefined; others: string[] } {
+  const open = settle(draftId, (token) => hasLanded(batches, token));
+  const same = Object.keys(open).find((token) => open[token] === quote);
+  return { same, others: Object.keys(open).filter((token) => token !== same) };
+}
+
+/**
+ * What became of orders nobody answered for: the batch one of them bought, if any, and the draft it is on. Looking is
+ * free, and it settles all of them: the server works on a draft one thing at a time, so it reads it only after any
+ * order it was still placing, and one that is not there by then never arrived. Throws when the draft cannot be
+ * read: nothing is known then, and they stay in doubt.
+ */
+export async function lookUp(draftId: string, tokens: readonly string[]): Promise<{ draft: CastDraft; landed: CastBatch | undefined }> {
+  const { draft } = await api.castDraft(draftId);
+  const landed = draft.batches.find((b) => tokens.includes(b.clientToken ?? ''));
+  settle(draftId, (token) => tokens.includes(token));
+  return { draft, landed };
 }
 
 /** The second click of a double click lands within this long of the first. The studio is on this
@@ -73,7 +94,7 @@ export const isUnpriced = (estimate: CastEstimate): boolean => estimate.unknownP
 export async function sendOrder(draftId: string, { body, quote, token }: Clicked): Promise<CastOrderResult> {
   const isRepeat = token in unansweredOn(draftId);
   const remember = () => keep(draftId, { ...unansweredOn(draftId), [token]: quote });
-  const forget = () => { const { [token]: _answered, ...others } = unansweredOn(draftId); keep(draftId, others); };
+  const forget = () => { settle(draftId, (t) => t === token); };
   remember();
   try {
     const result = await api.orderCastBatch(draftId, { ...body, quote, clientToken: token });

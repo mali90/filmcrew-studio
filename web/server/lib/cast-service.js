@@ -36,11 +36,12 @@
 // order a child executes is built in ONE section (mutex + lock): re-read and fold the draft, answer a
 // repeated clientToken with the batch it already bought, plan (planBatch re-checks every cap), check
 // the plan is the one QUOTED (quoteOf: the fingerprint POST …/estimate returned — another tab may
-// have changed the model, the brief, the images, or the price list since), check the provider key,
-// write the immutable request file FIRST (exclusive), then list the batch `queued` in draft.json,
-// then queue `cast-images --batch`. runBatch refuses — before any request — a batch that draft.json
-// does not list as queued, so a cancel recorded here always wins over a late child. The child writes
-// only its journal and images; this service folds them in when the job ends.
+// have changed the model, the brief, the images, or the price list since, or ordered the same
+// views), check the provider key, write the immutable request file FIRST (exclusive), then list the
+// batch `queued` in draft.json, then queue `cast-images --batch`. runBatch refuses — before any
+// request — a batch that draft.json does not list as queued, so a cancel recorded here always wins
+// over a late child. The child writes only its journal and images; this service folds them in when
+// the job ends.
 //
 // THE PROFILE DRAFT (enqueueProfile) costs one LLM call and no image spend — never "free". Every
 // refusal that would make the answer unusable (not open, an extend draft, no name, a name the save
@@ -70,7 +71,7 @@ import { applyCommit, assertNameFree, characterSlug, planCommit, profileFor } fr
 import {
   IMAGE_MODELS, IMAGE_MODEL_IDS, IMAGE_PROVIDERS, IMAGE_PROVIDER_LABELS, defaultImageModel, imageCapsFor, normalizeImageModel,
 } from '../../../src/lib/image-models.js';
-import { STYLE_PRESETS, styleById } from '../../../src/lib/cast-prompts.js';
+import { STYLE_PRESETS, styleById, viewTextOfPrompt } from '../../../src/lib/cast-prompts.js';
 import { IMAGE_PRICES, readEnvVar } from './estimator.js';
 import { estimateImageItems, isUsd } from '../../../src/lib/image-pricing.js';
 
@@ -273,6 +274,15 @@ function canonical(v) {
   return JSON.stringify(v ?? null);
 }
 
+/** The images a draft already lists of the view `planned` would draw: from the same look and, a custom view being
+ *  whatever its words say, in the same words. */
+function takesOf(draft, planned) {
+  const words = (img) => (img.view === 'custom' ? viewTextOfPrompt(img.prompt) : null);
+  return (draft.images ?? [])
+    .filter((img) => img.role === 'view' && img.view === planned.view && img.parentId === planned.parentId && words(img) === words(planned))
+    .map((img) => img.id);
+}
+
 /**
  * The fingerprint of EVERYTHING an order would buy, from planBatch's own plan: the provider, the
  * model and its family, the batch kind, and per slot the endpoint, the exact provider arguments (the
@@ -283,12 +293,19 @@ function canonical(v) {
  * another tab, a changed count or view list, a price row that moved. The ids a batch and its new
  * images will get are left out on purpose: another order landing in between moves them without
  * changing what this one buys.
- * @param {string} draftId
- * @param {{request:object, estUsd:number|null, unknownPrice?:true, skipped?:string[]}} plan
+ *
+ * Unless it is for the same view. Four more looks are four more looks, but a view is ordered for what
+ * the draft has of it: none yet, or takes the person has seen and wants another beside. So a views
+ * order's slots also name those takes (takesOf), and one ordered since the price was shown makes this
+ * another purchase: a page that has not heard of it is refused, and cannot buy the view twice. They
+ * are named by id, whatever became of them: an image that only moves on (pending to done) is no news.
+ * @param {object} draft  the folded draft the plan was made on
+ * @param {{request:object, draftPatch:{images:object[]}, estUsd:number|null, unknownPrice?:true, skipped?:string[]}} plan
  * @returns {string} 64 hex characters
  */
-export function quoteOf(draftId, plan) {
+export function quoteOf(draft, plan) {
   const r = plan.request;
+  const planned = (it) => plan.draftPatch.images.find((img) => img.id === it.imageId);
   const items = (r.items ?? []).map((it, slot) => (it.mode === 'retrieve'
     ? {
       slot, imageId: it.imageId, mode: it.mode, provider: it.provider, model: it.model, target: it.target,
@@ -297,9 +314,10 @@ export function quoteOf(draftId, plan) {
     : {
       slot, mode: it.mode, target: it.target, args: it.args, inputs: it.inputs, inputArg: it.inputArg, shape: it.shape,
       role: it.role, view: it.view, parentId: it.parentId, estUsd: it.estUsd,
+      ...(r.kind === 'views' ? { takes: takesOf(draft, planned(it)) } : {}),
     }));
   return crypto.createHash('sha256').update(canonical({
-    v: 1, draftId, kind: r.kind, provider: r.provider, model: r.model, family: r.family, items,
+    v: 2, draftId: draft.id, kind: r.kind, provider: r.provider, model: r.model, family: r.family, items,
     estUsd: plan.estUsd, unknownPrice: plan.unknownPrice === true, skipped: plan.skipped ?? [],
   })).digest('hex');
 }
@@ -1042,7 +1060,7 @@ export function createCastService({
     // …and the plan must be the one the person was quoted, in full: here, before the request file,
     // before draft.json, before the queue. A body that is the same click, but a draft another tab
     // moved to another model (or provider, price, brief, image), is a different purchase.
-    if (quote !== undefined && quoteOf(draft.id, plan) !== quote) {
+    if (quote !== undefined && quoteOf(draft, plan) !== quote) {
       throw conflict('this is no longer the order that was quoted — the draft (its model, description, style or images), the order or the price list changed since the price was shown. Nothing was sent and nothing was written.',
         'get a new estimate for it (POST …/estimate), check the price, and order again with that quote');
     }
@@ -1887,7 +1905,7 @@ export function createCastService({
           model: plan.request.model,
           provider: plan.request.provider,
           ...(plan.skipped ? { skipped: plan.skipped } : {}),
-          quote: quoteOf(draft.id, plan),
+          quote: quoteOf(draft, plan),
         };
       });
     },

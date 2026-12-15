@@ -4,7 +4,7 @@
 import type { CastBatchBody, CastEstimate, CastOrderResult } from '../../../../../shared/api-types';
 import { api } from '../../../api/client';
 import { newClientToken } from '../../../lib/client-token';
-import { isUnpriced, sendOrder, unansweredKey, type Clicked } from './orders';
+import { inDoubt, isUnpriced, sendOrder, type Clicked } from './orders';
 
 /** The price the button showed when it was clicked (`unknown` = it said "rate not on file"). */
 export interface ShownPrice { usd: number | null; unknown: boolean }
@@ -31,7 +31,7 @@ export async function placeQuotedOrder({ draftId, body, shown, onSend }: {
 }): Promise<QuotedOrder> {
   const estimate = await api.estimateCastBatch(draftId, body);
   if (!isShownPrice(shown, estimate)) return { priceChanged: true, estimate };
-  const click = { body, quote: estimate.quote, token: unansweredKey(draftId, estimate.quote) ?? newClientToken() };
+  const click = { body, quote: estimate.quote, token: inDoubt(draftId, estimate.quote).same ?? newClientToken() };
   onSend?.(click);
   return { priceChanged: false, estimate, result: await sendOrder(draftId, click) };
 }

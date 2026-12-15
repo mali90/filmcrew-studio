@@ -28,13 +28,13 @@ const SRC = path.join(ROOT, 'src/lib/cast-prompts.js');
 
 const mod = await armed(() => import('../../src/lib/cast-prompts.js'), [
   'STYLE_PRESETS', 'styleById', 'GUARDS', 'VIEWS',
-  'heroPrompt', 'viewPrompt', 'editPrompt', 'variationPrompt', 'restylePrompt', 'cleanFrontPrompt', 'sidecarLine',
+  'heroPrompt', 'viewPrompt', 'viewTextOfPrompt', 'editPrompt', 'variationPrompt', 'restylePrompt', 'cleanFrontPrompt', 'sidecarLine',
   'PROFILE_SYSTEM', 'profilePrompt', 'profileStyleFooter', 'profileTemplate',
 ]);
 const P = pending(mod, 'A1-2: src/lib/cast-prompts.js');
 const {
   STYLE_PRESETS, styleById, GUARDS, VIEWS,
-  heroPrompt, viewPrompt, editPrompt, variationPrompt, restylePrompt, cleanFrontPrompt, sidecarLine,
+  heroPrompt, viewPrompt, viewTextOfPrompt, editPrompt, variationPrompt, restylePrompt, cleanFrontPrompt, sidecarLine,
   PROFILE_SYSTEM, profilePrompt, profileStyleFooter, profileTemplate,
 } = mod ?? {};
 
@@ -167,6 +167,15 @@ test('views differ by pose, and the expression / custom inputs reach the prompt'
   assert.ok(viewPrompt({ brief: BRIEF, style, view: 'expression', expression: 'wide-eyed surprise' }).includes('wide-eyed surprise'));
   assert.ok(viewPrompt({ brief: BRIEF, style, view: 'custom', text: 'tying her apron' }).includes('tying her apron'));
   assert.throws(() => viewPrompt({ brief: BRIEF, style, view: 'side' }), 'an unknown view throws');
+});
+
+test('the words of a custom view can be read back out of its prompt, whatever they and the brief say; another prompt has none', P, () => {
+  for (const words of ['waving', 'laughing. Head back.', 'Look: at the dough', 'ends with a stop.', 'two\nlines']) {
+    for (const brief of [BRIEF, { description: 'View: from afar.\nLook: none' }, { look: 'grey bun' }, {}]) {
+      assert.equal(viewTextOfPrompt(viewPrompt({ brief, style: '3d-animated', view: 'custom', text: words })), words);
+    }
+  }
+  for (const other of [heroPrompt({ brief: BRIEF, style: '3d-animated' }), 'seeded', '', null, undefined]) assert.equal(viewTextOfPrompt(other), null);
 });
 
 test('editPrompt carries the instruction verbatim and keeps everything else the same', P, () => {
