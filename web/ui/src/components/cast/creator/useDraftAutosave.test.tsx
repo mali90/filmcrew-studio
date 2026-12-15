@@ -1,0 +1,186 @@
+// The autosave of a draft's words with a second tab on the same draft, and with answers that get lost. (What it
+// sends when nothing goes wrong, and when, is in DescribeStep.test.tsx.) Judged by what left the browser, what
+// the server ends up with, and what the boxes show.
+//
+// SPEC (A3, finding 6):
+//   · typed and typed back, a field is as untouched: another tab's change of it is shown, nothing is "Saving…",
+//     and the next save is of the other field alone
+//   · unless a PATCH that carried it is under way, or was never answered: it may have landed, so what was typed
+//     back is sent
+//   · a refusal of something that was taken back meanwhile stands in nobody's way
+//   · whatever can be sent goes by itself — also a name that was taken when it was typed, and is not any more
+import { act, fireEvent, screen, waitFor } from '@testing-library/react';
+import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import type { CastDraft, PatchCastDraftBody } from '../../../../../shared/api-types';
+import { gate, recordRequests, refusal, requestsTo, type SeenRequest } from '../../../test/cast';
+import { focusedOnStep, rail, renderCreator } from '../../../test/creator';
+import { CAST_DRAFT_ID as D, makeCastDraft } from '../../../test/fixtures';
+import { MockEventSource } from '../../../test/mock-event-source';
+import { http, HttpResponse, server } from '../../../test/msw';
+import { installStorage, PAID_CONFIRMED } from '../../../test/storage';
+
+const PATH = `/cast/drafts/${D}`;
+const DRAFT = `/api${PATH}`;
+const WHO = makeCastDraft().brief.description;
+const sleep = (ms: number) => act(() => new Promise((r) => { setTimeout(r, ms); }));
+const who = () => screen.getByLabelText('Who are they?');
+const looks = () => screen.getByLabelText(/how do they look/i);
+const type = (box: HTMLElement, value: string) => fireEvent.change(box, { target: { value } });
+const status = () => rail().querySelector('[role="status"]')!;
+const patches = (seen: SeenRequest[]) => requestsTo(seen, 'PATCH', DRAFT).map((r) => r.json);
+
+/** The draft as the server keeps it. `answer(n)` is what becomes of the n-th PATCH: it is kept, unless the answer is
+ *  a refusal; `elsewhere` is another tab's save, of which this one is told. */
+async function open(step: 'describe' | 'save' = 'describe', answer: (n: number) => Promise<void | Response> = async () => {}) {
+  const state = { draft: makeCastDraft({ images: [], batches: [] }) };
+  let revision = 0;
+  let calls = 0;
+  const change = (brief: Partial<CastDraft['brief']>) => {
+    revision += 1;
+    state.draft = { ...state.draft, brief: { ...state.draft.brief, ...brief }, updatedAt: `2026-12-12T11:00:${String(revision).padStart(2, '0')}.000Z` };
+  };
+  server.use(
+    http.get('/api/cast/drafts/:id', () => HttpResponse.json({ draft: state.draft })),
+    http.patch('/api/cast/drafts/:id', async ({ request }) => {
+      const { brief } = (await request.json()) as PatchCastDraftBody;
+      calls += 1;
+      const said = await answer(calls);
+      if (!said || said.type === 'error' || said.status >= 500) change(brief ?? {}); // it landed, whatever became of the answer
+      return said ?? HttpResponse.json({ draft: state.draft });
+    }),
+  );
+  localStorage.setItem(`kva-cast-step:${D}`, step);
+  const seen = recordRequests();
+  const page = renderCreator(PATH);
+  await focusedOnStep(step);
+  const elsewhere = async (brief: Partial<CastDraft['brief']>) => {
+    change(brief);
+    const reads = requestsTo(seen, 'GET', DRAFT).length;
+    act(() => { MockEventSource.emit(`${DRAFT}/events`, { type: 'draft', draftId: D, status: 'open', active: 0, updatedAt: state.draft.updatedAt }); });
+    await waitFor(() => expect(requestsTo(seen, 'GET', DRAFT).length).toBeGreaterThan(reads));
+    await sleep(50);
+  };
+  return { ...page, state, seen, elsewhere };
+}
+
+let restoreStorage: () => void;
+beforeEach(() => { restoreStorage = installStorage(PAID_CONFIRMED); });
+afterEach(() => restoreStorage());
+
+describe('autosave — typed, and typed back within a moment', () => {
+  const typedBack = async () => {
+    const page = await open();
+    type(who(), `${WHO}!`);
+    type(who(), WHO);
+    return page;
+  };
+
+  it('what another tab makes of that field is shown', async () => {
+    const { elsewhere } = await typedBack();
+    await elsewhere({ description: 'A day-shift baker' });
+    expect(who()).toHaveValue('A day-shift baker');
+  });
+
+  it('nothing is being saved, and the page does not say so — nor when the field changes elsewhere', async () => {
+    const { seen, elsewhere } = await typedBack();
+    expect(status()).toHaveTextContent(/^Draft saved · /);
+    await sleep(900); // past the rest after the last key
+    await elsewhere({ description: 'A day-shift baker' });
+    expect(status()).toHaveTextContent(/^Draft saved · /);
+    expect(patches(seen)).toEqual([]);
+  });
+
+  it('the next save is of the other field alone', async () => {
+    const { state, seen, elsewhere } = await typedBack();
+    await elsewhere({ description: 'A day-shift baker' });
+    type(looks(), 'tall');
+    await waitFor(() => expect(patches(seen)).toHaveLength(1), { timeout: 2000 });
+    expect(patches(seen)).toEqual([{ brief: { look: 'tall' } }]);
+    await waitFor(() => expect(state.draft.brief).toMatchObject({ description: 'A day-shift baker', look: 'tall' }));
+  });
+
+  it('the same when another tab saved the very words typed here, and then others', async () => {
+    const { seen, elsewhere } = await open();
+    type(who(), 'A day-shift baker');
+    await elsewhere({ description: 'A day-shift baker' });
+    await elsewhere({ description: 'A baker by day' });
+    expect(who()).toHaveValue('A baker by day');
+    await sleep(900);
+    expect(patches(seen)).toEqual([]);
+  });
+});
+
+describe('autosave — typed back when the first words may be on the draft', () => {
+  it('while they are on their way: what was typed back follows them', async () => {
+    const { open: release, opened } = gate();
+    const { state, seen } = await open('describe', async (n) => { if (n === 1) await opened; });
+    type(who(), 'A day-shift baker');
+    await waitFor(() => expect(patches(seen)).toHaveLength(1), { timeout: 2000 });
+    type(who(), WHO);
+    await sleep(900);
+    expect(patches(seen), 'one at a time').toHaveLength(1);
+    release();
+    await waitFor(() => expect(patches(seen)).toEqual([{ brief: { description: 'A day-shift baker' } }, { brief: { description: WHO } }]), { timeout: 2000 });
+    await waitFor(() => expect(status()).toHaveTextContent(/^Draft saved · /));
+    expect(state.draft.brief.description).toBe(WHO);
+    expect(who()).toHaveValue(WHO);
+  });
+
+  it('when nobody answered for them: what was typed back is sent all the same, and stands', async () => {
+    const { state, seen } = await open('describe', async (n) => (n === 1 ? HttpResponse.error() : undefined));
+    type(who(), 'A day-shift baker');
+    await waitFor(() => expect(state.draft.brief.description, 'it had landed').toBe('A day-shift baker'), { timeout: 2000 });
+    await waitFor(() => expect(status()).toHaveTextContent("Couldn't save the draft — retrying."));
+    type(who(), WHO);
+    expect(status(), 'this page cannot know what the draft holds').not.toHaveTextContent(/^Draft saved/);
+    await waitFor(() => expect(patches(seen).at(-1)).toEqual({ brief: { description: WHO } }), { timeout: 2000 });
+    await waitFor(() => expect(status()).toHaveTextContent(/^Draft saved · /));
+    expect(state.draft.brief.description).toBe(WHO);
+    expect(who()).toHaveValue(WHO);
+  });
+
+  it('a refusal of what was typed back does not answer for the words before: it is said, and can be saved again', async () => {
+    const { state, seen } = await open('describe', async (n) => (n === 1 ? HttpResponse.error() : n === 2 ? refusal(409, 'another command is using this draft') : undefined));
+    type(who(), 'A day-shift baker');
+    await waitFor(() => expect(state.draft.brief.description).toBe('A day-shift baker'), { timeout: 2000 });
+    type(who(), WHO);
+    const again = await screen.findByRole('button', { name: 'Save again' }, { timeout: 3000 });
+    expect(who()).toHaveValue(WHO);
+    fireEvent.click(again);
+    await waitFor(() => expect(state.draft.brief.description).toBe(WHO));
+    expect(patches(seen)).toHaveLength(3);
+    await waitFor(() => expect(status()).toHaveTextContent(/^Draft saved · /));
+    expect(who()).toHaveValue(WHO);
+  });
+
+  it('a refusal of them is no news any more', async () => {
+    const { open: release, opened } = gate();
+    const { seen } = await open('describe', async (n) => { if (n === 1) { await opened; return refusal(409, 'another command is using this draft'); } return undefined; });
+    type(who(), 'A day-shift baker');
+    await waitFor(() => expect(patches(seen)).toHaveLength(1), { timeout: 2000 });
+    type(who(), WHO);
+    release();
+    await waitFor(() => expect(status()).toHaveTextContent(/^Draft saved · /));
+    expect(screen.queryByText(/Couldn't save the draft/)).not.toBeInTheDocument();
+    await sleep(900);
+    expect(patches(seen), 'and there is nothing to send').toHaveLength(1);
+  });
+});
+
+describe('autosave — a name that was kept back', () => {
+  it('goes by itself once nobody in the cast has it', async () => {
+    const cast = { characters: [{ slug: 'wren', name: 'Wren', description: '', refs: [], voice: null }], unassigned: { references: [], voices: [] } };
+    server.use(http.get('/api/cast/characters', () => HttpResponse.json(cast)));
+    const { seen, client } = await open('save');
+    await waitFor(() => expect(client.getQueryData(['cast-characters'])).toBeDefined());
+    type(screen.getByRole('textbox', { name: 'Name' }), 'Wren');
+    expect(await screen.findByText('A character with this name already exists.')).toBeInTheDocument();
+    await sleep(900);
+    expect(patches(seen)).toEqual([]);
+
+    cast.characters = []; // deleted in another tab
+    await act(() => client.invalidateQueries({ queryKey: ['cast-characters'] }));
+    await waitFor(() => expect(patches(seen)).toEqual([{ brief: { name: 'Wren' } }]), { timeout: 500 });
+    await waitFor(() => expect(status()).toHaveTextContent(/^Draft saved · /));
+  });
+});

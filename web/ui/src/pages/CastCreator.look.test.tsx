@@ -75,7 +75,7 @@ describe('CastCreator — choosing a look', () => {
     expect(saved).toHaveLength(1);
     expect(saved[0]!.json).toMatchObject({ hero: 'i002', views: [] });
     // The server refuses an unknown field here (no `locked`, whatever the spec's older route said).
-    expect(Object.keys(saved[0]!.json as object).filter((k) => !['hero', 'views', 'descriptions'].includes(k))).toEqual([]);
+    expect(Object.keys(saved[0]!.json as object).filter((k) => !['hero', 'views', 'descriptions', 'expect'].includes(k))).toEqual([]);
     expect(ordersIn(seen)).toHaveLength(0);
   });
 

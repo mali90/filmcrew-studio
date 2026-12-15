@@ -1,12 +1,11 @@
 // What the creator keeps in this browser: the brief nobody has paid for yet (a draft exists only from
-// its first image, ux-spec §2), the last draft, the step each draft was left on, what was decided about
-// each of its views, the paid orders nobody has answered for, and how many looks the person asks for at a
-// time. A store that is missing or refuses (private mode) means "nothing remembered", and anything read back
-// is checked: it may be from another version, or edited.
+// its first image, ux-spec §2), the last draft, the step each draft was left on, the slots added to its set
+// that nothing has filled yet, the paid orders nobody has answered for, and how many looks the person asks for
+// at a time. A store that is missing or refuses (private mode) means "nothing remembered", and anything read
+// back is checked: it may be from another version, or edited.
 import type { CastViewRequest } from '../../../../../shared/api-types';
-import { EXTRA_VIEWS, STYLE_PRESETS, VIEWS } from '../../../../../shared/cast-styles';
+import { EXTRA_VIEWS, STYLE_PRESETS } from '../../../../../shared/cast-styles';
 import { CLIENT_TOKEN_RE, DRAFT_ID_RE, LIMITS } from '../../../lib/cast-limits';
-import type { Settled, SlotNotes } from '../../../lib/cast-slots';
 import type { CreatorStep } from './creator-steps';
 
 const BRIEF_KEY = 'kva-cast-brief';
@@ -53,31 +52,20 @@ export const writeCandidate = (draftId: string, imageId: string) => write(candid
 export const readVisit = (draftId: string): string | null => read(visitKey(draftId));
 export const writeVisit = (draftId: string, at: string) => write(visitKey(draftId), at);
 
-/** The slots the person added to a draft's set, and what they have settled about each view: the draft has no
- *  place for either. Null when nothing is kept (or it cannot be read). */
-export function readSlotNotes(draftId: string): SlotNotes | null {
-  let stored: { added?: unknown; settled?: unknown } | null = null;
+/** The extra slots the person added to a draft's set that no view has filled yet: the draft has no place for a
+ *  wish. Null when nothing is kept (or it cannot be read). */
+export function readAddedSlots(draftId: string): CastViewRequest[] | null {
+  let stored: unknown = null;
   try { stored = JSON.parse(read(slotsKey(draftId)) ?? 'null'); } catch { /* damaged: nothing remembered */ }
-  if (!stored || typeof stored !== 'object') return null;
-  const added = (Array.isArray(stored.added) ? stored.added : []).flatMap((a: { view?: unknown; text?: unknown } | null): CastViewRequest[] => {
+  if (!Array.isArray(stored)) return null;
+  return stored.flatMap((a: { view?: unknown; text?: unknown } | null): CastViewRequest[] => {
     const view = EXTRA_VIEWS.find((v) => v === a?.view);
     if (!view || view !== 'custom') return view ? [{ view }] : [];
     const text = typeof a!.text === 'string' ? a!.text.trim() : '';
     return text && text.length <= LIMITS.viewText ? [{ view, text }] : []; // without its words it cannot be ordered
   });
-  const settled = Object.fromEntries(VIEWS.flatMap(({ id }) => {
-    const s = (stored!.settled as Record<string, Partial<Settled> | null> | undefined)?.[id];
-    return s && typeof s.hero === 'string' ? [[id, { hero: s.hero, upTo: typeof s.upTo === 'string' ? s.upTo : null, out: s.out === true }]] : [];
-  }));
-  return { added, settled };
 }
-export const writeSlotNotes = (draftId: string, notes: SlotNotes) => write(slotsKey(draftId), JSON.stringify(notes));
-/** Hear when another tab writes them. Not every change of them comes with one of the draft. */
-export function onSlotNotes(draftId: string, hear: () => void): () => void {
-  const listen = (e: StorageEvent) => { if (e.key === slotsKey(draftId)) hear(); };
-  window.addEventListener('storage', listen);
-  return () => window.removeEventListener('storage', listen);
-}
+export const writeAddedSlots = (draftId: string, added: CastViewRequest[]) => write(slotsKey(draftId), JSON.stringify(added));
 
 /** Paid orders of a draft that nobody has answered for (orders.ts): clientToken → the quote it was clicked at. */
 export type Unanswered = Record<string, string>;

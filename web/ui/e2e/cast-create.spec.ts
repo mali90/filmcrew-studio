@@ -124,7 +124,7 @@ async function drawViews(page: Page, request: APIRequestContext, id: string) {
   await page.getByRole('button', { name: /^generate 3 views\b/i }).click();
   await finished(request, id, 'looks', 'views');
 }
-/** Finished views join the set by themselves — the server never adds one — and a save copies only the set. */
+/** Finished views are in the set by themselves — the server puts each there as it arrives — and a save copies only the set. */
 const joinedTheSet = (request: APIRequestContext, id: string) =>
   expect.poll(async () => (await draft(request, id)).selection.views.length, 'all three views are in the set').toBe(3);
 
@@ -207,6 +207,7 @@ test('views are drawn from the chosen look, and a reload brings back the step, t
     expect(r.inputs, 'each drawn from the chosen look alone').toEqual([sha256(chosen)]);
   }
   await joinedTheSet(request, id);
+  expect(sent.filter((r) => r.startsWith('PUT ')), 'this page wrote the set once: to choose the look').toEqual([`PUT /api/cast/drafts/${id}/selection`]);
   const after = await asked(request);
   expect(after, 'the three views, and nothing else').toEqual({ ...before, images: { ...before.images, fal: before.images.fal + 3 } });
   expect(orders(sent), 'one click, one order').toBe(1);

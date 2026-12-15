@@ -396,7 +396,9 @@ export type CastOrderResult =
   | { duplicate: true; batch: CastBatch; estUsd: number | null };
 export interface CastCancelResult { cancelled: boolean; state: string }
 
-export interface CastSelectionBody { hero: string | null; views: string[]; descriptions?: Record<string, string> }
+/** PUT …/selection: the whole set. `expect` is the one it was worked out from: a 409 when the draft holds another
+ *  by now (views join it on the server as they arrive). Descriptions left out stay as they are. */
+export interface CastSelectionBody { hero: string | null; views: string[]; descriptions?: Record<string, string>; expect?: Pick<CastSelection, 'hero' | 'views'> }
 
 /** GET …/profile — the text a save would write now, and its revision (`rev`, sent back by the save). */
 export interface CastProfileView {

@@ -13,6 +13,8 @@
 //     ones `not-sent` (they cannot). Folding twice changes nothing — no ledger row is ever counted twice.
 //   * The ledger counts every submit that may have created a job — including refused and ambiguous
 //     ones — and never a `not-sent` image. The LLM profile draft is never in the image totals.
+//   * A view joins the set a save copies in the fold that first sees it finished, and never again: what is not in
+//     the set is not saved, and what the person then takes out stays out.
 //
 // Ledger granularity (one row per batch or one per image) is the implementer's choice; every ledger
 // assertion below sums the rows of a batch, so either passes.
@@ -657,6 +659,166 @@ test('fold: a journal written between the first read and the death check is read
   assert.equal(next.batches[0].state, 'interrupted');
   assert.deepEqual(next.images.map((x) => [x.status, x.error?.kind]), [['failed', 'ambiguous'], ['abandoned', 'ambiguous']]);
   assert.equal(ledgerTotals(next).submits, 2, 'both possibly-billed submits are counted');
+});
+
+// ── a view that arrives joins the set ───────────────────────────────────────
+// Judged by the folded draft alone: what is written back is what the fold returned (or what the person made of it).
+// `now` is fixed: a batch that ended without saying when gets the time of the fold.
+const dead = { isAlive: () => false, now: LATER };
+const alive = { isAlive: () => true, now: LATER };
+const viewsOf = (d) => d.selection.views;
+/** Two looks (i001 is chosen) and one batch of views per list, planned and not yet run: b002, b003, … with images from i003 on. */
+async function plannedViews(lists, { heroId = 'i001', ...over } = {}) {
+  const { draft, draftDir } = await draftWithLooks();
+  let d = { ...draft, selection: { hero: 'i001', views: [], descriptions: { i001: 'front, smiling' } }, ...over };
+  for (const views of lists) {
+    const { request, draftPatch } = planBatch(d, { kind: 'views', heroId, views: views.map((view) => ({ view })) }, { caps: caps(), prices: PRICES, now: NOW });
+    await writeRequest(draftDir, request);
+    d = merge(d, draftPatch);
+  }
+  return { draft: d, draftDir };
+}
+/** The journal of a batch whose named images are done; `rest` adds entries of any other kind. */
+const arrive = (draftDir, bid, ids, { state = 'done', rest = {} } = {}) => writeJournal(draftDir, bid, {
+  v: 1, batchId: bid, pid: 1, startedAt: NOW, endedAt: state === 'running' ? null : LATER, state, images: { ...Object.fromEntries(ids.map((id) => [id, doneImage(id)])), ...rest },
+});
+
+test('a view joins the set in the fold that first sees it finished — every read shows the same set, and folding what was written changes nothing', P, async () => {
+  const { draft, draftDir } = await plannedViews([['three-quarter', 'profile']]);
+  await arrive(draftDir, 'b002', ['i003'], { state: 'running', rest: { i004: { status: 'submitted', requestId: 'req_i004', submits: 1, submittedAt: NOW } } });
+  const before = JSON.stringify(draft);
+  const first = await foldJournals(draft, draftDir, alive);
+  assert.deepEqual(first.selection, { hero: 'i001', views: ['i003'], descriptions: { i001: 'front, smiling' } }, 'the one that is there; nothing else of the selection moves');
+  assert.equal(JSON.stringify(draft), before, 'the input draft is not mutated');
+  assert.deepEqual(await foldJournals(draft, draftDir, alive), first, 'read again before anything is written: the same');
+  assert.deepEqual(await foldJournals(first, draftDir, alive), first, 'written, and folded again: the same');
+  await arrive(draftDir, 'b002', ['i003', 'i004']);
+  assert.deepEqual(viewsOf(await foldJournals(first, draftDir, dead)), ['i003', 'i004']);
+});
+
+test('what the person makes of the set once a view has arrived is never undone by a fold: a view taken out, an older take put back', P, async () => {
+  const { draft, draftDir } = await plannedViews([['three-quarter', 'profile'], ['three-quarter']]);
+  await arrive(draftDir, 'b002', ['i003', 'i004']);
+  await arrive(draftDir, 'b003', ['i005']);
+  const folded = await foldJournals(draft, draftDir, dead);
+  assert.deepEqual(viewsOf(folded), ['i005', 'i004']);
+  for (const views of [['i005'], ['i003', 'i004'], []]) {
+    const written = { ...folded, selection: cd.setSelection(folded, { hero: 'i001', views }) };
+    assert.deepEqual(await foldJournals(written, draftDir, dead), written, JSON.stringify(views));
+  }
+});
+
+test('a newer take takes the place of the one in the set; an older one that comes late stays beside it — together, the newer is in', P, async () => {
+  const { draft, draftDir } = await plannedViews([['three-quarter', 'profile'], ['three-quarter']]);
+  await arrive(draftDir, 'b002', ['i003'], { state: 'running' });
+  const first = await foldJournals(draft, draftDir, alive);
+  await arrive(draftDir, 'b003', ['i005']);
+  assert.deepEqual(viewsOf(await foldJournals(first, draftDir, alive)), ['i005'], 'the redraw is in its place');
+
+  const late = await plannedViews([['three-quarter'], ['three-quarter']]);
+  await arrive(late.draftDir, 'b003', ['i004']);
+  const newer = await foldJournals(late.draft, late.draftDir, alive);
+  assert.deepEqual(viewsOf(newer), ['i004']);
+  await arrive(late.draftDir, 'b002', ['i003']);
+  const both = await foldJournals(newer, late.draftDir, dead);
+  assert.equal(both.images.find((x) => x.id === 'i003').status, 'done', 'it is kept in the draft');
+  assert.deepEqual(viewsOf(both), ['i004']);
+  assert.deepEqual(viewsOf(await foldJournals(late.draft, late.draftDir, dead)), ['i004'], 'the same when one fold sees them both');
+});
+
+test('only a view of the look that is chosen now joins — and it takes the place of one drawn from another, however new that is', P, async () => {
+  for (const hero of ['i002', null]) {
+    const { draft, draftDir } = await plannedViews([['three-quarter']], { selection: { hero, views: [], descriptions: {} } });
+    await arrive(draftDir, 'b002', ['i003']);
+    const next = await foldJournals(draft, draftDir, dead);
+    assert.equal(next.images.at(-1).status, 'done');
+    assert.deepEqual(next.selection, draft.selection, `the chosen look is ${hero}`);
+  }
+  const { draft, draftDir } = await plannedViews([['three-quarter']]);
+  const other = planBatch(draft, { kind: 'views', heroId: 'i002', views: [{ view: 'three-quarter' }] }, { caps: caps(), prices: PRICES, now: NOW });
+  const d = markDone(merge(draft, other.draftPatch), ['i004']);
+  await arrive(draftDir, 'b002', ['i003']);
+  assert.deepEqual(viewsOf(await foldJournals({ ...d, selection: { ...d.selection, views: ['i004'] } }, draftDir, dead)), ['i003']);
+});
+
+test('an image that is not a view never joins by itself: a change to the chosen look, or more like it, is for the person to choose', P, async () => {
+  const { draft, draftDir } = await plannedViews([]);
+  const { request, draftPatch } = planBatch(draft, { kind: 'more', imageId: 'i001', count: 2 }, { caps: caps(), prices: PRICES, now: NOW });
+  await writeRequest(draftDir, request);
+  await arrive(draftDir, 'b002', ['i003', 'i004']);
+  assert.deepEqual((await foldJournals(merge(draft, draftPatch), draftDir, dead)).selection, draft.selection);
+});
+
+test('the set stays in send order, whatever arrives first; what shows no view comes behind', P, async () => {
+  const { draft, draftDir } = await plannedViews([['expression', 'full-body'], ['three-quarter']], { selection: { hero: 'i001', views: ['i002'], descriptions: {} } });
+  await arrive(draftDir, 'b002', ['i003', 'i004']);
+  const first = await foldJournals(draft, draftDir, alive);
+  assert.deepEqual(viewsOf(first), ['i004', 'i003', 'i002'], 'full body, expression, and a second look');
+  await arrive(draftDir, 'b003', ['i005']);
+  assert.deepEqual(viewsOf(await foldJournals(first, draftDir, dead)), ['i005', 'i004', 'i003', 'i002']);
+});
+
+test('a view the 7-reference cap has no room for stays beside the set — an extended character\'s own references count; a redraw always fits', P, async () => {
+  const { draft, draftDir } = await newDraft({
+    kind: 'extend', brief: { style: '3d-animated' }, target: { slug: 'ann', name: 'Ann', heroRef: 'ann-01.png', existingRefs: ['ann-01.png', 'ann-02.png', 'ann-03.png', 'ann-04.png', 'ann-05.png'] },
+  });
+  let d = {
+    ...draft, seq: { ...draft.seq, image: 1 }, selection: { hero: 'i001', views: [], descriptions: {} },
+    images: [{ id: 'i001', batchId: null, role: 'existing', view: null, parentId: null, file: 'images/i001.png', prompt: null, status: 'done', error: null, provenance: { source: 'existing', submits: 0 } }],
+  };
+  const order = async (bid, ids, views) => {
+    const { request, draftPatch } = planBatch(d, { kind: 'views', heroId: 'i001', views: views.map((view) => ({ view })) }, { caps: caps(), prices: PRICES, now: NOW });
+    await writeRequest(draftDir, request);
+    await arrive(draftDir, bid, ids);
+    d = await foldJournals(merge(d, draftPatch), draftDir, dead);
+    return viewsOf(d);
+  };
+  assert.deepEqual(await order('b001', ['i002', 'i003'], ['profile', 'full-body']), ['i002', 'i003'], '5 + 2 = 7; her own look is one of the five');
+  assert.deepEqual(await order('b002', ['i004'], ['back']), ['i002', 'i003'], 'an eighth stays beside');
+  assert.equal(d.images.find((x) => x.id === 'i004').status, 'done');
+  assert.deepEqual(await order('b003', ['i005'], ['profile']), ['i005', 'i003']);
+});
+
+test('a draft that is not open keeps its set as it is, though a view of its look arrives', P, async () => {
+  const { draft, draftDir } = await plannedViews([['three-quarter']]);
+  await arrive(draftDir, 'b002', ['i003']);
+  for (const status of ['committing', 'committed', 'discarded']) {
+    const next = await foldJournals({ ...draft, status }, draftDir, dead);
+    assert.equal(next.images.at(-1).status, 'done', status);
+    assert.deepEqual(next.selection, draft.selection, status);
+  }
+});
+
+test('a view that arrives by the evidence of a tail, or by a check, joins like any other — and once, whatever becomes of the check\'s journal', P, async () => {
+  const stale = { status: 'submitted', requestId: 'req_i003', submits: 1, submittedAt: NOW };
+  const byTail = await plannedViews([['three-quarter']]);
+  await arrive(byTail.draftDir, 'b002', [], { state: 'running', rest: { i003: stale } });
+  const evidence = { state: 'done', images: { i003: { status: 'done', file: 'images/i003.png', requestId: 'req_i003', error: null } }, at: LATER, source: 'tail' };
+  const told = { ...byTail.draft, batches: byTail.draft.batches.map((b) => (b.id === 'b002' ? { ...b, evidence } : b)) };
+  assert.deepEqual(viewsOf(await foldJournals(told, byTail.draftDir, dead)), ['i003']);
+
+  const { draft, draftDir } = await plannedViews([['three-quarter']]);
+  await arrive(draftDir, 'b002', [], { state: 'running', rest: { i003: stale } });
+  const lost = await foldJournals(draft, draftDir, dead);
+  assert.equal(lost.images.at(-1).status, 'abandoned');
+  assert.deepEqual(viewsOf(lost), []);
+  const { request, draftPatch } = planBatch(lost, { kind: 'retrieve' }, { caps: caps(), prices: PRICES, now: LATER });
+  await writeRequest(draftDir, request);
+  await arrive(draftDir, 'b003', ['i003']);
+  const fetched = await foldJournals(merge(lost, draftPatch), draftDir, dead);
+  assert.deepEqual(viewsOf(fetched), ['i003']);
+
+  // Taken out: its first batch's journal still says "submitted", and for a while nobody can read the check's.
+  const out = { ...fetched, selection: cd.setSelection(fetched, { hero: 'i001', views: [] }) };
+  const journal = path.join(draftDir, 'batches', 'b003.journal.json');
+  const bytes = fs.readFileSync(journal);
+  for (const broken of [() => fs.writeFileSync(journal, '{ half'), () => fs.rmSync(journal)]) {
+    broken();
+    const meanwhile = await foldJournals(out, draftDir, dead);
+    assert.equal(meanwhile.images.at(-1).status, 'done', 'a picture that is there is not "abandoned" again');
+    fs.writeFileSync(journal, bytes);
+    assert.deepEqual(viewsOf(await foldJournals(meanwhile, draftDir, dead)), [], 'and does not arrive a second time');
+  }
 });
 
 // ── retrieve planning ───────────────────────────────────────────────────────

@@ -506,6 +506,8 @@ test('#13 one clientToken buys ONCE — sent three times at once, and again afte
   }
   assert.equal(S.draftJson(d.id).batches.length, 1);
   await S.waitBatch(d.id, bid);
+  // A page that never got its 202 goes by this: the draft it reads names the click behind each batch.
+  assert.deepEqual((await S.view(d.id)).batches.map((b) => [b.id, b.clientToken]), [[bid, tok]]);
   const late = await S.order(d.id, { kind: 'looks', count: 2, clientToken: tok });
   assert.equal(late.statusCode, 200, late.body);
   assert.equal(late.json().duplicate, true);

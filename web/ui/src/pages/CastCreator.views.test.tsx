@@ -14,11 +14,10 @@
 //   · several takes of a view: 'take 2 of 2', with 'Previous take' / 'Next take' buttons that change
 //     the saved selection
 //   · 'Next: profile' stays open while views are being drawn
-//   · a view the person paid for JOINS THE SET by itself when it is done (the server never adds one:
-//     only PUT …/selection does, and only images in the set are saved) — the newest view per slot drawn
-//     from the chosen look, in send order, with one PUT and no click, whatever step is open and after
-//     coming back to the draft; a redraw's new take takes its slot; a view the person took out of the
-//     set is never put back by itself
+//   · a view the person paid for JOINS THE SET by itself when it is done (only images in the set are saved) —
+//     on the server, once, when it arrives (src/lib/cast-draft.js joinArrivals). So this page, on whatever step
+//     and in whatever browser, writes the set only when the person changes it: not when a batch ends, not for a
+//     take that is not in the set, not on coming back to the draft
 import { act, screen, waitFor } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
@@ -26,7 +25,7 @@ import type { CastDraft, CastImage, CastViewId } from '../../../shared/api-types
 import { http, HttpResponse, server } from '../test/msw';
 import { CAST_DRAFT_ID as D, makeCastBatch, makeCastDraft, makeCastImage } from '../test/fixtures';
 import { MockEventSource } from '../test/mock-event-source';
-import { armBatches, orderedBody, ordersIn, quotesItself, recordRequests, requestsTo } from '../test/cast';
+import { armBatches, changesIn, orderedBody, ordersIn, quotesItself, recordRequests, requestsTo, selectionRoute } from '../test/cast';
 import { textWith, wholeText } from '../test/text';
 import { PAID_CONFIRMED, installStorage } from '../test/storage';
 import { focusedOnStep, pricedButton, railButton, renderCreator } from '../test/creator';
@@ -47,21 +46,14 @@ const onViews = (images: CastImage[], views: string[], over: Partial<CastDraft> 
 /** Serve the draft and keep it in step with saved selections, as the server does. `land` is a batch
  *  finishing: the draft changes on disk and its stream says so. */
 async function open(draft: CastDraft, step: 'views' | 'profile' = 'views') {
-  let current = draft;
-  server.use(
-    http.get('/api/cast/drafts/:id', () => HttpResponse.json({ draft: current })),
-    http.put('/api/cast/drafts/:id/selection', async ({ request }) => {
-      const body = (await request.json()) as CastDraft['selection'];
-      current = { ...current, selection: { hero: body.hero, views: body.views, descriptions: body.descriptions ?? current.selection.descriptions } };
-      return HttpResponse.json({ draft: current });
-    }),
-  );
+  const state = { draft };
+  server.use(http.get('/api/cast/drafts/:id', () => HttpResponse.json({ draft: state.draft })), selectionRoute(state));
   localStorage.setItem(`kva-cast-step:${D}`, step);
   renderCreator(`/cast/drafts/${D}`);
   await focusedOnStep(step);
   return {
     land: (next: (d: CastDraft) => CastDraft) => act(() => {
-      current = next(current);
+      state.draft = next(state.draft);
       MockEventSource.emit(`/api/cast/drafts/${D}/events`, { type: 'batch', draftId: D, batchId: 'b002', state: 'done' });
     }),
   };
@@ -182,65 +174,50 @@ describe('CastCreator — keeping the set', () => {
   });
 });
 
-describe('CastCreator — finished views join the set', () => {
+describe('CastCreator — finished views are in the set the draft comes with', () => {
   const drawing = THREE.map((v) => ({ ...v, status: 'submitted' as const, url: null }));
   const running = () => onViews(drawing, [], {
     batches: [makeCastBatch(), makeCastBatch({ id: 'b002', kind: 'views', state: 'running', imageIds: drawing.map((i) => i.id), parentId: HERO })],
   });
+  /** The batch ends on the server, which puts its views into the set. */
   const landed = (d: CastDraft): CastDraft => ({
-    ...d, images: [...LOOKS, ...THREE], batches: d.batches.map((b) => ({ ...b, state: 'done' as const })),
+    ...d, images: [...LOOKS, ...THREE], batches: d.batches.map((b) => ({ ...b, state: 'done' as const })), selection: { ...d.selection, views: ['i005', 'i006', 'i007'] },
   });
 
-  it('when a batch finishes, its views are saved into the set — once, in send order, with no click', async () => {
+  it('when a batch finishes the page shows them, on whatever step — and writes nothing', async () => {
     const seen = recordRequests();
-    const draft = await open(running());
-    await new Promise((r) => setTimeout(r, 50));
-    expect(selections(seen), 'nothing to add while they are being drawn').toHaveLength(0);
+    const draft = await open(running(), 'profile');
     draft.land(landed);
-    await waitFor(() => expect(selections(seen)).toHaveLength(1), { timeout: 3000 });
-    expect(selections(seen)[0]).toMatchObject({ hero: HERO, views: ['i005', 'i006', 'i007'] });
+    const strip = await screen.findByRole('list', { name: 'The set so far' });
+    await waitFor(() => expect(strip.querySelectorAll('img')).toHaveLength(4));
     await new Promise((r) => setTimeout(r, 400));
-    expect(selections(seen), 'one write, not one per image or per refresh').toHaveLength(1);
-    expect(ordersIn(seen)).toHaveLength(0);
+    expect(changesIn(seen)).toEqual([]);
   });
 
-  it('whatever step is open — a draft left while it was drawing has its views when the person comes back', async () => {
-    const seen = recordRequests();
-    await open(onViews(THREE, []), 'profile');
-    await waitFor(() => expect(selections(seen)).toHaveLength(1), { timeout: 3000 });
-    expect(selections(seen)[0]).toMatchObject({ hero: HERO, views: ['i005', 'i006', 'i007'] });
-  });
-
-  it('a redraw takes the slot it redrew — the earlier take stays one click away', async () => {
+  it('a redraw has taken the slot it redrew — the earlier take stays one click away', async () => {
     const seen = recordRequests();
     const draft = await open(onViews(THREE, ['i005', 'i006', 'i007']));
-    await new Promise((r) => setTimeout(r, 400));
-    expect(selections(seen), 'a set that already holds every view is left alone').toHaveLength(0);
     draft.land((d) => ({
-      ...d, images: [...d.images, view('i008', 'three-quarter')],
+      ...d, images: [...d.images, view('i008', 'three-quarter')], selection: { ...d.selection, views: ['i008', 'i006', 'i007'] },
       batches: [...d.batches, makeCastBatch({ id: 'b003', kind: 'views', imageIds: ['i008'], parentId: HERO })],
     }));
-    await waitFor(() => expect(selections(seen)).toHaveLength(1), { timeout: 3000 });
-    expect(selections(seen)[0]).toMatchObject({ hero: HERO, views: ['i008', 'i006', 'i007'] });
+    await waitFor(() => expect(slot(/^three-quarter/i)).toHaveAccessibleName('Three-quarter view, done, take 2 of 2'));
+    expect(selections(seen)).toHaveLength(0);
     await userEvent.click(slot(/^three-quarter/i));
-    expect(await screen.findByText(textWith('take 2 of 2'))).toBeInTheDocument();
+    await userEvent.click(screen.getByRole('button', { name: 'Previous take' }));
+    await waitFor(() => expect(selections(seen)).toHaveLength(1));
+    expect(selections(seen)[0]).toMatchObject({ hero: HERO, views: ['i005', 'i006', 'i007'] });
   });
 
-  it('a view taken out of the set stays out, however often the draft is read again', async () => {
+  it('a finished view that is not in the set is left there, whoever took it out: it says so, and can be put back', async () => {
     const seen = recordRequests();
-    const draft = await open(onViews(THREE, ['i005', 'i006', 'i007']));
-    await userEvent.click(slot(/^three-quarter/i));
-    await userEvent.click(screen.getByRole('button', { name: /remove from set/i }));
-    await waitFor(() => expect(selections(seen)).toHaveLength(1));
+    const draft = await open(onViews([...THREE, view('i008', 'profile', 'i001')], ['i005', 'i007']));
     draft.land((d) => ({ ...d }));
     await new Promise((r) => setTimeout(r, 600));
-    expect(selections(seen), 'never put back by itself').toHaveLength(1);
-  });
-
-  it('views drawn from an earlier look never join by themselves', async () => {
-    const seen = recordRequests();
-    await open(onViews([view('i005', 'three-quarter', 'i001')], []));
-    await new Promise((r) => setTimeout(r, 400));
-    expect(selections(seen)).toHaveLength(0);
+    expect(changesIn(seen), 'never put back by itself').toEqual([]);
+    await userEvent.click(slot(/^profile view, empty, 2 takes kept, not in the set$/i));
+    await userEvent.click(screen.getByRole('button', { name: 'Put it in the set' }));
+    await waitFor(() => expect(selections(seen)).toHaveLength(1));
+    expect(selections(seen)[0], 'the one from the chosen look').toMatchObject({ hero: HERO, views: ['i005', 'i006', 'i007'] });
   });
 });

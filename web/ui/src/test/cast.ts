@@ -2,7 +2,7 @@
 // every request to the cast routes is logged at msw (handled or not) and counted — never by what the
 // page says it did.
 import { onTestFinished } from 'vitest';
-import type { CastBatch, CastBatchBody, CastOrderBody } from '../../../shared/api-types';
+import type { CastBatch, CastBatchBody, CastDraft, CastOrderBody, CastSelectionBody } from '../../../shared/api-types';
 import { http, HttpResponse, server } from './msw';
 import { CAST_DRAFT_ID, castQuote, makeCastBatch, makeCastEstimate } from './fixtures';
 
@@ -94,6 +94,19 @@ export function shop({ lost = () => false }: { lost?: (n: number) => boolean } =
 }
 
 export const refusal = (status: number, error: string, hint = 'nothing was sent') => HttpResponse.json({ error, hint }, { status });
+
+/**
+ * PUT …/selection as the server answers it (select in web/server/lib/cast-service.js): a 409 when the set it was
+ * worked out from (`expect`) is not the one the draft holds; otherwise it is kept, descriptions left out included.
+ */
+export const selectionRoute = (held: { draft: CastDraft }) => http.put('/api/cast/drafts/:id/selection', async ({ request }) => {
+  const { hero, views, descriptions, expect: from } = (await request.json()) as CastSelectionBody;
+  const { selection } = held.draft;
+  if (from && JSON.stringify([from.hero, from.views]) !== JSON.stringify([selection.hero, selection.views])) return refusal(409, SET_MOVED, 'reload it, and make the change again');
+  held.draft = { ...held.draft, selection: { hero, views, descriptions: descriptions ?? selection.descriptions } };
+  return HttpResponse.json({ draft: held.draft });
+});
+export const SET_MOVED = 'the chosen look or the set of views changed since this page showed it — nothing was changed';
 export const CHANGED = 'this is no longer the order that was quoted — the draft, the order or the price list changed since the price was shown. Nothing was sent and nothing was written.';
 
 /** A promise a handler can wait on, resolved by the test. */

@@ -14,8 +14,8 @@ import { useState, type ReactNode } from 'react';
 import { act, render, screen, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import type { CastBatch, CastImage, CastViewId } from '../../../../../shared/api-types';
-import { buildSlots, NO_NOTES, type Slot, type SlotNotes } from '../../../lib/cast-slots';
+import type { CastBatch, CastImage, CastViewId, CastViewRequest } from '../../../../../shared/api-types';
+import { buildSlots, type Slot } from '../../../lib/cast-slots';
 import { recordRequests } from '../../../test/cast';
 import { makeCastBatch, makeCastDraft, makeCastImage } from '../../../test/fixtures';
 import { installStorage } from '../../../test/storage';
@@ -28,10 +28,10 @@ const LOOKS = [makeCastImage({ id: 'i001' }), makeCastImage({ id: HERO })];
 const view = (id: string, v: CastViewId, over: Partial<CastImage> = {}) => makeCastImage({ id, batchId: 'b002', role: 'view', view: v, parentId: HERO, ...over });
 const THREE = [view('i003', 'three-quarter'), view('i004', 'profile'), view('i005', 'full-body')];
 const EXTRA = [view('i006', 'expression'), view('i007', 'back'), view('i008', 'custom')];
-const slotsOf = (images: CastImage[], views: string[], batch: Partial<CastBatch> = {}, notes: SlotNotes = NO_NOTES) => buildSlots(makeCastDraft({
+const slotsOf = (images: CastImage[], views: string[], batch: Partial<CastBatch> = {}, added: CastViewRequest[] = []) => buildSlots(makeCastDraft({
   images: [...LOOKS, ...images], batches: [makeCastBatch(), makeCastBatch({ id: 'b002', kind: 'views', imageIds: images.map((i) => i.id), ...batch })],
   selection: { hero: HERO, views, descriptions: {} },
-}), notes);
+}), added);
 const ids = (images: CastImage[]) => images.map((i) => i.id);
 
 function mount(slots: Slot[], { picked = null, readOnly = false, problem = null, row = null }: {
@@ -70,8 +70,10 @@ describe('SlotGrid — what a slot says', () => {
     mount(slotsOf([...THREE, view('i009', 'three-quarter')], ['i009', 'i004']));
     const list = screen.getByRole('list', { name: 'Reference views' });
     expect(within(list).getAllByRole('button', { pressed: false }).map((b) => b.getAttribute('aria-label'))).toEqual([
-      'Front view, done', 'Three-quarter view, done, take 2 of 2', 'Profile view, done, take 1 of 1', 'Full body view, done, take 1 of 1, not in the set',
+      'Front view, done', 'Three-quarter view, done, take 2 of 2', 'Profile view, done, take 1 of 1', 'Full body view, empty, 1 take kept, not in the set',
     ]);
+    expect(itemOf(/^full body/i), 'it says the same to the eye, and shows no picture').toHaveTextContent('1 take kept, not in the set');
+    expect(itemOf(/^full body/i).querySelector('img')).toBeNull();
     expect(slot('Three-quarter view, done, take 2 of 2')).toHaveAttribute('aria-pressed', 'false');
     expect(slot(/^three-quarter/i), 'what it cost is said with it').toHaveAccessibleDescription(/≈ \$0\.053/);
     expect(seen, 'looking at them asks for nothing').toEqual([]);
@@ -189,7 +191,7 @@ describe('SlotGrid — adding a view', () => {
     expect(screen.getByRole('button', { name: 'Back' })).toHaveFocus();
     await userEvent.click(screen.getByRole('button', { name: 'Back' }));
     expect(onAdd.mock.calls).toEqual([['back', undefined]]);
-    change(slotsOf([...THREE, EXTRA[0]!], ids([...THREE, EXTRA[0]!]), {}, { added: [{ view: 'back' }], settled: {} }));
+    change(slotsOf([...THREE, EXTRA[0]!], ids([...THREE, EXTRA[0]!]), {}, [{ view: 'back' }]));
     expect(slot('Back view, empty')).toHaveFocus();
     expect(addButton()).toHaveAttribute('aria-expanded', 'false');
   });

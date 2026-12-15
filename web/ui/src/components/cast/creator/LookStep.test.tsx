@@ -9,7 +9,8 @@
 //   · Try again / 4 more like this / Apply change: one order each, of exactly that body, with its own quote
 //     and a token; the words of a change are priced once they rest
 //   · Cancel: one POST …/cancel, no body
-//   · Use this look: one PUT of the look and the set as it was, and Views only once the draft has it
+//   · Use this look: one PUT of the look and the set, and Views only once the draft has it. In the set, a view
+//     from another look gives way to the newest one drawn from this; where there is none it stays
 //   · 'Edit description' and 'Edit the description' land in the text, which is as it was
 //   · the candidate is this browser's: it survives a reload and is nobody's choice until it is used
 //   · a batch that ended while the person was away is 'New'; a saved draft takes no orders
@@ -17,7 +18,7 @@ import { act, fireEvent, render, screen, waitFor, within } from '@testing-librar
 import userEvent from '@testing-library/user-event';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { CastBatch, CastDraft, CastImage, CastOrderBody } from '../../../../../shared/api-types';
-import { accepted, armBatches, changesIn, estimatesIn, gate, orderedBody, ordersIn, quotesItself, recordRequests, refusal, requestsTo, shop, TOKEN } from '../../../test/cast';
+import { accepted, armBatches, changesIn, estimatesIn, gate, orderedBody, ordersIn, quotesItself, recordRequests, refusal, requestsTo, selectionRoute, shop, TOKEN } from '../../../test/cast';
 import { focusedOnStep, pricedButton, rail, railButton, renderCreator, stepButton } from '../../../test/creator';
 import { CAST_DRAFT_ID as D, CAST_IMAGE_MODELS, makeCastBatch, makeCastDraft, makeCastEstimate, makeCastImage } from '../../../test/fixtures';
 import { MockEventSource } from '../../../test/mock-event-source';
@@ -42,10 +43,7 @@ function serve(draft: CastDraft) {
   const state = { draft };
   server.use(
     http.get('/api/cast/drafts/:id', () => HttpResponse.json({ draft: state.draft })),
-    http.put('/api/cast/drafts/:id/selection', async ({ request }) => {
-      state.draft = { ...state.draft, selection: (await request.json()) as CastDraft['selection'] };
-      return HttpResponse.json({ draft: state.draft });
-    }),
+    selectionRoute(state),
   );
   const tell = () => act(() => { MockEventSource.emit(`${DRAFT}/events`, { type: 'batch', draftId: D, batchId: 'b001', state: 'done' }); });
   return { state, tell, land: (next: CastDraft) => { state.draft = next; tell(); } };
@@ -191,7 +189,9 @@ describe('Look — every order', () => {
     await pricedButton(/^4 more like this\b/i, '≈ $0.21');
     await userEvent.click(look(3));
     expect(screen.getByText('Look 3 · batch 1')).toBeInTheDocument();
-    await userEvent.click(await pricedButton(/^4 more like this\b/i, '≈ $0.21'));
+    const more = await pricedButton(/^4 more like this\b/i, '≈ $0.21');
+    expect(more, 'it spends money, so it looks like a button').toHaveClass('border', 'bg-surface-2');
+    await userEvent.click(more);
     await waitFor(() => expect(ordersIn(seen)).toHaveLength(1));
     boughtOnce(seen, { kind: 'more', imageId: 'i003', count: 4 });
   });
@@ -440,16 +440,11 @@ describe('Look — using one', () => {
   const view = makeCastImage({ id: 'i009', batchId: 'b009', role: 'view', view: 'profile', parentId: 'i001' });
   const chosen = () => draftOf([...FOUR, view], [{}, { id: 'b009', kind: 'views' }], { selection: { hero: 'i001', views: ['i009'], descriptions: { i009: 'side on' } } });
 
-  it('saves the look with the set as it was, and opens Views once the draft has it', async () => {
+  it('saves the look with the set it has no views for as it was, and opens Views once the draft has it', async () => {
     const seen = recordRequests();
     const { open, opened } = gate();
     const { state } = await openLook(chosen());
-    server.use(http.put('/api/cast/drafts/:id/selection', async ({ request }) => {
-      const body = (await request.json()) as CastDraft['selection'];
-      await opened;
-      state.draft = { ...state.draft, selection: body };
-      return HttpResponse.json({ draft: state.draft });
-    }));
+    server.use(http.put('/api/cast/drafts/:id/selection', async () => { await opened; })); // then as ever
     await userEvent.click(look(2));
     const use = railButton(/use this look/i);
     pressTwice(use);
@@ -458,8 +453,25 @@ describe('Look — using one', () => {
     expect(screen.getByRole('heading', { level: 2, name: 'Pick a look' }), 'not before it is saved').toBeInTheDocument();
     open();
     await focusedOnStep('views');
-    expect(changesIn(seen).map((r) => [r.method, r.path, r.json])).toEqual([['PUT', `${DRAFT}/selection`, { hero: 'i002', views: ['i009'], descriptions: { i009: 'side on' } }]]);
+    expect(changesIn(seen).map((r) => [r.method, r.path, r.json])).toEqual([['PUT', `${DRAFT}/selection`, { hero: 'i002', views: ['i009'], expect: { hero: 'i001', views: ['i009'] } }]]);
+    expect(state.draft.selection.descriptions, 'what is not sent is not changed').toEqual({ i009: 'side on' });
     expect(within(rail()).getByText('Chosen look')).toBeInTheDocument();
+    expect(screen.getByText('From an earlier look')).toBeInTheDocument();
+  });
+
+  it('back on a look that has its views, they are in the set again, in the same write: nothing is for sale', async () => {
+    const seen = recordRequests();
+    const views = ['three-quarter', 'profile', 'full-body'] as const;
+    const from = (parentId: string, first: number) => views.map((v, k) => makeCastImage({ id: `i0${first + k}`, batchId: 'b009', role: 'view', view: v, parentId }));
+    const { state } = await openLook(draftOf([...FOUR, ...from('i001', 10), ...from('i002', 20)], [{}, { id: 'b009', kind: 'views' }], { selection: { hero: 'i002', views: ['i020', 'i021', 'i022'], descriptions: {} } }));
+    await userEvent.click(look(1));
+    await userEvent.click(railButton(/use this look/i));
+    await focusedOnStep('views');
+    expect(state.draft.selection).toEqual({ hero: 'i001', views: ['i010', 'i011', 'i012'], descriptions: {} });
+    expect(changesIn(seen), 'one write').toHaveLength(1);
+    await sleep(300);
+    expect(screen.queryByText('From an earlier look')).not.toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: /^(generate|redraw)/i })).not.toBeInTheDocument();
   });
 
   it('the look that is chosen already needs no saving', async () => {

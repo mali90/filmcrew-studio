@@ -164,12 +164,12 @@ function OpenDraft({ draft, first, landing }: { draft: CastDraft } & Opened) {
     setStep(next);
   };
 
-  // Both of these write the one selection, in turns. The set is kept here and not on the Views step: a view
-  // that arrives joins it whatever step is open.
+  // Both of these write the one selection, in turns. They are kept here and not on their steps: a change may
+  // still be on its way when the person goes on to the next one.
   const write = useSelectionWriter(draft.id);
   const look = useLookChoice(draft, { open: step === 'look', onChosen: () => go('views'), write });
   const set = useViewSet(draft, write);
-  const save = useCharacterSave(draft, { open: step === 'save', autosave, text, set });
+  const save = useCharacterSave(draft, { open: step === 'save', autosave, text });
 
   const unfinished = isUnfinished(draft);
   const [away] = useState(() => { const since = readVisit(draft.id); return since ? { since, until: new Date().toISOString() } : null; });
@@ -221,7 +221,7 @@ function CreatorFrame({ step, go: goTo, keptAs, onDiscard, beside, ...stepProps 
   /** Sits on the line of the page's name. */
   beside?: ReactNode;
 }) {
-  const { draft, brief, look, set, save, nameIssue, autosave, profile } = stepProps;
+  const { draft, brief, look, save, nameIssue, autosave, profile } = stepProps;
   const navigate = useNavigate();
   const models = useQuery({ queryKey: ['cast-image-models'], queryFn: api.castImageModels });
   // Every step starts at its heading — the first one shown, too: a reader hears where they are, and a
@@ -262,12 +262,6 @@ function CreatorFrame({ step, go: goTo, keptAs, onDiscard, beside, ...stepProps 
         <div className="min-w-0 flex-1 space-y-6">
           {/* the margin keeps the heading clear of the two sticky bars when focus scrolls it into view */}
           <h2 ref={heading} tabIndex={-1} className="scroll-mt-32 text-title text-ink outline-none">{HEADINGS[step]}</h2>
-          {set?.problem && (
-            <div role="alert" className="text-status-warn">
-              <p className="max-w-[640px] text-caption">Finished views are in this draft, but not in the set a save copies yet — {set.problem}</p>
-              <Button size="sm" className="mt-2" onClick={set.tryAgain}>Try again</Button>
-            </div>
-          )}
           {stuck && <p role="alert" className="max-w-[640px] text-caption text-status-warn">{stuck}</p>}
           <Body {...stepProps} go={go} descriptionRef={description} />
           {forward && <div className="lg:hidden"><ForwardButton forward={forward} /></div>}

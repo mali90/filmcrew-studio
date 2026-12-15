@@ -16,9 +16,17 @@ export const CONFIRM_TEXT = 'Generating images and rendering video call your pro
   + 'isn\'t. This is the only time we ask.';
 
 export function PaidButton({
-  onPaidClick, children, confirmMode = 'modal', confirmSlot = null, ...rest
+  onPaidClick, children, confirmMode = 'modal', confirmSlot = null, identity, onMoved, ...rest
 }: Omit<ButtonProps, 'onClick'> & {
   onPaidClick: () => void;
+  /**
+   * What exactly a click buys, as an opaque value: another one is another purchase, whatever it costs.
+   * With it, the answer to the question counts only for the purchase it was asked about. Left out, only
+   * a price that moved behind the modal is noticed.
+   */
+  identity?: string;
+  /** Continue bought nothing: by then the button was for another purchase, or had no price. */
+  onMoved?: () => void;
   /**
    * How the first-paid confirmation asks. `modal` opens this component's own Dialog; `inline`
    * renders the same sentence into a slot the PARENT owns, because a PaidButton that already lives
@@ -32,7 +40,7 @@ export function PaidButton({
   const { needsConfirm, confirm } = useFirstPaidConfirm();
   const [asking, setAsking] = useState(false);
   const price = rest.costUnknown ? 'unknown' : rest.costUsd;
-  const clickedAt = useRef<typeof price>(undefined);
+  const asked = useRef<{ price: typeof price; identity: typeof identity }>({ price: undefined, identity: undefined });
   // Stable identity on purpose: an inline arrow ref would detach/re-attach on EVERY re-render
   // (React 18 callback-ref semantics), and this page re-renders per SSE log line — the note would
   // yank the scroll position back down while the user re-reads a seam warning above it.
@@ -44,10 +52,16 @@ export function PaidButton({
   };
   const accept = () => {
     setAsking(false);
-    // The modal covers the button, so a price that moved while it was up (another tab changed the
-    // order) was never seen: buy nothing, and let the button show it for a new click. Inline, the
-    // button and its price stay in view beside the question.
-    if (confirmMode === 'modal' && price !== clickedAt.current) return;
+    // Another tab may have changed the order while the question was up, and its price is null while it is
+    // read again. Either way buy nothing, leave the question unanswered, and let the button show what it
+    // is for now. (Without an identity only the modal checks: it covers the button, so a price that moved
+    // under it was never seen; inline, the price stays in view beside the question.)
+    const named = asked.current.identity !== undefined;
+    const moved = price !== asked.current.price || (named && identity !== asked.current.identity);
+    if (moved && (named || confirmMode === 'modal')) {
+      if (named) onMoved?.();
+      return;
+    }
     confirm();
     go();
   };
@@ -55,7 +69,7 @@ export function PaidButton({
   // price gating lives in Button itself: costUsd === null renders "≈ $…" and disables the click
   const click = () => {
     if (!needsConfirm) { go(); return; }
-    clickedAt.current = price;
+    asked.current = { price, identity };
     setAsking(true);
   };
   const button = <Button {...rest} onClick={click}>{children}</Button>;

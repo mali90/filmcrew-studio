@@ -6,7 +6,8 @@
 //   · POST …/commit {expect} carries exactly what this page shows: the stored name, the look, the views in
 //     their order, the descriptions of those images that have one, and the revision of the profile text
 //   · nothing is sent while something on screen is still on its way to the draft or from it: a name, the last
-//     words of the profile, a view about to join the set — and the blank profile is another one after a rename
+//     words of the profile — and the blank profile is another one after a rename
+//   · the set is the draft's: a view that arrives meanwhile is in it, and so in the save; this step writes none
 //   · one click is one POST. Saved: the cast and the drafts are read again, this browser forgets the draft,
 //     and the character's page opens in its place — once the cast has them in it — with no toast
 //   · refused: the draft and the profile are read again, the server's words are shown, and only a new click
@@ -15,7 +16,7 @@
 import { act, fireEvent, screen, waitFor, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import type { CastBatch, CastBatchKind, CastCommitExpect, CastDraft, CastImage, CastProfileView, CastSelectionBody, PatchCastDraftBody } from '../../../../../shared/api-types';
+import type { CastBatch, CastBatchKind, CastCommitExpect, CastDraft, CastImage, CastProfileView, PatchCastDraftBody } from '../../../../../shared/api-types';
 import { changesIn, gate, ordersIn, recordRequests, refusal, requestsTo, type SeenRequest } from '../../../test/cast';
 import { arrivedAt, cameBy, focusedOnStep, here, railButton, renderCreator, stepButton, stepHeading } from '../../../test/creator';
 import { CAST_DRAFT_ID as D, makeCastBatch, makeCastDraft, makeCastImage, makeCastProfile } from '../../../test/fixtures';
@@ -63,7 +64,6 @@ function serve(draft: CastDraft = complete(), commit: (n: number, expect: CastCo
       state.edited = ((await request.json()) as { markdown: string }).markdown;
       return change({ profile: { ...state.draft.profile, state: 'edited', file: 'profile/edited.md' } });
     }),
-    http.put('/api/cast/drafts/:id/selection', async ({ request }) => change({ selection: { descriptions: {}, ...((await request.json()) as CastSelectionBody) } })),
     http.patch('/api/cast/drafts/:id', async ({ request }) => {
       const { brief } = (await request.json()) as PatchCastDraftBody;
       return change({ brief: { ...state.draft.brief, ...brief, ...(brief?.name ? { name: brief.name.trim() } : {}) } });
@@ -87,6 +87,9 @@ const named = () => screen.getByRole('textbox', { name: 'Name' });
 const commits = (seen: SeenRequest[]) => requestsTo(seen, 'POST', `${DRAFT}/commit`).map((r) => (r.json as { expect: CastCommitExpect }).expect);
 const reads = (seen: SeenRequest[], path: string) => requestsTo(seen, 'GET', path).length;
 const missing = () => within(screen.getByRole('list', { name: 'Before you can save' })).getAllByRole('listitem').map((li) => li.textContent);
+const files = () => within(screen.getByRole('list', { name: 'Files a save writes' })).getAllByRole('listitem');
+/** The draft's stream says that it was changed. */
+const moved = () => act(() => { MockEventSource.emit(`${DRAFT}/events`, { type: 'draft', draftId: D, status: 'open', active: 0, updatedAt: 'now' }); });
 
 let restoreStorage: () => void;
 beforeEach(() => { restoreStorage = installStorage(PAID_CONFIRMED); sessionStorage.clear(); });
@@ -183,53 +186,33 @@ describe('Save — what it sends', () => {
     expect(changesIn(seen).map((r) => r.method)).toEqual(['PUT', 'POST']);
   });
 
-  it('a finished view joins the set before the set is saved', async () => {
+  it('a view that arrives while this step is open is among the files, and in the save', async () => {
     const seen = recordRequests();
-    const { opened, open } = gate();
     const { change } = serve(complete({ selection: { hero: 'i002', views: ['i005', 'i006'], descriptions: {} } }));
-    server.use(http.put('/api/cast/drafts/:id/selection', async ({ request }) => { await opened; return change({ selection: { descriptions: {}, ...((await request.json()) as CastSelectionBody) } }); }));
     await openStep();
-    await waitFor(() => expect(requestsTo(seen, 'PUT', `${DRAFT}/selection`)).toHaveLength(1));
-    await sleep(200);
-    expect(save()).toBeDisabled();
-    fireEvent.click(save());
-    open();
+    await ready();
+    change({ selection: { hero: 'i002', views: ['i005', 'i006', 'i007'], descriptions: {} } }); // the server put it there
+    moved();
+    await waitFor(() => expect(files()).toHaveLength(4));
     await ready();
     await userEvent.click(save());
     await waitFor(() => expect(commits(seen).map((e) => e.views)).toEqual([['i005', 'i006', 'i007']]));
+    expect(changesIn(seen).map((r) => r.method), 'the save alone').toEqual(['POST']);
   });
-});
 
-describe('Save — with the draft open in another tab', () => {
-  const notes = (out: string) => JSON.stringify({ added: [], settled: { profile: { hero: 'i002', upTo: out, out: true } } });
-
-  it('a view taken out there does not keep this one waiting for it', async () => {
+  it('a view taken out in another tab is in neither', async () => {
     const seen = recordRequests();
     const { change } = serve();
     await openStep();
     await ready();
-    localStorage.setItem(`kva-cast-slots:${D}`, notes('i006')); // the other tab notes why first …
-    change({ selection: { hero: 'i002', views: ['i007', 'i005'], descriptions: {} } }); // … then changes the draft
-    act(() => { MockEventSource.emit(`${DRAFT}/events`, { type: 'draft', draftId: D, status: 'open', active: 0, updatedAt: 'now' }); });
-    await waitFor(() => expect(within(screen.getByRole('list', { name: 'Files a save writes' })).getAllByRole('listitem')).toHaveLength(3));
+    change({ selection: { hero: 'i002', views: ['i007', 'i005'], descriptions: {} } });
+    moved();
+    await waitFor(() => expect(files()).toHaveLength(3));
     await ready();
     await userEvent.click(save());
     await arrivedAt('/cast/bea?welcome=1');
     expect(commits(seen).map((e) => e.views)).toEqual([['i007', 'i005']]);
     expect(requestsTo(seen, 'PUT', `${DRAFT}/selection`), 'and it was not put back').toEqual([]);
-  });
-
-  it('nor does one that was never in the set: only the note of it changes', async () => {
-    serve(complete({ selection: { hero: 'i002', views: ['i007', 'i005'], descriptions: {} } }));
-    const { opened, open } = gate();
-    server.use(http.put('/api/cast/drafts/:id/selection', async () => { await opened; return refusal(409, 'another command holds this draft'); }));
-    await openStep();
-    await sleep(100);
-    expect(save(), 'a finished view is about to join the set').toBeDisabled();
-    localStorage.setItem(`kva-cast-slots:${D}`, notes('i006'));
-    act(() => { window.dispatchEvent(new StorageEvent('storage', { key: `kva-cast-slots:${D}` })); });
-    await ready();
-    open();
   });
 });
 

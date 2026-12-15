@@ -57,7 +57,10 @@ describe('useGlobalEvents', () => {
       act(() => { MockEventSource.emit('/api/events', event); });
       return invalidate.mock.calls.map(([filters]) => filters?.queryKey);
     };
-    expect(staleAfter({ type: 'cast-status', draftId: 'd1', status: 'open', active: 1, updatedAt: 'now' })).toEqual([['cast-drafts'], ['cast-draft', 'd1']]);
+    const moved = (status: 'open' | 'committing' | 'committed' | 'deleted') => staleAfter({ type: 'cast-status', draftId: 'd1', status, active: 1, updatedAt: 'now' });
+    expect(moved('open')).toEqual([['cast-drafts'], ['cast-draft', 'd1'], ['cast-draft-profile', 'd1']]);
+    for (const status of ['committing', 'committed'] as const) expect(moved(status), 'it is in the cast by now').toContainEqual(['cast-characters']);
+    expect(moved('deleted'), 'the cast is as it was').not.toContainEqual(['cast-characters']);
     expect(staleAfter({ type: 'job-status', jobId: 'cast:d1/b001', draftId: 'd1', batchId: 'b001', kind: 'cast-looks', state: 'done' })).toEqual([['cast-draft', 'd1']]);
     expect(staleAfter({ type: 'run-status', runId: 'r1', status: 'review' })).toEqual([['runs']]);
     expect(staleAfter({ type: 'queue', active: [], queued: [] })).toEqual([]);
@@ -84,10 +87,10 @@ describe('useGlobalEvents', () => {
     expect(staleAfter(moved('d1')), 'its card is still this stream\'s').toEqual([['cast-drafts']]);
     expect(staleAfter(ended('cast-looks'))).toEqual([]);
     expect(staleAfter(ended('cast-profile'))).toEqual([]);
-    expect(staleAfter(moved('d2')), 'a draft nobody has open').toEqual([['cast-drafts'], ['cast-draft', 'd2']]);
+    expect(staleAfter(moved('d2')), 'a draft nobody has open').toEqual([['cast-drafts'], ['cast-draft', 'd2'], ['cast-draft-profile', 'd2']]);
 
     act(() => own!.onerror?.());
-    expect(staleAfter(moved('d1'))).toEqual([['cast-drafts'], ['cast-draft', 'd1']]);
+    expect(staleAfter(moved('d1')), 'the text of its profile too: one saved by hand is announced as this').toEqual([['cast-drafts'], ['cast-draft', 'd1'], ['cast-draft-profile', 'd1']]);
     expect(staleAfter(ended('cast-profile'))).toEqual([['cast-draft', 'd1'], ['cast-draft-profile', 'd1']]);
   });
 

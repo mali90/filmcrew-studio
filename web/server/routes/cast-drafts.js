@@ -57,6 +57,8 @@ export function registerCastDraftRoutes(app) {
   app.post('/api/cast/drafts/:id/batches/:bid/cancel', opts, async (req) => castSvc.cancelBatch(req.params.id, req.params.bid, req.body));
   app.post('/api/cast/drafts/:id/batches/:bid/retrieve', opts, async (req, reply) => reply.code(202).send(await castSvc.retrieve(req.params.id, req.params.bid, req.body)));
 
+  // {hero, views, descriptions?, expect?:{hero, views}}: the whole set, and the one it was worked out from —
+  // a 409 when the draft holds another by now. (A view that arrives joins the set by itself: no route does it.)
   app.put('/api/cast/drafts/:id/selection', opts, async (req) => castSvc.select(req.params.id, req.body));
 
   // Draft the profile with the person's LLM: 202 {queued, profile, note} — one LLM call, no image

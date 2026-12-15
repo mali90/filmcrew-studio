@@ -19,6 +19,9 @@
 //     them at run time).
 //   * Every cap is enforced BEFORE anything is queued; refusals carry statusCode/status + hint.
 //   * Folding a journal is idempotent: a batch's ledger row is appended once, ever.
+//   * A view that was paid for joins the set a save copies (`selection.views`) when it arrives, in the fold
+//     that first sees it done, and never again (joinArrivals): what the person makes of the set afterwards
+//     stands.
 //   * ledgerTotals is DERIVED FROM THE IMAGES, not by summing ledger rows, so a retrieve that later
 //     learns a billed figure can never count the same image twice (estimate + bill).
 import crypto from 'node:crypto';
@@ -409,9 +412,11 @@ export async function listDrafts(studioDir) {
 }
 
 // ── images: who may be drawn from, and in which shape ───────────────────────
+const hasFile = (img) => typeof img?.file === 'string' && IMAGE_FILE_RE.test(img.file);
+/** It was made, and its picture is in the draft. */
+const isFinished = (img) => hasFile(img) && img.status === 'done';
 /** A parent must have bytes on disk: a finished image, or one the user brought (upload/existing). */
-const isUsable = (img) => !!img && typeof img.file === 'string' && IMAGE_FILE_RE.test(img.file)
-  && (img.status === 'done' || img.role === 'upload' || img.role === 'existing');
+const isUsable = (img) => isFinished(img) || (hasFile(img) && (img.role === 'upload' || img.role === 'existing'));
 
 function usableImage(draft, id, what) {
   if (typeof id !== 'string' || !IMAGE_ID_RE.test(id)) throw refuse(400, `${what}: not an image id (${JSON.stringify(id)})`, 'image ids look like i003');
@@ -431,16 +436,20 @@ function shapeOfImage(img) {
   return w > 0 && h > 0 && h / w >= 1.25 ? 'portrait' : 'square';
 }
 
+/** An extended character's references on disk: they count toward the same 7. */
+const existingRefs = (draft) => (draft.kind === 'extend' ? (draft.target?.existingRefs ?? []).length : 0);
+
 /**
- * The 7-reference cap (A.4 #10): the images `ids` name, plus `extra` not yet made, plus an extended
- * character's existing references. An `existing` image (the extended character's own hero, copied
- * into the draft) is already among those, so it is not counted twice.
+ * How many references a set comes to (A.4 #10): the images `ids` name, plus an extended character's
+ * existing references. An `existing` image (the extended character's own hero, copied into the draft)
+ * is already among those, so it is not counted twice.
  */
+const refCount = (draft, ids) => ids.filter((id) => (draft.images ?? []).find((x) => x.id === id)?.role !== 'existing').length + existingRefs(draft);
+
+/** The 7-reference cap: the set `ids`, plus `extra` images not yet made. */
 function capRefs(draft, ids, extra = 0) {
-  const images = draft.images ?? [];
-  const fresh = ids.filter((id) => images.find((x) => x.id === id)?.role !== 'existing').length + extra;
-  const existing = draft.kind === 'extend' ? (draft.target?.existingRefs ?? []).length : 0;
-  const total = fresh + existing;
+  const existing = existingRefs(draft);
+  const total = refCount(draft, ids) + extra;
   if (total > MAX_REFS) {
     throw refuse(400, `that would make ${total} reference images — a render can use at most ${MAX_REFS} per character`,
       existing ? `${draft.target?.name ?? 'this character'} already has ${existing}; pick fewer views` : `the hero plus at most ${MAX_REFS - 1} views`);
@@ -971,6 +980,37 @@ function ledgerRow(draft, batch) {
   };
 }
 
+/** A view's place in send order (VIEWS); what shows no known view comes behind them all. */
+const sendRank = (img) => (VIEW_IDS.includes(img?.view) ? VIEW_IDS.indexOf(img.view) : VIEW_IDS.length);
+
+/**
+ * The views that arrived in this fold — not finished in the draft it was `given`, finished in the folded
+ * `draft` (the one changed here) — join the set a save copies: they are paid for, and what is not in the
+ * set is not saved, so none of them may wait for a page to be open. A view drawn from the chosen look takes
+ * the place of an earlier take of it, or of one drawn from another look. One that a newer take has
+ * overtaken stays beside the set, and so does one the 7-reference cap has no room for.
+ *
+ * It joins ONCE, with no note of it anywhere: the fold is a pure function of draft.json and the journals,
+ * so every read shows the same set, and every writer writes the folded draft whole — image and set together,
+ * after which that image has arrived already. What the person decides then, a view taken out or an older
+ * take put back, is never undone here. Hence `given` against `draft`, and not step by step: within one
+ * fold, an image a check fetched goes through its first batch's journal ("abandoned") again.
+ */
+function joinArrivals(given, draft) {
+  const hero = draft.selection?.hero;
+  if (draft.status !== 'open' || !hero) return;
+  const place = (id) => draft.images.findIndex((x) => x.id === id); // in the order they were asked for
+  const imageOf = (id) => draft.images[place(id)];
+  for (const [k, img] of draft.images.entries()) { // oldest first, so of two takes the newer has the last word
+    if (img.role !== 'view' || img.parentId !== hero || !isFinished(img) || isFinished(given.images?.[k])) continue;
+    const views = draft.selection.views ?? [];
+    const takes = views.filter((id) => imageOf(id)?.view === img.view);
+    if (takes.some((id) => place(id) >= k && imageOf(id).parentId === hero)) continue;
+    const next = [...views.filter((id) => id !== takes[0]), img.id].sort((a, b) => sendRank(imageOf(a)) - sendRank(imageOf(b)));
+    if (refCount(draft, [hero, ...next]) <= MAX_REFS) draft.selection = { ...draft.selection, views: next };
+  }
+}
+
 /**
  * Fold every batch journal into a NEW draft (the input is not mutated). A journal that is not
  * terminal and whose pid is dead makes its batch `interrupted`: done images are kept, accepted ones
@@ -978,7 +1018,8 @@ function ledgerRow(draft, batch) {
  * pending ones `not-sent` (they cannot). A queued batch with NO journal whose recorded owner
  * (`batch.pid`) is dead never started — the journal is claimed before any request — so it is
  * `interrupted` with every image not-sent. A batch that ended gets its one ledger row; folding again
- * never adds a second.
+ * never adds a second. Views that arrived join an open draft's set (joinArrivals); nothing else here
+ * touches the selection.
  * @param {object} draft
  * @param {string} draftDir
  * @param {{isAlive?:(pid:number)=>boolean, now?:string}} [opts]
@@ -1057,6 +1098,10 @@ export async function foldJournals(draft, draftDir, { isAlive = isPidAlive, now 
     batch.endedAt ??= nowIso(now);
     if (!next.ledger.some((r) => r.batchId === batch.id && !r.llm)) next.ledger.push(ledgerRow(next, batch));
   }
+  // What has arrived stays: an image's end is written once. One that a check fetched would otherwise be
+  // "abandoned" again, as its first batch's journal has it, whenever the check's own journal cannot be read
+  // — and arrive a second time once it can.
+  for (const [k, had] of (draft.images ?? []).entries()) if (isFinished(had) && !isFinished(next.images[k])) next.images[k] = structuredClone(had);
   // A paid batch's row is derived from its images, and a later retrieve changes them (an image
   // fetched, a bill learned) while its own row records no charge. Each paid row is therefore
   // refreshed from the images as they now stand, so a ledger summed row by row says what the images
@@ -1068,6 +1113,7 @@ export async function foldJournals(draft, draftDir, { isAlive = isPidAlive, now 
     const { estUnbilledUsd: _e, unpriced: _u, ...kept } = row; // optional keys ledgerRow may no longer set
     next.ledger[k] = { ...kept, ...ledgerRow(next, batch) };
   }
+  joinArrivals(draft, next);
   return next;
 }
 

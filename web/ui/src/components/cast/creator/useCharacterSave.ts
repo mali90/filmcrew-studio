@@ -8,7 +8,6 @@ import { useNavigate } from 'react-router-dom';
 import { useQueryClient } from '@tanstack/react-query';
 import type { CastCommitExpect, CastDraft } from '../../../../../shared/api-types';
 import { api } from '../../../api/client';
-import { joinedSet } from '../../../lib/cast-slots';
 import { isPendingBatch, plural } from '../../../lib/cast-tiles';
 import { NOT_SAVED } from './AutosaveTrouble';
 import { messageOf, wordsOf } from './common';
@@ -17,7 +16,6 @@ import { forgetDraft, type CreatorBrief } from './creator-storage';
 import { isRefusal } from './orders';
 import type { DraftAutosave } from './useDraftAutosave';
 import type { ProfileText } from './useProfileText';
-import type { ViewSet } from './useViewSet';
 
 export interface CharacterSave {
   save: () => void;
@@ -67,12 +65,11 @@ function expectOf({ brief, selection }: CastDraft, hero: string, rev: string): C
   };
 }
 
-export function useCharacterSave(draft: CastDraft, { open, autosave, text, set }: {
+export function useCharacterSave(draft: CastDraft, { open, autosave, text }: {
   /** The Save step is the one open. */
   open: boolean;
   autosave: DraftAutosave;
   text: ProfileText;
-  set: ViewSet;
 }): CharacterSave {
   const { id } = draft;
   const qc = useQueryClient();
@@ -86,8 +83,7 @@ export function useCharacterSave(draft: CastDraft, { open, autosave, text, set }
 
   const { hero } = draft.selection;
   const settled = autosave.saved && draft.updatedAt === autosave.updatedAt // (this page's copy of the draft follows a save a moment later)
-    && text.saved && !!text.current
-    && (draft.status !== 'open' || !!set.problem || !joinedSet(draft, set.notes)); // a finished view is about to join the set
+    && text.saved && !!text.current;
 
   const done = async (slug: string) => {
     void qc.invalidateQueries({ queryKey: ['cast-drafts'] });

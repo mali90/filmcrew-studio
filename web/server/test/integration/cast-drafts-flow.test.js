@@ -13,7 +13,9 @@
 //   POST …/estimate                      {estUsd, perImage, unknownPrice?, model} — writes NOTHING
 //   POST …/batches                       202 {batch, queued:{id,position}, estUsd, unknownPrice?}
 //                                         — body REQUIRES clientToken (/^[A-Za-z0-9_-]{8,64}$/)
-//   PUT  …/selection · POST|PUT …/profile · POST …/commit {expect:{hero,count}} · POST …/discard
+//   PUT  …/selection {hero, views, descriptions?, expect?:{hero, views}}: `expect` is the set the caller
+//                                         worked from — a 409, with nothing written, when the draft holds another
+//   POST|PUT …/profile · POST …/commit {expect:{hero,count}} · POST …/discard
 //   GET  …/events                        SSE: snapshot first, then the draft's own events
 // Unknown body fields and wrong types are a 400 BEFORE anything is written; no absolute path ever
 // leaves the server; a terminal command holding the draft's writer lock turns every write into a
@@ -24,7 +26,9 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { bootCastStudio, HOST_ROOT, DRAFT_ID_RE, NO_QUOTE, NO_REV, tree, token, waitFor, sleep } from '../helpers/cast-studio.js';
 
-const { IMAGE_MODEL_IDS } = await import(path.join(HOST_ROOT, 'src/lib/image-models.js'));
+const im = await import(path.join(HOST_ROOT, 'src/lib/image-models.js'));
+const cd = await import(path.join(HOST_ROOT, 'src/lib/cast-draft.js'));
+const { IMAGE_MODEL_IDS } = im;
 const estimator = await import('../../lib/estimator.js');
 
 const S = await bootCastStudio({ name: 'cast-flow' });
@@ -283,6 +287,124 @@ test('PUT …/selection: hero + views (+ one-line descriptions) recorded; a bad 
     assert.equal(r.statusCode, 400, `${JSON.stringify(body)} → ${r.body}`);
   }
   assert.deepEqual(S.draftBytes(d.id), bytes);
+});
+
+/**
+ * A draft whose look (i001) is chosen and for which a child that is still alive (this process) is drawing one view per
+ * name. `arrive(id, …)` is what that child does as each is finished: the picture, then its journal. draft.json is the
+ * server's, and stays as it is.
+ */
+async function drawingViews(name, views) {
+  const d = await S.newDraft({ name });
+  await S.seedImages(d.id, 1);
+  assert.equal((await api.put(`/api/cast/drafts/${d.id}/selection`, { hero: 'i001', views: [], descriptions: { i001: 'front, smiling' } })).statusCode, 200);
+  const dir = S.draftDir(d.id);
+  const stored = await cd.readDraft(dir);
+  const { request, draftPatch } = cd.planBatch(stored, { kind: 'views', heroId: 'i001', views: views.map((view) => ({ view })) }, { caps: im.imageCapsFor(stored.model), prices: {} });
+  await cd.writeRequest(dir, request);
+  await cd.writeDraft(dir, { ...stored, ...draftPatch, batches: draftPatch.batches.map((b) => ({ ...b, pid: process.pid })) });
+  const at = new Date().toISOString();
+  const journal = { v: 1, batchId: request.batchId, pid: process.pid, startedAt: at, endedAt: null, state: 'running', images: {} };
+  const arrive = async (id, state = 'running') => {
+    fs.copyFileSync(path.join(dir, 'images', 'i001.png'), path.join(dir, 'images', `${id}.png`));
+    journal.images[id] = { status: 'done', submits: 1, requestId: `req_${id}`, submittedAt: at, completedAt: at, file: `images/${id}.png`, error: null };
+    await cd.writeJournal(dir, request.batchId, { ...journal, state, endedAt: state === 'running' ? null : at });
+  };
+  return { id: d.id, arrive };
+}
+const setOf = (d) => [d.selection.hero, ...d.selection.views];
+
+test('a view that arrives is in the set of the next GET, before anything is written; the next write keeps image and set together; taken out, it stays out, over a restart too', async () => {
+  const { id, arrive } = await drawingViews('Joiner', ['profile', 'three-quarter']);
+  const bytes = S.draftBytes(id);
+  await arrive('i002');
+  for (let n = 0; n < 2; n += 1) assert.deepEqual((await S.view(id)).selection, { hero: 'i001', views: ['i002'], descriptions: { i001: 'front, smiling' } });
+  assert.deepEqual(S.draftBytes(id), bytes, 'a GET writes nothing');
+  assert.equal((await api.patch(`/api/cast/drafts/${id}`, { brief: { look: 'grey bun' } })).statusCode, 200);
+  assert.deepEqual([S.draftJson(id).images[1].status, setOf(S.draftJson(id))], ['done', ['i001', 'i002']]);
+
+  const out = await api.put(`/api/cast/drafts/${id}/selection`, { hero: 'i001', views: [], expect: { hero: 'i001', views: ['i002'] } });
+  assert.equal(out.statusCode, 200, out.body);
+  await arrive('i003', 'done');
+  assert.deepEqual(setOf(await S.view(id)), ['i001', 'i003'], 'the one that arrived since, and not the one that was taken out');
+
+  // The server stops here: i003 is in its journal, and nowhere in draft.json.
+  assert.equal(S.draftJson(id).images[2].status, 'pending');
+  const again = await bootCastStudio({
+    name: 'cast-flow-again', mocks: false,
+    beforeBoot: (dirs) => fs.cpSync(S.draftDir(id), path.join(dirs.studio, 'drafts', id), { recursive: true }),
+  });
+  try {
+    assert.deepEqual([again.draftJson(id).images[2].status, setOf(again.draftJson(id))], ['done', ['i001', 'i003']], 'both written by the startup\'s recovery');
+    assert.deepEqual(setOf(await again.view(id)), ['i001', 'i003']);
+  } finally { await again.close(); }
+});
+
+test('whichever write first holds a view that arrived holds the set it joined, too: an edit, a profile, a cancel, an order, a job that ends, a discard', async () => {
+  const landed = (id) => [S.draftJson(id).images.find((x) => x.id === 'i002')?.status, setOf(S.draftJson(id))];
+  for (const [what, write] of [
+    ['Edit', (id) => api.patch(`/api/cast/drafts/${id}`, { brief: { description: 'Somebody else' } })],
+    ['Profile', (id) => api.put(`/api/cast/drafts/${id}/profile`, { markdown: '# Writer\n' })],
+    ['Cancel', (id) => api.post(`/api/cast/drafts/${id}/batches/b001/cancel`)],
+    ['Order', (id) => S.order(id, { kind: 'looks', count: 1, clientToken: token() })],
+    ['Draft', (id) => S.draftProfile(id)],
+  ]) {
+    const { id, arrive } = await drawingViews(`Writer ${what}`, ['profile']);
+    await arrive('i002');
+    const r = await write(id);
+    assert.ok(r.statusCode < 300, `${what}: ${r.body}`);
+    assert.deepEqual(landed(id), ['done', ['i001', 'i002']], what);
+    await S.waitIdle(id);
+  }
+  const gone = await drawingViews('Writer Discard', ['profile']);
+  await gone.arrive('i002', 'done');
+  assert.equal((await api.post(`/api/cast/drafts/${gone.id}/discard`)).statusCode, 200);
+  assert.deepEqual([S.draftJson(gone.id).status, ...landed(gone.id)], ['discarded', 'done', ['i001', 'i002']]);
+
+  // Drawn by the real child: nobody but the end of its job writes.
+  const d = await S.newDraft({ name: 'Writer End' });
+  await S.seedImages(d.id, 1);
+  assert.equal((await api.put(`/api/cast/drafts/${d.id}/selection`, { hero: 'i001', views: [] })).statusCode, 200);
+  const order = await S.order(d.id, { kind: 'views', heroId: 'i001', views: [{ view: 'full-body' }, { view: 'three-quarter' }], clientToken: token() });
+  assert.equal(order.statusCode, 202, order.body);
+  await S.waitBatch(d.id, order.json().batch.id);
+  assert.deepEqual(setOf(S.draftJson(d.id)), ['i001', 'i003', 'i002'], 'in send order');
+});
+
+test('PUT …/selection with `expect`: the set the page worked from — one that moved meanwhile, be it only by a view that arrived, is a 409 with draft.json byte-identical', async () => {
+  const { id, arrive } = await drawingViews('Expectant', ['three-quarter', 'profile']);
+  const put = (body) => api.put(`/api/cast/drafts/${id}/selection`, body);
+  await arrive('i002');
+  const bytes = S.draftBytes(id);
+  for (const expect of [{ hero: 'i001', views: [] }, { hero: null, views: [] }, { hero: 'i002', views: ['i002'] }, { hero: 'i001', views: ['i003'] }, { hero: 'i001', views: ['i002', 'i003'] }]) {
+    // what is asked for could not be saved either (i003 is not there yet): the set that moved is what has to be said
+    const r = await put({ hero: 'i001', views: ['i003'], expect });
+    assert.equal(r.statusCode, 409, `${JSON.stringify(expect)} → ${r.body}`);
+    assert.match(r.json().error, /changed since this page showed it — nothing was changed/);
+    assert.match(r.json().hint, /i001, i002/, 'and what it holds now');
+  }
+  assert.deepEqual(S.draftBytes(id), bytes, 'not even the fold was written');
+
+  for (const expect of [null, 'i001', [], {}, { hero: 'i001' }, { views: [] }, { hero: 7, views: [] }, { hero: 'i001', views: 'i002' }, { hero: 'i001', views: [2] },
+    { hero: '../i001', views: [] }, { hero: 'i001', views: ['x'] }, { hero: 'i001', views: ['i002'], descriptions: {} }]) {
+    const r = await put({ hero: 'i001', views: ['i002'], expect });
+    assert.equal(r.statusCode, 400, `${JSON.stringify(expect)} → ${r.body}`);
+  }
+  assert.deepEqual(S.draftBytes(id), bytes);
+
+  const ok = await put({ hero: 'i001', views: [], expect: { hero: 'i001', views: ['i002'] } });
+  assert.equal(ok.statusCode, 200, ok.body);
+  assert.deepEqual(S.draftJson(id).selection, { hero: 'i001', views: [], descriptions: { i001: 'front, smiling' } }, 'descriptions left out stay as they are');
+
+  // In order: each view is a numbered file of the save.
+  await arrive('i003');
+  assert.equal((await put({ hero: 'i001', views: ['i002', 'i003'], expect: { hero: 'i001', views: ['i003'] } })).statusCode, 200);
+  assert.equal((await put({ hero: 'i001', views: [], expect: { hero: 'i001', views: ['i003', 'i002'] } })).statusCode, 409);
+
+  const fresh = await S.newDraft({ name: 'Unchosen' });
+  await S.seedImages(fresh.id, 1);
+  const first = await api.put(`/api/cast/drafts/${fresh.id}/selection`, { hero: 'i001', views: [], expect: { hero: null, views: [] } });
+  assert.equal(first.statusCode, 200, first.body);
 });
 
 // ── discard and delete ──────────────────────────────────────────────────────

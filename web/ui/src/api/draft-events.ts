@@ -19,14 +19,16 @@ export function parseDraftEvent(data: string): CastDraftEvent | null {
 }
 
 /** The query keys an event makes stale. A snapshot is fresh data for the draft itself — it seeds the cache —
- *  but the profile's text is not in it, and may have been replaced while the stream was down: shown on, the
- *  old one could be edited and saved over the new. */
+ *  but the profile's text is a read of its own, and may have been replaced while the stream was down: shown
+ *  on, the old one could be edited and saved over the new. For the same reason any change of the draft makes
+ *  it stale: a text the person saves in another tab is announced as one, and only an LLM's is a `profile`. */
 export function invalidationsFor(event: CastDraftEvent, draftId: string): QueryKey[] {
-  if (event.type === 'snapshot') return [['cast-draft-profile', draftId]];
-  const keys: QueryKey[] = [['cast-draft', draftId]];
-  // the Cast page's "In progress" row shows the same status, counts and spend
-  if (event.type === 'draft') keys.push(['cast-drafts']);
-  // the text is its own read: the draft only says which state the profile is in
-  if (event.type === 'profile') keys.push(['cast-draft-profile', draftId]);
-  return keys;
+  const text: QueryKey = ['cast-draft-profile', draftId];
+  switch (event.type) {
+    case 'snapshot': return [text];
+    // the Cast page's "In progress" row shows the same status, counts and spend
+    case 'draft': return [['cast-draft', draftId], text, ['cast-drafts']];
+    case 'profile': return [['cast-draft', draftId], text];
+    default: return [['cast-draft', draftId]];
+  }
 }

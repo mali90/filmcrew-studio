@@ -323,6 +323,33 @@ describe('useCastOrder — what comes back', () => {
     expect(localStorage.getItem(`kva-cast-unanswered:${D}`), 'answered, so it is not kept').toBeNull();
   });
 
+  it('in a browser that keeps nothing the key holds for as long as the page does: Retry, and the button come back, are the same order', async () => {
+    onTestFinished(installStorage());
+    const refuse = vi.spyOn(localStorage, 'setItem').mockImplementation(() => { throw new Error('QuotaExceededError'); });
+    const seen = recordRequests();
+    const { bought, order } = shop({ lost: (n) => n < 3 });
+    armBatches({ order });
+    const body: CastBatchBody = { kind: 'looks', count: 3 }; // no other spec here has left a key for this one
+    const first = mount({ body });
+    await priced('≈ $0.16');
+    await userEvent.click(buy());
+    expect(await notice()).toHaveAttribute('data-kind', 'unconfirmed');
+    expect(refuse).toHaveBeenCalled();
+    await priced('≈ $0.16');
+    await userEvent.click(screen.getByRole('button', { name: 'Retry' }));
+    await waitFor(() => expect(ordersIn(seen)).toHaveLength(2));
+    await notice();
+    first.unmount();
+
+    mount({ body });
+    await priced('≈ $0.16');
+    await userEvent.click(buy());
+    await waitFor(() => expect(screen.getByTestId('notice')).toHaveAttribute('data-kind', 'already-placed'));
+    expect(ordersIn(seen)).toHaveLength(3);
+    expect(new Set(ordersIn(seen).map(tokenOf)).size, 'one click, one key').toBe(1);
+    expect(bought, 'and one purchase').toHaveLength(1);
+  });
+
   it.each(['not json', '[]', '"x"', JSON.stringify({ short: castQuote(D, LOOKS), '../../etc/passwd': castQuote(D, LOOKS), 'tok-12345678': 7 })])('what is kept damaged (%s) is nothing kept', async (stored) => {
     onTestFinished(installStorage({ [`kva-cast-unanswered:${D}`]: stored }));
     const seen = recordRequests();

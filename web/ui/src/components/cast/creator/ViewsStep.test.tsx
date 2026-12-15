@@ -5,18 +5,20 @@
 // SPEC (A3-6, ux-spec §3.3, §3.7, §5):
 //   · an order's source is ALWAYS the look that is chosen now — never a view, never the look a view came from
 //   · Generate asks for exactly the open slots, in send order, at the quoted price, once
-//   · the set is written by PUT …/selection alone: one PUT per decision, none of them an order
-//   · a finished view joins the set by itself, once; what the person decided is not undone — not by a newer
-//     read, not after a reload, not by another tab, not by a look chosen meanwhile
-//   · a join that could not be saved is said on every step, and tried again
+//   · the set is written by PUT …/selection alone: one PUT per decision, none of them an order — and none
+//     without a decision. A finished view is in the set when the draft comes with it: the server puts it there
+//   · so whatever was decided stands in any browser: a take that was chosen, a view that was taken out
+//   · a PUT names the set it was worked out from. When that has moved (another tab, a view that arrived) the
+//     change is worked out anew from what is there now, three times at most; any other 409 is said, once
+//   · an extra slot is this browser's until a view fills it, and one that can be had for nothing is not for sale
 //   · an unpriced view says so, and never $0 · Check again and Cancel buy nothing · a saved draft takes nothing
 import { act, screen, waitFor, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
-import type { CastBatch, CastDraft, CastImage, CastOrderBody, CastViewId } from '../../../../../shared/api-types';
+import type { CastBatch, CastDraft, CastImage, CastOrderBody, CastSelectionBody, CastViewId } from '../../../../../shared/api-types';
 import { STYLE_PRESETS } from '../../../../../shared/cast-styles';
 import { viewPrompt } from '../../../../../../src/lib/cast-prompts.js';
-import { armBatches, changesIn, estimatesIn, gate, orderedBody, ordersIn, quotesItself, recordRequests, refusal, requestsTo, TOKEN } from '../../../test/cast';
+import { armBatches, changesIn, estimatesIn, gate, orderedBody, ordersIn, quotesItself, recordRequests, refusal, requestsTo, selectionRoute, SET_MOVED, TOKEN } from '../../../test/cast';
 import { focusedOnStep, pricedButton, railButton, renderCreator, stepButton } from '../../../test/creator';
 import { CAST_DRAFT_ID as D, makeCastBatch, makeCastDraft, makeCastEstimate, makeCastImage } from '../../../test/fixtures';
 import { MockEventSource } from '../../../test/mock-event-source';
@@ -46,10 +48,7 @@ function serve(draft: CastDraft) {
   const state = { draft };
   server.use(
     http.get('/api/cast/drafts/:id', () => HttpResponse.json({ draft: state.draft })),
-    http.put('/api/cast/drafts/:id/selection', async ({ request }) => {
-      state.draft = { ...state.draft, selection: (await request.json()) as CastDraft['selection'] };
-      return HttpResponse.json({ draft: state.draft });
-    }),
+    selectionRoute(state),
   );
   const tell = () => act(() => { MockEventSource.emit(`${DRAFT}/events`, { type: 'batch', draftId: D, batchId: 'b002', state: 'done' }); });
   return { state, tell, land: (next: CastDraft) => { state.draft = next; tell(); } };
@@ -63,7 +62,7 @@ async function openViews(draft: CastDraft, step: 'views' | 'look' | 'profile' = 
 }
 const slot = (name: RegExp) => within(screen.getByRole('list', { name: 'Reference views' })).getByRole('button', { name });
 const button = (name: string | RegExp) => screen.getByRole('button', { name });
-const puts = (seen: ReturnType<typeof recordRequests>) => requestsTo(seen, 'PUT', `${DRAFT}/selection`).map((r) => (r.json as CastDraft['selection']).views);
+const puts = (seen: ReturnType<typeof recordRequests>) => requestsTo(seen, 'PUT', `${DRAFT}/selection`).map((r) => (r.json as CastSelectionBody).views);
 const ordered = (seen: ReturnType<typeof recordRequests>) => ordersIn(seen).map(orderedBody);
 /** Two presses with no time for the page to show the first. */
 const pressTwice = (b: HTMLElement) => act(() => { b.click(); b.click(); });
@@ -157,7 +156,9 @@ describe('Views — every order', () => {
     expect(screen.getAllByText('From an earlier look')).toHaveLength(1);
     await userEvent.click(slot(/^three-quarter/i));
     expect(button(/^redraw 1 view from the new look/i)).toBeInTheDocument();
-    await userEvent.click(await pricedButton(/^redraw\b(?! \d)/i, '≈ $0.05'));
+    const redraw = await pricedButton(/^redraw\b(?! \d)/i, '≈ $0.05');
+    expect(redraw, 'it spends money, so it looks like a button').toHaveClass('border', 'bg-surface-2');
+    await userEvent.click(redraw);
     await waitFor(() => expect(ordered(seen)).toEqual([{ kind: 'views', heroId: HERO, views: [{ view: 'three-quarter' }] }]));
   });
 
@@ -215,20 +216,22 @@ describe('Views — every order', () => {
 // ── Free: the set ───────────────────────────────────────────────────────────────────────────────
 
 describe('Views — the set', () => {
-  it('Remove from set is one PUT without the view and no order; it stays out after a reload, and can go back in', async () => {
+  it('Remove from set is one PUT without the view and no order; it stays out, also in a browser that knows nothing of it, and can go back in', async () => {
     const seen = recordRequests();
     const first = await openViews(draftOf(THREE, IN));
     await userEvent.click(slot(/^profile/i));
     pressTwice(button('Remove from set'));
-    await waitFor(() => expect(slot(/^profile/i)).toHaveAccessibleName('Profile view, empty'));
+    await waitFor(() => expect(slot(/^profile/i)).toHaveAccessibleName('Profile view, empty, 1 take kept, not in the set'));
     expect(slot(/^profile/i), 'the keyboard\'s place is on the slot').toHaveFocus();
     expect(screen.getByText('3 of 7')).toBeInTheDocument();
     first.tell();
     await sleep(400);
     first.unmount();
+    for (const key of ['step', 'slots', 'visit']) localStorage.removeItem(`kva-cast-${key}:${D}`);
     await openViews(first.state.draft);
     await sleep(300);
     expect(puts(seen), 'never put back by itself').toEqual([['i003', 'i005']]);
+    expect((requestsTo(seen, 'PUT', `${DRAFT}/selection`)[0]!.json)).toEqual({ hero: HERO, views: ['i003', 'i005'], expect: { hero: HERO, views: IN } });
 
     await userEvent.click(slot(/^profile/i));
     const keep = button('Put it in the set');
@@ -242,7 +245,7 @@ describe('Views — the set', () => {
   it('another take is one PUT with that one in its place — and two presses are two takes back', async () => {
     const seen = recordRequests();
     const draft = draftOf([...THREE, view('i006', 'three-quarter'), view('i007', 'three-quarter')], ['i007', 'i004', 'i005']);
-    const { state } = await openViews(draft);
+    await openViews(draft);
     await userEvent.click(slot(/^three-quarter/i));
     expect(screen.getByText(textWith('take 3 of 3'))).toBeInTheDocument();
     expect(button('Next take')).toHaveAttribute('aria-disabled', 'true');
@@ -251,7 +254,6 @@ describe('Views — the set', () => {
     expect(await screen.findByText(textWith('take 2 of 3'))).toBeInTheDocument();
     expect(puts(seen)).toEqual([['i006', 'i004', 'i005']]);
 
-    state.draft = draft;
     await userEvent.click(button('Next take'));
     await screen.findByText(textWith('take 3 of 3'));
     pressTwice(button('Previous take'));
@@ -263,13 +265,16 @@ describe('Views — the set', () => {
     expect(ordersIn(seen)).toHaveLength(0);
   });
 
-  it('a change that could not be saved is said, and the set on the page is the one that is saved', async () => {
+  it('a change that could not be saved is said, once, and the set on the page is the one that is saved', async () => {
+    const seen = recordRequests();
     await openViews(draftOf(THREE, IN));
     server.use(http.put('/api/cast/drafts/:id/selection', () => refusal(409, 'another command is using this draft', 'wait for it')));
     await userEvent.click(slot(/^profile/i));
     await userEvent.click(button('Remove from set'));
     expect(await screen.findByText(textWith("Couldn't change the set — another command is using this draft — wait for it"))).toBeInTheDocument();
     expect(slot(/^profile/i)).toHaveAccessibleName('Profile view, done, take 1 of 1');
+    await sleep(300);
+    expect(puts(seen), 'the set had not moved: the same again would be refused again').toHaveLength(1);
   });
 
   it('an extra view has a slot until it is removed, and the slot survives a reload', async () => {
@@ -313,8 +318,60 @@ describe('Views — the set', () => {
     await userEvent.click(button('Add a view'));
     await userEvent.click(button('Back'));
     await waitFor(() => expect(puts(seen)).toEqual([IN, [...IN, 'i006']]));
-    expect(await screen.findByRole('button', { name: 'Back view, done, take 1 of 1' })).toBeInTheDocument();
+    expect(await screen.findByRole('button', { name: 'Back view, done, take 1 of 1' })).toHaveFocus();
     expect(screen.queryByRole('button', { name: /^generate/i })).not.toBeInTheDocument();
+  });
+
+  it('a custom view comes back like that with the same words; other words are another view, to be drawn', async () => {
+    const seen = recordRequests();
+    const prompt = (viewPrompt as (o: object) => string)({ brief: { description: 'A baker' }, style: STYLE_PRESETS[0]!.id, view: 'custom', text: 'waving' });
+    await openViews(draftOf([...THREE, view('i006', 'custom', { prompt })], IN));
+    const addCustom = async (text: string) => {
+      await userEvent.click(button('Add a view'));
+      await userEvent.click(button('Custom…'));
+      await userEvent.type(screen.getByRole('textbox', { name: 'What should it show?' }), `${text}{Enter}`);
+    };
+    await addCustom('asleep');
+    expect(slot(/^custom view/i)).toHaveAccessibleName('Custom view, empty');
+    await pricedButton(/^generate 1 view\b/i, '≈ $0.05');
+    await userEvent.click(slot(/^custom view/i));
+    await userEvent.click(button('Remove from set'));
+    await waitFor(() => expect(screen.queryByRole('button', { name: /^custom view/i })).not.toBeInTheDocument());
+    expect(puts(seen)).toEqual([]);
+
+    await addCustom('waving');
+    expect(await screen.findByRole('button', { name: 'Custom view, done, take 1 of 1' })).toBeInTheDocument();
+    expect(puts(seen)).toEqual([[...IN, 'i006']]);
+    expect(screen.queryByRole('button', { name: /^generate/i })).not.toBeInTheDocument();
+  });
+
+  it('one that only an earlier look has a take of gets its slot, which says so: what it shows is for the person to choose', async () => {
+    const seen = recordRequests();
+    await openViews(draftOf([...THREE, view('i006', 'back', { parentId: OLD })], IN));
+    await userEvent.click(button('Add a view'));
+    await userEvent.click(button('Back'));
+    expect(slot(/^back view/i)).toHaveAccessibleName('Back view, empty, 1 take kept, not in the set');
+    await pricedButton(/^generate 1 view\b/i, '≈ $0.04');
+    expect(changesIn(seen)).toEqual([]);
+    await userEvent.click(slot(/^back view/i));
+    await userEvent.click(button('Put it in the set'));
+    await waitFor(() => expect(slot(/^back view/i)).toHaveAccessibleName('Back view, done, take 1 of 1, from an earlier look'));
+    expect(puts(seen)).toEqual([[...IN, 'i006']]);
+  });
+
+  it('a slot that was added here is held by its view from then on: taken out in another browser, it is gone here, too', async () => {
+    const { land } = await openViews(draftOf(THREE, IN));
+    await userEvent.click(button('Add a view'));
+    await userEvent.click(button('Back'));
+    const back = [...THREE, view('i006', 'back', { batchId: 'b003', status: 'refused', url: null, error: { kind: 'refused', message: 'content_policy_violation: violence' } })];
+    land(draftOf(back, IN, [{}, { id: 'b003', state: 'failed' }]));
+    await waitFor(() => expect(slot(/^back view/i), 'nothing filled it: it stays, and says why').toHaveAccessibleName('Back view, refused'));
+    const drawn = [...back, view('i007', 'back', { batchId: 'b004' })];
+    land(draftOf(drawn, [...IN, 'i007'], [{}, { id: 'b003', state: 'failed' }, { id: 'b004' }]));
+    await waitFor(() => expect(slot(/^back view/i)).toHaveAccessibleName('Back view, done, take 1 of 1'));
+    land(draftOf(drawn, IN, [{}, { id: 'b003', state: 'failed' }, { id: 'b004' }]));
+    await waitFor(() => expect(screen.queryByRole('button', { name: /^back view/i })).not.toBeInTheDocument());
+    expect(screen.queryByRole('button', { name: /^generate/i }), 'and is not for sale').not.toBeInTheDocument();
   });
 
   it('the front is changed on the Look step, and has nothing to buy or remove', async () => {
@@ -325,7 +382,7 @@ describe('Views — the set', () => {
     await focusedOnStep('look');
   });
 
-  it.each(['{"added":[{"view":"front"},{"view":"custom"},{"view":"nope"},null],"settled":{"profile":7,"x":{}}}', 'not json', '[]', '"x"'])(
+  it.each(['[{"view":"front"},{"view":"custom"},{"view":"nope"},null]', 'not json', '{"added":[{"view":"back"}]}', '"x"'])(
     'damaged notes are no notes: %s', async (stored) => {
       localStorage.setItem(`kva-cast-slots:${D}`, stored);
       await openViews(draftOf(THREE, IN));
@@ -333,95 +390,98 @@ describe('Views — the set', () => {
     });
 });
 
-// ── Finished views join by themselves ───────────────────────────────────────────────────────────
+// ── The set is the draft's ──────────────────────────────────────────────────────────────────────
 
-describe('Views — a finished view joins the set', () => {
-  const running = (done: number) => draftOf(THREE.map((i, k) => (k < done ? i : { ...i, ...drawing })), [], [{ state: 'running' }]);
+describe('Views — the set the draft comes with', () => {
+  const running = (done: number, views: string[]) => draftOf(THREE.map((i, k) => (k < done ? i : { ...i, ...drawing })), views, [{ state: 'running' }]);
+  const put = (seen: ReturnType<typeof recordRequests>) => requestsTo(seen, 'PUT', `${DRAFT}/selection`).map((r) => r.json as CastSelectionBody);
 
-  it('the first take of a slot is chosen through exactly one PUT', async () => {
+  it('a view that arrives is in it already: it is shown, and this page writes nothing', async () => {
     const seen = recordRequests();
-    const { land, state, tell } = await openViews(running(0));
-    await sleep(200);
-    expect(puts(seen)).toEqual([]);
-    land(running(1));
-    await waitFor(() => expect(puts(seen)).toEqual([['i003']]));
+    const { land } = await openViews(running(0, []));
+    land(running(1, ['i003']));
     expect(await screen.findByRole('button', { name: 'Three-quarter view, done, take 1 of 1' })).toBeInTheDocument();
-    for (let n = 0; n < 3; n += 1) { tell(); await sleep(200); }
-    expect(puts(seen), 'not once per read').toHaveLength(1);
-    land({ ...running(3), selection: state.draft.selection });
-    await waitFor(() => expect(puts(seen)).toEqual([['i003'], IN]));
-    expect(ordersIn(seen)).toEqual([]);
+    land(draftOf(THREE, IN));
+    expect(await screen.findByText('4 of 7')).toBeInTheDocument();
+    await sleep(300);
+    expect(changesIn(seen)).toEqual([]);
+  });
+
+  it('opened where nothing is known of it: the older take that was chosen stays, what was taken out stays out — and nothing is written', async () => {
+    const seen = recordRequests();
+    const { tell } = await openViews(draftOf([...THREE, view('i006', 'three-quarter')], ['i003', 'i005']));
+    expect(slot(/^three-quarter/i)).toHaveAccessibleName('Three-quarter view, done, take 1 of 2');
+    expect(slot(/^profile/i)).toHaveAccessibleName('Profile view, empty, 1 take kept, not in the set');
+    tell();
+    await sleep(400);
+    expect(changesIn(seen)).toEqual([]);
+  });
+
+  it('a look chosen in another tab while a take is being changed here: the new look stays, and the take is changed', async () => {
+    const seen = recordRequests();
+    const { state } = await openViews(draftOf([...THREE, view('i006', 'three-quarter')], ['i006', 'i004', 'i005']));
+    await userEvent.click(slot(/^three-quarter/i));
+    state.draft = { ...state.draft, selection: { ...state.draft.selection, hero: OLD } }; // and nobody has told this page yet
+    await userEvent.click(button('Previous take'));
+    await waitFor(() => expect(state.draft.selection).toMatchObject({ hero: OLD, views: IN }));
+    expect(put(seen)).toEqual([
+      { hero: HERO, views: IN, expect: { hero: HERO, views: ['i006', 'i004', 'i005'] } },
+      { hero: OLD, views: IN, expect: { hero: OLD, views: ['i006', 'i004', 'i005'] } },
+    ]);
+    await waitFor(() => expect(screen.getAllByText('From an earlier look'), 'the page shows the draft as it is').toHaveLength(3));
+    expect(screen.queryByText(textWith("Couldn't change the set"))).not.toBeInTheDocument();
+  });
+
+  it('a view that arrived the moment before is not dropped by a change worked out without it', async () => {
+    const { state } = await openViews(running(1, ['i003']));
+    await userEvent.click(slot(/^three-quarter/i));
+    state.draft = running(2, ['i003', 'i004']);
+    await userEvent.click(button('Remove from set'));
+    await waitFor(() => expect(state.draft.selection.views).toEqual(['i004']));
+    expect(await screen.findByRole('button', { name: 'Profile view, done, take 1 of 1' })).toBeInTheDocument();
+  });
+
+  it('a change somebody else has made already is not made again', async () => {
+    const seen = recordRequests();
+    const { state } = await openViews(draftOf(THREE, IN));
+    await userEvent.click(slot(/^profile/i));
+    state.draft = draftOf(THREE, ['i003', 'i005']);
+    await userEvent.click(button('Remove from set'));
+    await waitFor(() => expect(slot(/^profile/i)).toHaveAccessibleName('Profile view, empty, 1 take kept, not in the set'));
+    expect(puts(seen)).toHaveLength(1);
+    expect(screen.queryByText(textWith("Couldn't change the set"))).not.toBeInTheDocument();
+  });
+
+  it('a set that moves every time is given up after three tries, and that is said', async () => {
+    const seen = recordRequests();
+    const { state } = await openViews(draftOf(THREE, IN));
+    server.use(http.put('/api/cast/drafts/:id/selection', () => {
+      state.draft = draftOf(THREE, state.draft.selection.views.length > 2 ? ['i003', 'i004'] : IN);
+      return refusal(409, SET_MOVED, 'reload it');
+    }));
+    await userEvent.click(slot(/^profile/i));
+    await userEvent.click(button('Remove from set'));
+    expect(await screen.findByText(textWith(`Couldn't change the set — ${SET_MOVED} — reload it`))).toBeInTheDocument();
+    await sleep(300);
+    expect(puts(seen)).toHaveLength(3);
   });
 
   it('views that land while another look is being chosen do not bring the old look back', async () => {
     const seen = recordRequests();
-    const { land, state } = await openViews(running(0), 'look');
+    const { state, land } = await openViews(running(0, []), 'look');
     const { open, opened } = gate();
-    server.use(http.put('/api/cast/drafts/:id/selection', async ({ request }) => {
-      const body = (await request.json()) as CastDraft['selection'];
-      await opened;
-      state.draft = { ...state.draft, selection: body };
-      return HttpResponse.json({ draft: state.draft });
-    }));
-    land(running(3)); // the set is being written …
-    await waitFor(() => expect(puts(seen)).toHaveLength(1));
+    server.use(http.put('/api/cast/drafts/:id/selection', async () => { await opened; server.use(selectionRoute(state)); return refusal(409, SET_MOVED); }));
     await userEvent.click(within(screen.getByRole('radiogroup', { name: 'Looks' })).getByRole('radio', { name: /^Look 1,/ }));
-    await userEvent.click(railButton(/use this look/i)); // … when the person takes another look
-    await sleep(100);
-    expect(puts(seen), 'one write at a time').toHaveLength(1);
+    await userEvent.click(railButton(/use this look/i));
+    await waitFor(() => expect(puts(seen)).toHaveLength(1));
+    land(draftOf(THREE, IN)); // they join the set, which is another one now than this page sent back
     open();
     await focusedOnStep('views');
-    await sleep(300);
-    expect(requestsTo(seen, 'PUT', `${DRAFT}/selection`).map((r) => r.json)).toEqual([
-      { hero: HERO, views: IN, descriptions: {} }, { hero: OLD, views: IN, descriptions: {} },
+    expect(put(seen)).toEqual([
+      { hero: OLD, views: [], expect: { hero: HERO, views: [] } },
+      { hero: OLD, views: IN, expect: { hero: HERO, views: IN } },
     ]);
-    expect(screen.getAllByText('From an earlier look')).toHaveLength(3);
-  });
-
-  it('what was taken out in another tab is not put back by this one', async () => {
-    const seen = recordRequests();
-    const { land } = await openViews(draftOf(THREE, IN));
-    localStorage.setItem(`kva-cast-slots:${D}`, JSON.stringify({ added: [], settled: { profile: { hero: HERO, upTo: 'i004', out: true } } }));
-    land(draftOf(THREE, ['i003', 'i005']));
-    await waitFor(() => expect(screen.getByText('3 of 7')).toBeInTheDocument());
-    await sleep(300);
-    expect(puts(seen)).toEqual([]);
-  });
-
-  it('without an answer it is said — on whatever step — and tried again by itself', async () => {
-    const seen = recordRequests();
-    const served = serve(draftOf(THREE));
-    let broken = true;
-    server.use(http.put('/api/cast/drafts/:id/selection', async ({ request }) => {
-      if (broken) { broken = false; return HttpResponse.json({ error: 'boom', hint: 'see the log' }, { status: 500 }); }
-      served.state.draft = { ...served.state.draft, selection: (await request.json()) as CastDraft['selection'] };
-      return HttpResponse.json({ draft: served.state.draft });
-    }));
-    localStorage.setItem(`kva-cast-step:${D}`, 'profile');
-    renderCreator(PATH);
-    expect(await screen.findByRole('alert')).toHaveTextContent('Finished views are in this draft, but not in the set a save copies yet — boom — see the log');
-    await waitFor(() => expect(puts(seen)).toEqual([IN, IN]), { timeout: 4000 });
-    await waitFor(() => expect(screen.queryByRole('alert')).not.toBeInTheDocument());
-  });
-
-  it('refused, it waits for the person', async () => {
-    const seen = recordRequests();
-    const served = serve(draftOf(THREE));
-    const save = http.put('/api/cast/drafts/:id/selection', async ({ request }) => {
-      served.state.draft = { ...served.state.draft, selection: (await request.json()) as CastDraft['selection'] };
-      return HttpResponse.json({ draft: served.state.draft });
-    });
-    server.use(http.put('/api/cast/drafts/:id/selection', () => refusal(409, 'another command is using this draft', 'wait for it')));
-    localStorage.setItem(`kva-cast-step:${D}`, 'views');
-    renderCreator(PATH);
-    expect(await screen.findByRole('alert')).toHaveTextContent('another command is using this draft');
-    expect(screen.queryByRole('button', { name: /^generate/i }), 'a view that is there is not offered for money').not.toBeInTheDocument();
-    await sleep(2500);
-    expect(puts(seen)).toHaveLength(1);
-    server.use(save);
-    await userEvent.click(button('Try again'));
-    await waitFor(() => expect(screen.queryByRole('alert')).not.toBeInTheDocument());
-    expect(puts(seen)).toEqual([IN, IN]);
+    expect(await screen.findAllByText('From an earlier look')).toHaveLength(3);
   });
 
   it('a saved draft keeps its set as it was saved, and takes no order', async () => {
@@ -464,6 +524,14 @@ describe('Views — under way', () => {
     expect(screen.getByRole('group', { name: 'Drawing the views' })).toHaveFocus();
   });
 
+  it('one that is running names every view it was asked for, though one of them will not come and has no slot', async () => {
+    const refused = view('i003', 'back', { status: 'refused', url: null, error: { kind: 'refused', message: 'content_policy_violation: violence' } });
+    await openViews(draftOf([refused, view('i004', 'expression', drawing)], [], [{ state: 'running' }]));
+    expect(screen.queryByRole('button', { name: /^back view/i })).not.toBeInTheDocument();
+    expect(screen.getByText(textWith('2 views · expression, back'))).toBeInTheDocument();
+    expect(button('Cancel drawing expression, back')).toBeInTheDocument();
+  });
+
   it('one that cannot end says why, once, on every step: nothing can be saved or discarded under it', async () => {
     const stuck = "The image job ended, but its journal cannot be read. Check the draft folder's permissions.";
     await openViews(draftOf(THREE.map((i) => ({ ...i, ...drawing })), [], [{ state: 'running', error: stuck }], { lastError: stuck }));
@@ -474,7 +542,7 @@ describe('Views — under way', () => {
     }
   });
 
-  it('Check again asks once, for its own batch, and orders nothing; what it brings joins the set', async () => {
+  it('Check again asks once, for its own batch, and orders nothing; what it brings is in the set', async () => {
     const seen = recordRequests();
     const lost = view('i003', 'three-quarter', { status: 'abandoned', url: null, error: { kind: 'transient', message: 'timed out' } });
     const others = THREE.slice(1);
@@ -489,9 +557,9 @@ describe('Views — under way', () => {
     pressTwice(button('Check again'));
     expect(await screen.findByRole('button', { name: 'Checking…' })).toBeDisabled();
     await sleep(200);
-    land(draftOf([THREE[0]!, ...others], ['i004', 'i005'], [{ state: 'done' }, check('done')]));
-    await waitFor(() => expect(puts(seen)).toEqual([IN]));
-    expect(changesIn(seen).map((r) => [r.method, r.path])).toEqual([['POST', `${DRAFT}/batches/b002/retrieve`], ['PUT', `${DRAFT}/selection`]]);
+    land(draftOf([THREE[0]!, ...others], IN, [{ state: 'done' }, check('done')]));
+    expect(await screen.findByRole('button', { name: 'Three-quarter view, done, take 1 of 1' })).toBeInTheDocument();
+    expect(changesIn(seen).map((r) => [r.method, r.path])).toEqual([['POST', `${DRAFT}/batches/b002/retrieve`]]);
   });
 
   it('is announced like the looks are', async () => {

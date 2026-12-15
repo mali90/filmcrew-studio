@@ -5,6 +5,7 @@
 // SPEC (A3-8, ux-spec §6 "Toasts", tech-design A.2 "UI plumbing"):
 //   · cast-status invalidates ['cast-drafts'] and ['cast-draft', <id>], job-status the draft alone (its
 //     own change is announced as cast-status); the exact keys are in useGlobalEvents.test.tsx
+//   · a draft saved elsewhere goes from "In progress" into the cast, on a Cast page that is open
 //   · a finished batch or profile draft away from its page: "Bea's looks are ready." / "Bea's views are
 //     ready." / "Bea's profile draft is ready." with an 'Open' action to /cast/drafts/<id>
 //   · on the draft's own page: no toast · a queued or running job: no toast
@@ -13,13 +14,15 @@
 import { act, render, screen, waitFor } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
-import { describe, expect, it, vi } from 'vitest';
+import { describe, expect, it, onTestFinished, vi } from 'vitest';
 import { MemoryRouter, useLocation } from 'react-router-dom';
 import type { CastDraftEvent, GlobalEvent } from '../../../shared/api-types';
 import App from '../App';
 import { recordRequests, requestsTo } from '../test/cast';
 import { MockEventSource } from '../test/mock-event-source';
-import { CAST_DRAFT_ID as D } from '../test/fixtures';
+import { CAST_DRAFT_ID as D, makeCastDraftRow, makeCastProfile } from '../test/fixtures';
+import { http, HttpResponse, server } from '../test/msw';
+import { installStorage } from '../test/storage';
 import { textWith } from '../test/text';
 
 function Where() {
@@ -54,6 +57,22 @@ describe('useGlobalEvents — cast creator drafts and jobs', () => {
     });
   });
 
+  it('a draft that is saved in another tab moves from "In progress" into the cast, and is missing from neither', async () => {
+    const state = { saved: false };
+    server.use(
+      http.get('/api/cast/drafts', () => HttpResponse.json({ drafts: [makeCastDraftRow({ status: state.saved ? 'committed' : 'open' })] })),
+      http.get('/api/cast/characters', () => HttpResponse.json({
+        characters: state.saved ? [{ slug: 'bea', name: 'Bea', description: '', refs: [], voice: null }] : [], unassigned: { references: [], voices: [] },
+      })),
+    );
+    const { emit } = await openApp('/cast');
+    expect(await screen.findByRole('link', { name: 'Continue Bea (draft)' })).toBeInTheDocument();
+    state.saved = true;
+    emit({ type: 'cast-status', draftId: D, status: 'committed', active: 0, updatedAt: '2026-12-12T10:05:00.000Z' });
+    await waitFor(() => expect(screen.queryByRole('link', { name: 'Continue Bea (draft)' })).not.toBeInTheDocument());
+    await waitFor(() => expect(document.querySelector('a[href="/cast/bea"]')).toBeInTheDocument());
+  });
+
   for (const [kind, said] of [
     ['cast-looks', "Bea's looks are ready."],
     ['cast-views', "Bea's views are ready."],
@@ -84,6 +103,19 @@ describe('useGlobalEvents — cast creator drafts and jobs', () => {
     own({ type: 'batch', draftId: D, batchId: 'b001', state: 'done' });
     await new Promise((r) => setTimeout(r, 500));
     expect(requestsTo(seen, 'GET', `/api/cast/drafts/${D}`)).toHaveLength(1);
+  });
+
+  it('while the draft\'s own stream is down, a profile saved in another tab is read again all the same', async () => {
+    onTestFinished(installStorage({ [`kva-cast-step:${D}`]: 'profile' }));
+    MockEventSource.autoOpen = false;
+    const own = { text: 'Mine.' };
+    server.use(http.get('/api/cast/drafts/:id/profile', () => HttpResponse.json(makeCastProfile({ state: 'edited', source: 'profile/edited.md', file: 'profile/edited.md', ...own }))));
+    const { emit } = await openApp(`/cast/drafts/${D}`);
+    const box = await screen.findByRole('textbox', { name: 'Profile text' });
+    await waitFor(() => expect(box).toHaveValue('Mine.'));
+    own.text = 'Mine, and more.';
+    emit({ type: 'cast-status', draftId: D, status: 'open', active: 0, updatedAt: '2026-12-12T10:05:00.000Z' });
+    await waitFor(() => expect(box).toHaveValue('Mine, and more.'));
   });
 
   it('on the draft\'s own page the page narrates it, not a toast', async () => {

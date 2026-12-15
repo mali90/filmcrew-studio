@@ -1,12 +1,13 @@
 // Step 3 — the reference views, each drawn from the chosen look and from nothing else (ux-spec §3.3). Two
 // buttons here spend, each with its total on it: the one that fills every open slot, and the picked slot's
 // own redraw. Which take is in the set, what is taken out and what is added are free, and saved at once
-// (useViewSet, which also puts a finished view into the set, whatever step is open).
+// (useViewSet). A finished view is in the set by the time this page hears of it: the server sees to that.
 import { useId, useState } from 'react';
 import { useQuery } from '@tanstack/react-query';
 import { ChevronLeft, ChevronRight } from 'lucide-react';
 import clsx from 'clsx';
 import type { CastBatch, CastDraft, CastViewId } from '../../../../../shared/api-types';
+import { VIEWS } from '../../../../../shared/cast-styles';
 import { api } from '../../../api/client';
 import { MAX_REFS } from '../../../lib/cast-limits';
 import { buildSlots, openForBatch, takeWord, type Slot } from '../../../lib/cast-slots';
@@ -34,7 +35,7 @@ export function ViewsStep({ draft, brief, go, autosave, set }: StepProps) {
   if (!draft || !autosave || !set || !hero) return null; // the step is locked without a chosen look
 
   const isOpen = draft.status === 'open';
-  const slots = buildSlots(draft, set.notes, modelsQ.data?.custom);
+  const slots = buildSlots(draft, set.added, modelsQ.data?.custom);
   const slot = slots.find((s) => s.view === picked);
   const open = openForBatch(slots);
   const views = plural(open.length, 'view');
@@ -101,7 +102,7 @@ function UnderWay({ batch, draft, actions }: { batch: CastBatch; draft: CastDraf
   const queued = batch.state === 'queued';
   const problem = actions.problemWith(batch.id);
   // the batches of views are not numbered on this page, so a second one is told by what it draws
-  const drawn = buildSlots(draft).filter((s) => draft.images.some((i) => i.batchId === batch.id && i.view === s.view)).map((s) => s.label.toLowerCase());
+  const drawn = VIEWS.filter((v) => draft.images.some((i) => i.batchId === batch.id && i.view === v.id)).map((v) => v.label.toLowerCase());
   return (
     <div className={clsx(CARD, 'space-y-1.5')}>
       <div className="flex flex-wrap items-center gap-x-3 gap-y-1">
@@ -126,8 +127,8 @@ function PickedSlot({ slot, set, order, onChangeLook }: {
   onChangeLook: () => void;
 }) {
   const id = useId();
-  const { view, label, locked, takes, chosen, extra, coming, state, request } = slot;
-  const at = takes.findIndex((i) => i.id === chosen);
+  const { view, label, locked, takes, chosen, coming, request, removable } = slot;
+  const at = takes.findIndex((i) => i.id === chosen?.id);
   const step = (by: -1 | 1, name: string, Icon: typeof ChevronLeft) => {
     const there = !!takes[at + by];
     return (
@@ -146,9 +147,7 @@ function PickedSlot({ slot, set, order, onChangeLook }: {
           <div className="ml-auto flex items-center gap-2">
             {locked && <Button variant="ghost" size="sm" onClick={onChangeLook}>Change look</Button>}
             {!locked && !chosen && takes.length > 0 && <Button variant="ghost" size="sm" onClick={() => set.keep(view)}>Put it in the set</Button>}
-            {!locked && (chosen || (extra && !coming && state !== 'queued' && state !== 'drawing')) && (
-              <Button variant="destructive" size="sm" onClick={() => set.remove(view)}>Remove from set</Button>
-            )}
+            {removable && <Button variant="destructive" size="sm" onClick={() => set.remove(view)}>Remove from set</Button>}
           </div>
         )}
       </div>
@@ -161,7 +160,7 @@ function PickedSlot({ slot, set, order, onChangeLook }: {
           shapes={[slot.shape]}
           noun="view"
           label={takes.length || slot.troubles.length ? 'Redraw' : 'Generate this view'}
-          variant="ghost"
+          variant="secondary"
           size="sm"
           onPlaced={({ batch }) => order.onPlaced(batch.id)}
         />

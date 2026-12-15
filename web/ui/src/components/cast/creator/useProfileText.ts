@@ -56,6 +56,9 @@ interface Work {
   typed: string | null;
   /** No PUT has confirmed it. */
   unsent: boolean;
+  /** Nobody has answered for the last PUT: it is under way, or its answer was lost. The draft may hold that text
+   *  by now, whatever this page has read: typing the old one back does not bring it back. */
+  unanswered: boolean;
   sending: boolean;
   failures: number;
   refusal: ApiClientError | null;
@@ -80,7 +83,7 @@ export function useProfileText(draft: CastDraft, open: boolean): ProfileText {
     placeholderData: keepPreviousData,
     retry: (failures, e) => !isRefusal(e) && failures < 1,
   });
-  const [work, setWork] = useState<Work>({ typed: null, unsent: false, sending: false, failures: 0, refusal: null, savedAt: 0 });
+  const [work, setWork] = useState<Work>({ typed: null, unsent: false, unanswered: false, sending: false, failures: 0, refusal: null, savedAt: 0 });
   const [previous, setPrevious] = useState(() => readPreviousProfile(id));
   // The timers and answers below outlive the render that started them, so they read the latest from here.
   const now = useRef({ work, q });
@@ -95,12 +98,20 @@ export function useProfileText(draft: CastDraft, open: boolean): ProfileText {
   const shownOf = ({ work: w, q: read }: typeof now.current) => (
     w.typed !== null && (w.unsent || !isReadSince({ work: w, q: read }) || isHeld(w.typed, read.data)) ? w.typed : textOf(read.data));
 
+  /** Typed, and typed back to what the draft holds: there is nothing to save. Left as unsaved, it would go out
+   *  over a text that another tab saves meanwhile. */
+  const isTakenBack = (typed: string) => {
+    const { work: w, q: read } = now.current;
+    return !w.unanswered && !!read.data && isReadSince(now.current) && isHeld(typed, read.data);
+  };
+
   const put = async (markdown: string) => {
-    update({ sending: true, refusal: null });
+    const { unanswered } = now.current.work;
+    update({ sending: true, refusal: null, unanswered: true });
     try {
       const saved = await api.saveCastProfile(id, markdown);
       const { typed, unsent } = now.current.work;
-      update({ sending: false, failures: 0, unsent: unsent && typed !== markdown, savedAt: Date.now() });
+      update({ sending: false, failures: 0, unsent: unsent && typed !== markdown, unanswered: false, savedAt: Date.now() });
       qc.setQueryData(['cast-draft', id], saved);
       void qc.invalidateQueries({ queryKey: ['cast-draft-profile', id] });
       void qc.invalidateQueries({ queryKey: ['cast-drafts'] });
@@ -108,7 +119,7 @@ export function useProfileText(draft: CastDraft, open: boolean): ProfileText {
       if (timer.current === undefined) void send();
     } catch (e) {
       if (isRefusal(e)) {
-        update({ sending: false, refusal: e });
+        update({ sending: false, refusal: e, unanswered }); // it answers for itself, not for one that was lost before it
         void qc.invalidateQueries({ queryKey: ['cast-draft', id] }); // a draft is being written, perhaps, or it is closed
       } else {
         const failures = now.current.work.failures + 1;
@@ -123,8 +134,8 @@ export function useProfileText(draft: CastDraft, open: boolean): ProfileText {
     const { typed, unsent, sending } = now.current.work;
     if (sending) return out.current!; // what is being sent goes on to the rest by itself
     if (!unsent || typed === null || typed.length > PROFILE_EDIT_MAX) return Promise.resolve();
-    if (now.current.q.data && isReadSince(now.current) && isHeld(typed, now.current.q.data)) { // typed, and taken back
-      update({ unsent: false });
+    if (isTakenBack(typed)) {
+      update({ unsent: false, refusal: null });
       return Promise.resolve();
     }
     out.current = put(typed);
@@ -139,7 +150,7 @@ export function useProfileText(draft: CastDraft, open: boolean): ProfileText {
   }, []);
 
   const edit = (typed: string) => {
-    update({ typed, unsent: true, refusal: null, failures: 0 });
+    update({ typed, unsent: !isTakenBack(typed), refusal: null, failures: 0 });
     clearTimeout(timer.current);
     timer.current = setTimeout(() => void send(), REST_MS);
   };
@@ -157,7 +168,7 @@ export function useProfileText(draft: CastDraft, open: boolean): ProfileText {
     clearTimeout(timer.current);
     timer.current = undefined;
     keep(typed);
-    update({ typed: null, unsent: false, refusal: null, failures: 0 });
+    update({ typed: null, unsent: false, unanswered: false, refusal: null, failures: 0 });
   }, [landed]);
 
   const text = shownOf({ work, q });

@@ -1,22 +1,23 @@
-// The reference set as slots, from the draft alone. Which slots are `open` is money: the one button that
-// fills the set buys exactly those, so a view that is there, on its way, refused, or perhaps already paid for
-// must never be among them. Which views join the set is money too: only what is in the set is saved.
+// The reference set as slots, from the draft and the slots the person added. Which slots are `open` is money: the
+// one button that fills the set buys exactly those, so a view that is there, on its way, refused, or perhaps
+// already paid for must never be among them.
 //
-// SPEC (A3-6, ux-spec §3.3, §3.7):
+// SPEC (A3-6, ux-spec §3.3, §3.7; the set is the server's, A3 findings 4 and 5):
 //   · the send order: Front (the chosen look, locked), Three-quarter, Profile, Full body, then the extras
 //   · a slot is stale when what it shows was drawn from another look than the chosen one
 //   · seven slots at most, the face among them
 //   · openForBatch: empty, failed and stale slots — nothing else
-//   · a custom slot carries its text, from the person's note or from the prompt it was drawn with
-//   · joinedSet: the newest view from the chosen look takes its slot, in send order; never one the person has
-//     decided about, never one from an earlier look
+//   · a custom slot carries its text, from the person's wish or from the prompt it was drawn with
+//   · only what is in the set fills a slot: with takes that are not, it is empty, and says that they are there
+//   · an extra view has a slot while it is in the set, was added here, is on its way, or can still be fetched
+//   · setForLook: another look brings the views back that were drawn from it, each in the place it has in the set
 import { describe, expect, it } from 'vitest';
-import type { CastBatch, CastDraft, CastImage, CastViewId } from '../../../shared/api-types';
+import type { CastBatch, CastDraft, CastImage, CastViewId, CastViewRequest } from '../../../shared/api-types';
 import { STYLE_PRESETS } from '../../../shared/cast-styles';
 // The engine's own prompt: the words of a custom view are read back out of what it really asks for.
 import { viewPrompt } from '../../../../src/lib/cast-prompts.js';
 import { makeCastBatch, makeCastDraft, makeCastImage } from '../test/fixtures';
-import { buildSlots, joinedSet, NO_NOTES, openForBatch, setWith, settle, slotLabel, takeWord, type Slot, type SlotNotes } from './cast-slots';
+import { buildSlots, openForBatch, setForLook, setWith, slotLabel, takeWord, type Slot } from './cast-slots';
 
 const HERO = 'i002';
 const OLD = 'i001';
@@ -34,7 +35,7 @@ const custom = (id: string, text: string, over: Partial<CastImage> = {}) => view
   prompt: (viewPrompt as (o: object) => string)({ brief: { description: 'A baker. Look: not a label', look: 'grey bun' }, style: STYLE_PRESETS[0]!.id, view: 'custom', text }), ...over,
 });
 const slotOf = (slots: Slot[], v: CastViewId) => slots.find((s) => s.view === v)!;
-const openViews = (draft: CastDraft, notes: SlotNotes = NO_NOTES) => openForBatch(buildSlots(draft, notes)).map((s) => s.view);
+const openViews = (draft: CastDraft, added: CastViewRequest[] = []) => openForBatch(buildSlots(draft, added)).map((s) => s.view);
 const lost = { status: 'abandoned' as const, url: null, error: { kind: 'transient', message: 'timed out' } };
 const refused = { status: 'refused' as const, url: null, error: { kind: 'refused', message: 'content_policy_violation: violence' } };
 const failed = { status: 'failed' as const, url: null, provenance: unsent, error: { kind: 'validation', message: 'bad size' } };
@@ -47,27 +48,43 @@ describe('buildSlots', () => {
       ['front', 'square', true, false, 'done'], ['three-quarter', 'square', false, false, 'empty'],
       ['profile', 'square', false, false, 'empty'], ['full-body', 'portrait', false, false, 'empty'],
     ]);
-    expect(slots[0]).toMatchObject({ chosen: HERO, request: null, open: false });
-    expect(slots[0]!.shown!.url).toBe(LOOKS[1]!.url);
+    expect(slots[0]).toMatchObject({ chosen: LOOKS[1], request: null, open: false, removable: false });
   });
 
   it('extras come after them in their own order, from the set and from what the person added', () => {
-    const notes: SlotNotes = { added: [{ view: 'custom', text: 'waving' }, { view: 'back' }], settled: {} };
-    const slots = buildSlots(draftOf([...THREE, view('i006', 'expression')], [...IN, 'i006']), notes);
+    const slots = buildSlots(draftOf([...THREE, view('i006', 'expression')], [...IN, 'i006']), [{ view: 'custom', text: 'waving' }, { view: 'back' }]);
     expect(slots.map((s) => s.view)).toEqual(['front', 'three-quarter', 'profile', 'full-body', 'expression', 'back', 'custom']);
     expect(slots.map((s) => s.extra)).toEqual([false, false, false, false, true, true, true]);
     expect(slotOf(slots, 'back')).toMatchObject({ state: 'empty', shape: 'portrait', open: true });
   });
 
   it('there are never more than seven, the face among them', () => {
-    const everything: SlotNotes = { added: [{ view: 'expression' }, { view: 'back' }, { view: 'custom', text: 'a' }, { view: 'custom', text: 'b' }, { view: 'expression' }], settled: {} };
+    const everything: CastViewRequest[] = [{ view: 'expression' }, { view: 'back' }, { view: 'custom', text: 'a' }, { view: 'custom', text: 'b' }, { view: 'expression' }];
     expect(buildSlots(draftOf(THREE, IN), everything)).toHaveLength(7);
   });
 
-  it('an extra view that was ordered has its slot even if this browser has forgotten that it was added', () => {
-    const slots = buildSlots(draftOf([view('i006', 'back', lost)]));
-    expect(slotOf(slots, 'back')).toMatchObject({ state: 'unknown', open: false });
-    expect(slotOf(slots, 'back').troubles[0]).toMatchObject({ canCheck: true });
+  it.each<[string, Partial<CastImage>, string[], Partial<CastBatch>, boolean]>([
+    ['in the set', {}, ['i006'], {}, true],
+    ['on its way', drawing, [], { state: 'running' }, true],
+    ['accepted, and not heard of since', lost, [], { state: 'failed' }, true],
+    ['there, and taken out of the set', {}, [], {}, false],
+    ['refused', refused, [], { state: 'failed' }, false],
+    ['perhaps made, with nothing to ask about', { ...lost, status: 'failed', error: { kind: 'ambiguous', message: 'reset' } }, [], { state: 'failed' }, false],
+  ])('an extra view that is %s, in a browser that never added it', (_what, over, views, batch, hasSlot) => {
+    const draft = draftOf([view('i006', 'back', over)], views, batch);
+    expect(buildSlots(draft).some((s) => s.view === 'back')).toBe(hasSlot);
+    expect(slotOf(buildSlots(draft, [{ view: 'back' }]), 'back'), 'in one that did, it has a slot in any case').toBeDefined();
+  });
+
+  it('a slot can be emptied when that changes something: what is in the set, and what is only there because it was added', () => {
+    const removable = (draft: CastDraft, v: CastViewId, added: CastViewRequest[] = []) => slotOf(buildSlots(draft, added), v).removable;
+    expect(removable(draftOf(THREE, IN), 'profile')).toBe(true);
+    expect(removable(draftOf(THREE, []), 'profile'), 'one of the four is always there').toBe(false);
+    expect(removable(draftOf(THREE, IN), 'back', [{ view: 'back' }])).toBe(true);
+    expect(removable(draftOf([view('i006', 'back', refused)], [], { state: 'failed' }), 'back', [{ view: 'back' }])).toBe(true);
+    for (const [over, state] of [[drawing, 'running'], [lost, 'failed']] as const) {
+      expect(removable(draftOf([view('i006', 'back', over)], [], { state }), 'back', [{ view: 'back' }]), `${over.status}: it would be there all the same`).toBe(false);
+    }
   });
 
   it('takes are the pictures of that view, oldest first; the chosen one is shown', () => {
@@ -87,13 +104,15 @@ describe('buildSlots', () => {
   });
 
   it('a custom slot carries its text — the note\'s, then the one its picture was drawn with', () => {
-    const noted = slotOf(buildSlots(draftOf([]), { added: [{ view: 'custom', text: 'one hand raised' }], settled: {} }), 'custom');
+    const noted = slotOf(buildSlots(draftOf([]), [{ view: 'custom', text: 'one hand raised' }]), 'custom');
     expect(noted).toMatchObject({ hint: 'one hand raised', request: { view: 'custom', text: 'one hand raised' } });
     for (const text of ['laughing. Head back.', 'Look: at the dough', 'ends with a stop.']) {
       expect(slotOf(buildSlots(draftOf([custom('i006', text)], ['i006'])), 'custom').request, text).toEqual({ view: 'custom', text });
     }
-    const wordless = slotOf(buildSlots(draftOf([view('i006', 'custom', failed)])), 'custom');
-    expect(wordless, 'without its words there is nothing to order').toMatchObject({ request: null, open: false });
+    const wordless = slotOf(buildSlots(draftOf([view('i006', 'custom', { parentId: OLD })], ['i006'])), 'custom');
+    expect(wordless, 'without its words there is nothing to order').toMatchObject({ request: null, open: false, stale: true });
+    const another = slotOf(buildSlots(draftOf([custom('i006', 'asleep', drawing)], [], { state: 'running' }), [{ view: 'custom', text: 'waving' }]), 'custom');
+    expect(another, 'one that is being drawn comes before one that is only wished for').toMatchObject({ state: 'drawing', request: { view: 'custom', text: 'asleep' }, open: false });
   });
 
   it('custom views of other words are not takes of this one', () => {
@@ -119,7 +138,6 @@ describe('openForBatch', () => {
 
   it.each([
     ['there', THREE, IN, {}],
-    ['there, and only waiting to join the set', THREE, [], {}],
     ['queued', THREE.map((i) => ({ ...i, status: 'pending' as const, url: null, provenance: unsent })), [], { state: 'queued' as const }],
     ['being drawn', THREE.map((i) => ({ ...i, ...drawing })), [], { state: 'running' as const }],
     ['refused', THREE.map((i) => ({ ...i, ...refused })), [], { state: 'failed' as const }],
@@ -134,7 +152,7 @@ describe('openForBatch', () => {
     const redrawn = (over: Partial<CastImage>, state: CastBatch['state']) => draftOf(
       [stale, THREE[1]!, THREE[2]!, view('i006', 'three-quarter', { batchId: 'b003', ...over })], IN, {}, [{ id: 'b003', kind: 'views', state }]);
     expect(openViews(redrawn(drawing, 'running'))).toEqual([]);
-    expect(slotOf(buildSlots(redrawn(drawing, 'running')), 'three-quarter')).toMatchObject({ state: 'drawing', stale: true, coming: true, chosen: 'i003' });
+    expect(slotOf(buildSlots(redrawn(drawing, 'running')), 'three-quarter')).toMatchObject({ state: 'drawing', stale: true, coming: true, chosen: { id: 'i003' } });
     expect(openViews(redrawn(failed, 'failed'))).toEqual(['three-quarter']);
     expect(openViews(redrawn(refused, 'failed'))).toEqual([]);
     expect(openViews(redrawn(lost, 'failed'))).toEqual([]);
@@ -148,7 +166,7 @@ describe('openForBatch', () => {
   it('a good take stays good when its redraw comes to nothing — and the slot says what happened', () => {
     const draft = draftOf([...THREE, view('i006', 'three-quarter', { batchId: 'b003', ...refused })], IN, {}, [{ id: 'b003', kind: 'views', state: 'failed' }]);
     const slot = slotOf(buildSlots(draft), 'three-quarter');
-    expect(slot).toMatchObject({ state: 'done', open: false, chosen: 'i003' });
+    expect(slot).toMatchObject({ state: 'done', open: false, chosen: { id: 'i003' } });
     expect(slot.troubles.map((t) => t.words.join(' '))).toEqual(["GPT Image 2.6 Sunburst on fal.ai refused this image — reason: violence. It may still bill — the provider doesn't say."]);
   });
 
@@ -168,54 +186,60 @@ describe('a view that was asked about again', () => {
   });
 });
 
-describe('joinedSet', () => {
-  it('the finished views join in send order, whatever order they came in', () => {
-    const draft = draftOf([view('i003', 'full-body'), view('i004', 'expression'), view('i005', 'three-quarter'), view('i006', 'profile', drawing)], [], { state: 'running' });
-    expect(joinedSet(draft, NO_NOTES)).toEqual(['i005', 'i003', 'i004']);
-    expect(joinedSet(draftOf(THREE, IN), NO_NOTES), 'a set that holds them is left alone').toBeNull();
-    expect(joinedSet({ ...draft, selection: { hero: null, views: [], descriptions: {} } }, NO_NOTES)).toBeNull();
+describe('takes that are not in the set', () => {
+  const two = [...THREE, view('i006', 'three-quarter')];
+
+  it('do not fill their slot: it is empty, says that they are there, and counts for the button', () => {
+    const slot = slotOf(buildSlots(draftOf(two, ['i004', 'i005'])), 'three-quarter');
+    expect(slot).toMatchObject({ state: 'empty', chosen: null, stale: false, open: true, hint: '2 takes kept, not in the set', cost: null });
+    expect(slot.takes.map((i) => i.id)).toEqual(['i003', 'i006']);
+    expect([takeWord(slot), slotLabel(slot)]).toEqual([null, 'Three-quarter view, empty, 2 takes kept, not in the set']);
+    expect(openViews(draftOf(two, ['i004', 'i005']))).toEqual(['three-quarter']);
+    expect(slotOf(buildSlots(draftOf([view('i003', 'profile', { parentId: OLD })])), 'profile').hint, 'one from an earlier look is one, too').toBe('1 take kept, not in the set');
   });
 
-  it('a redraw takes its slot; one from an earlier look takes none', () => {
-    expect(joinedSet(draftOf([...THREE, view('i006', 'profile')], IN), NO_NOTES)).toEqual(['i003', 'i006', 'i005']);
-    expect(joinedSet(draftOf([...THREE, view('i006', 'profile', { parentId: OLD })], IN), NO_NOTES)).toBeNull();
-    expect(joinedSet(draftOf([view('i003', 'profile', { parentId: OLD })]), NO_NOTES)).toBeNull();
+  it('nor does a newer one that was passed over: the older is the one in the set', () => {
+    expect(slotLabel(slotOf(buildSlots(draftOf(two, IN)), 'three-quarter'))).toBe('Three-quarter view, done, take 1 of 2');
   });
 
-  it('back on a look that has its views, they return: nothing needs to be bought again', () => {
-    const draft = draftOf([THREE[0]!, view('i006', 'three-quarter', { parentId: OLD })], ['i006']);
-    const otherLook = settle({ ...draft, selection: { ...draft.selection, hero: OLD } }, NO_NOTES, 'three-quarter', false);
-    expect(joinedSet(draft, NO_NOTES)).toEqual(['i003']);
-    expect(joinedSet(draft, otherLook), 'what was decided for the other look was about the other look').toEqual(['i003']);
+  it.each([['refused', refused], ['perhaps made and billed', lost]])('with a redraw that was %s the slot is empty, says so, and is still not swept into the next order', (_what, over) => {
+    const draft = draftOf([THREE[0]!, view('i006', 'three-quarter', { batchId: 'b003', ...over })], [], {}, [{ id: 'b003', kind: 'views', state: 'failed' }]);
+    const slot = slotOf(buildSlots(draft), 'three-quarter');
+    expect(slot).toMatchObject({ state: 'empty', hint: '1 take kept, not in the set', open: false });
+    expect(slot.troubles).toHaveLength(1);
   });
 
-  it('what the person has decided stands until a newer view arrives', () => {
-    const two = [...THREE, view('i006', 'three-quarter')];
-    const before = draftOf(two, ['i006', 'i004', 'i005']);
-    const first = settle(before, NO_NOTES, 'three-quarter', false); // they went back to take 1
-    expect(joinedSet(draftOf(two, IN), first)).toBeNull();
-    expect(joinedSet(draftOf([...two, view('i007', 'three-quarter')], IN), first)).toEqual(['i007', 'i004', 'i005']);
+  it('while a redraw is on its way, that is what the slot says — be the take in the set or not', () => {
+    const redrawn = (views: string[]) => slotOf(buildSlots(draftOf([THREE[0]!, view('i006', 'three-quarter', { batchId: 'b003', ...drawing })], views, {}, [{ id: 'b003', kind: 'views', state: 'running' }])), 'three-quarter');
+    expect(redrawn([])).toMatchObject({ state: 'drawing', chosen: null, coming: true, open: false });
+    expect(redrawn([]).hint, 'what is kept beside the set is no news now').not.toContain('kept');
+    expect(redrawn(['i003'])).toMatchObject({ state: 'drawing', chosen: { id: 'i003' }, coming: true, open: false });
+  });
+});
 
-    const out = settle(before, NO_NOTES, 'three-quarter', true); // or took it out
-    expect(joinedSet(draftOf(two, ['i004', 'i005']), out)).toBeNull();
-    expect(openViews(draftOf(two, ['i004', 'i005']), out), 'the place is empty again').toEqual(['three-quarter']);
-    expect(joinedSet(draftOf([...two, view('i007', 'three-quarter')], ['i004', 'i005']), out)).toEqual(['i007', 'i004', 'i005']);
+describe('setForLook', () => {
+  it('back on a look that has its views, they are in the set again: the newest of each, where the others were', () => {
+    const images = [THREE[0]!, THREE[1]!, view('i006', 'three-quarter', { parentId: OLD }), view('i007', 'profile', { parentId: OLD }), view('i008', 'three-quarter')];
+    expect(setForLook(draftOf(images, ['i006', 'i007']), HERO)).toEqual(['i008', 'i004']);
+    expect(setForLook(draftOf(images, ['i007', 'i006']), HERO), 'in whatever order they stood').toEqual(['i004', 'i008']);
   });
 
-  it('taken out while its redraw is being drawn: that one was ordered, and still joins', () => {
-    const redraw = { id: 'b003', kind: 'views' as const, state: 'running' as const };
-    const during = draftOf([...THREE, view('i006', 'three-quarter', { batchId: 'b003', ...drawing })], IN, {}, [redraw]);
-    const out = settle(during, NO_NOTES, 'three-quarter', true);
-    const without = { ...during, selection: { ...during.selection, views: ['i004', 'i005'] } };
-    expect(slotOf(buildSlots(without, out), 'three-quarter')).toMatchObject({ state: 'drawing', open: false });
-    expect(joinedSet(draftOf([...THREE, view('i006', 'three-quarter', { batchId: 'b003' })], ['i004', 'i005'], {}, [{ ...redraw, state: 'done' }]), out)).toEqual(['i006', 'i004', 'i005']);
+  it('what it has no finished view of stays, to be redrawn; what is drawn from it already is left as it was chosen', () => {
+    const images = [THREE[0]!, view('i006', 'three-quarter'), view('i007', 'profile', { parentId: OLD }), view('i008', 'profile', drawing), view('i009', 'profile', { url: null })];
+    expect(setForLook(draftOf(images, ['i003', 'i007']), HERO)).toEqual(['i003', 'i007']);
+    expect(setForLook(draftOf(images, ['i007']), HERO), 'and nothing is added that was not in it').toEqual(['i007']);
   });
 
-  it('never fills the set beyond seven images', () => {
-    const six = [...THREE, view('i006', 'expression'), view('i007', 'back'), view('i008', 'custom')];
-    const twice = view('i009', 'profile', { parentId: OLD }); // a second profile in the set, put there by another tool
-    const draft = draftOf([...six.slice(0, 5), twice, six[5]!], ['i003', 'i004', 'i009', 'i005', 'i006', 'i007']);
-    expect(joinedSet(draft, NO_NOTES)).toBeNull();
+  it('a custom view gives way only to one of the same words', () => {
+    const images = [custom('i006', 'waving', { parentId: OLD }), custom('i007', 'asleep')];
+    expect(setForLook(draftOf(images, ['i006']), HERO)).toEqual(['i006']);
+    expect(setForLook(draftOf([...images, custom('i008', 'waving'), custom('i009', 'asleep')], ['i006']), HERO)).toEqual(['i008']);
+  });
+
+  it('never the same image twice, nor the look itself among its views', () => {
+    const images = [THREE[1]!, view('i006', 'profile', { parentId: OLD }), view('i007', 'profile', { parentId: OLD })];
+    expect(setForLook(draftOf(images, ['i006', 'i007', HERO]), HERO)).toEqual(['i004', 'i007']);
+    expect(setForLook(draftOf(images, ['i004', 'i006']), HERO)).toEqual(['i004', 'i006']);
   });
 });
 

@@ -182,7 +182,7 @@ function PickedLook({ tile, batch, terms }: { tile: LookTile; batch: number; ter
         <Button ref={toggle} variant="ghost" size="sm" aria-expanded={changing} aria-controls={`${id}-change`} onClick={() => setChanging((open) => !open)}>Change something</Button>
       </div>
       {/* keyed by the look: what the last order came to, and its Retry, are about the look it was for */}
-      <DraftOrder key={tile.id} terms={terms} body={{ kind: 'more', imageId: tile.id, count: 4 }} label="4 more like this" variant="ghost" size="sm" />
+      <DraftOrder key={tile.id} terms={terms} body={{ kind: 'more', imageId: tile.id, count: 4 }} label="4 more like this" variant="secondary" size="sm" />
       <div ref={change} id={`${id}-change`} hidden={!changing} className="border-t border-line pt-3">
         {changing && <ChangeLook imageId={tile.id} terms={terms} onPlaced={fold} />}
       </div>

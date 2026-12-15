@@ -25,6 +25,13 @@
 // honestly ("nothing was sent", "may have been billed"), never left pending forever. The fold is
 // persisted by the next write section on that draft, or by recover() at startup.
 //
+// THE SET (selection) is the draft's, not a page's: a view that arrives joins it in the fold, once
+// (cast-draft.js joinArrivals), and only the folded draft is ever written, so the image and the set it
+// joined land on disk together — whichever section writes next. Everything else about the set is the
+// person's word (select). A page sends the whole set back, so it says which one it worked from
+// (`expect`): one that moved meanwhile — a view arrived, another tab chose another look — is a 409, never
+// overwritten unseen.
+//
 // PAID BATCHES (enqueueBatch, retrieve). Nothing is bought without an explicit route call, and the
 // order a child executes is built in ONE section (mutex + lock): re-read and fold the draft, answer a
 // repeated clientToken with the batch it already bought, plan (planBatch re-checks every cap), check
@@ -1885,13 +1892,32 @@ export function createCastService({
       });
     },
 
-    /** The hero and views a save will copy (+ one-line descriptions). Free. */
+    /**
+     * PUT …/selection {hero, views, descriptions?, expect?:{hero, views}} — the hero and the views a save
+     * will copy (+ one-line descriptions; left out, they stay as they are). Free. It replaces the whole
+     * set, so `expect` names the one it was worked out from: when the draft holds another hero or other
+     * views (in order) by now, it is a 409 and nothing is written. Without `expect` the set is replaced as
+     * it is.
+     */
     select(id, body) {
       dirOf(id);
-      checkFields(body, { hero: 'string|null!', views: 'array!', descriptions: 'object' }, 'a selection');
+      checkFields(body, { hero: 'string|null!', views: 'array!', descriptions: 'object', expect: 'object' }, 'a selection');
       if (!body.views.every((v) => typeof v === 'string')) throw bad('views must be a list of image ids', 'e.g. ["i004", "i005"]');
+      const { expect } = body;
+      if (expect !== undefined) {
+        checkFields(expect, { hero: 'string|null!', views: 'array!' }, 'expect');
+        if (![...(expect.hero === null ? [] : [expect.hero]), ...expect.views].every((v) => typeof v === 'string' && IMAGE_ID_RE.test(v))) {
+          throw bad('expect must be the hero and the views (image ids, in order) this change was worked out from', 'e.g. {"hero": "i003", "views": ["i004", "i005"]} — nothing was written');
+        }
+      }
       return mutate(id, (draft) => {
         assertOpen(draft, 'changed');
+        // Before the new set is judged: against a draft that moved, its refusals would be about something else.
+        const { hero = null, views = [] } = draft.selection ?? {};
+        if (expect && (hero !== expect.hero || !same(views, expect.views))) {
+          throw conflict('the chosen look or the set of views changed since this page showed it — nothing was changed',
+            `the draft now holds ${hero ? `${[hero, ...views].join(', ')} (the look first)` : 'no chosen look'}: reload it, and make the change again`);
+        }
         return { ...draft, selection: setSelection(draft, { hero: body.hero, views: body.views, descriptions: body.descriptions }) };
       });
     },

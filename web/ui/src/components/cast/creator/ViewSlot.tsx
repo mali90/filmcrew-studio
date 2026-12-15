@@ -46,8 +46,8 @@ export interface ViewSlotProps {
 export function ViewSlot({ slot, selected, onSelect, actions }: ViewSlotProps) {
   const id = useId();
   const kept = useKeptFocus<HTMLLIElement>(slotButton);
-  const { label, shown, state, locked, extra, stale, chosen, troubles, cost } = slot;
-  const picture = shown?.url;
+  const { label, state, locked, extra, stale, chosen, troubles, cost } = slot;
+  const picture = chosen?.url;
   const busy = state === 'queued' || state === 'drawing';
   return (
     <li {...kept} className="flex min-w-0 flex-col gap-1.5">
@@ -77,7 +77,6 @@ export function ViewSlot({ slot, selected, onSelect, actions }: ViewSlotProps) {
         <p className="flex flex-wrap gap-1 empty:hidden">
           {locked && <span className={clsx(PILL_CLASS, 'bg-[var(--accent-soft)] text-accent')}>Sent as the face</span>}
           {stale && <span className={clsx(PILL_CLASS, 'bg-[var(--status-warn-soft)] text-status-warn')}>From an earlier look</span>}
-          {shown && !chosen && !locked && <span className={clsx(PILL_CLASS, 'bg-surface-2 text-ink-muted')}>Not in the set</span>}
           {extra && <span className={clsx(PILL_CLASS, 'bg-surface-2 text-ink-muted')}>Beyond Kling's four</span>}
         </p>
       </div>

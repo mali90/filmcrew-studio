@@ -106,6 +106,7 @@ export function GenerateLooks({ label, onPlaced, className, footer, ...props }: 
             {...maker}
             label={label(count)}
             blocked={blocked ?? unavailable}
+            identity={JSON.stringify([brief, model, count, shown])}
             costUsd={shown.usd}
             costUnknown={shown.unknown}
             ordering={first.ordering}

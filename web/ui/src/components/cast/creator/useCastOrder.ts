@@ -19,7 +19,8 @@ import { hasLanded, holdOrders, isHeld, isRefusal, isUnpriced, sendOrder, unansw
 
 /** What the last order had to tell the person. `kind` picks the copy; `message` is the server's words. */
 export interface CastOrderNotice {
-  /** 409: the plan changed since the price was shown — nothing was bought; the new price is loading. */
+  /** 409: the plan changed since the price was shown — nothing was bought; the new price is loading. (The same
+   *  behind the first-paid question, where nothing was even sent: PaidOrder.) */
   kind: 'price-changed'
     /** Any other 4xx: refused, nothing was bought. */
     | 'rejected'

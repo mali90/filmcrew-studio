@@ -10,6 +10,8 @@
 //   · what the LLM is told is on the draft first: the name, and the words typed into the text
 //   · the text is saved as PUT {markdown}, once the typing rests (or the person moves on). A refusal is said
 //     and not repeated. Nothing typed is lost to a draft that lands: 'Restore your previous text'
+//   · a text saved in another tab is shown here before a key is pressed, and one that was typed back here never
+//     goes over it. Typed back after a save nobody answered for, it is sent: that save may have landed
 //   · on /cast/new the click creates the draft first (free), and the address becomes the draft's
 import { act, fireEvent, screen, waitFor, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
@@ -374,6 +376,63 @@ describe('Profile — the text', () => {
     await sleep(1000);
     expect(changesIn(seen), 'the LLM\'s draft is not made the person\'s own by that').toEqual([]);
     await waitFor(() => expect(rail()).toHaveTextContent('Draft saved'));
+  });
+
+  /** Another tab saves the text: its draft is announced as changed (a `profile` event would be an LLM's draft). */
+  const savedElsewhere = ({ put, state }: ReturnType<typeof serve>, markdown: string) => {
+    put(markdown);
+    act(() => { MockEventSource.emit(`${DRAFT}/events`, { type: 'draft', draftId: D, status: 'open', active: 0, updatedAt: state.draft.updatedAt }); });
+  };
+
+  it('a text saved in another tab is shown here, and the next words are typed into that one', async () => {
+    const seen = recordRequests();
+    const served = serve({}, { edited: '# Bea\n\nMine.' });
+    await openProfile();
+    await shows('# Bea\n\nMine.');
+    const before = reads(seen);
+    savedElsewhere(served, '# Bea\n\nMine, and more.');
+    await shows('# Bea\n\nMine, and more.');
+    expect(reads(seen) - before, 'one change, one read').toBe(1);
+    fireEvent.change(box(), { target: { value: `${box().value} She hums.` } });
+    await waitFor(() => expect(saves(seen)).toEqual(['# Bea\n\nMine, and more. She hums.']), { timeout: 3000 });
+  });
+
+  it('typed and taken back, it does not go over a text saved elsewhere the moment after', async () => {
+    const seen = recordRequests();
+    const served = serve({}, { edited: '# Bea\n\nMine.' });
+    await openProfile();
+    await shows('# Bea\n\nMine.');
+    fireEvent.change(box(), { target: { value: 'x' } });
+    fireEvent.change(box(), { target: { value: '# Bea\n\nMine.' } });
+    savedElsewhere(served, '# Bea\n\nMine, and more.');
+    await shows('# Bea\n\nMine, and more.');
+    await sleep(1000);
+    expect(saves(seen)).toEqual([]);
+    expect(served.state.edited).toBe('# Bea\n\nMine, and more.');
+  });
+
+  it.each(['', ' — also when the first try of that is refused'])('taken back after a save nobody answered for, it is saved again: that one may have landed%s', async (refused) => {
+    const seen = recordRequests();
+    const { state, put } = serve({}, { edited: '# Bea\n\nMine.' });
+    let calls = 0;
+    server.use(http.put('/api/cast/drafts/:id/profile', async ({ request }) => {
+      const { markdown } = (await request.json()) as { markdown: string };
+      calls += 1;
+      if (refused && calls === 2) return refusal(409, 'another command holds this draft');
+      const answer = put(markdown);
+      return calls === 1 ? HttpResponse.error() : answer; // kept, but the first answer is lost
+    }));
+    await openProfile();
+    await shows('# Bea\n\nMine.');
+    fireEvent.change(box(), { target: { value: 'x' } });
+    await waitFor(() => expect(state.edited).toBe('x'), { timeout: 3000 });
+    expect(await screen.findByText("Couldn't save the profile — retrying.")).toBeInTheDocument();
+    fireEvent.change(box(), { target: { value: '# Bea\n\nMine.' } });
+    if (refused) await userEvent.click(await screen.findByRole('button', { name: 'Save again' }, { timeout: 3000 }));
+    await waitFor(() => expect(saves(seen)).toEqual(['x', ...Array(refused ? 2 : 1).fill('# Bea\n\nMine.')]), { timeout: 3000 });
+    await waitFor(() => expect(rail()).toHaveTextContent('Draft saved'));
+    expect(state.edited).toBe('# Bea\n\nMine.');
+    expect(box().value).toBe('# Bea\n\nMine.');
   });
 
   it('moving on does not wait for the typing to rest', async () => {

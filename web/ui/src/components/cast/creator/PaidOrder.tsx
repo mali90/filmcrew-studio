@@ -1,7 +1,7 @@
 // One paid cast button with everything that has to stand with it: the total inside it, why it waits, what
 // the last click came to, and how the total is made (ux-spec §5). PaidOrder is the look of it; DraftOrder
 // is one for a batch on a draft, priced by the server's own quote (useCastOrder).
-import { useEffect, useId, useRef, type ReactNode } from 'react';
+import { useEffect, useId, useRef, useState, type ReactNode } from 'react';
 import type { CastBatch, CastBatchBody, CastOrderResult, ImageShape } from '../../../../../shared/api-types';
 import { PaidButton } from '../../run/review/PaidButton';
 import type { ButtonProps } from '../../ui/Button';
@@ -28,7 +28,15 @@ interface Shown extends OrderMaker {
 /** The paid button itself: the first-paid question is asked in front of it, and closing that comes back to it. */
 const opener = (root: HTMLElement) => root.querySelector<HTMLElement>('button');
 
-export function PaidOrder({ label, variant = 'primary', size = 'lg', blocked = null, costUsd, costUnknown, ordering, onPaidClick, items, noun = 'look', modelLabel, providerLabel, reportsBilled, children }: Shown & {
+/** The first-paid question was answered, but no longer about what the button was for when it was asked. */
+const MOVED: CastOrderNotice = {
+  kind: 'price-changed', message: 'This order or its price was read again while you were being asked, so nothing was bought. Check the button, then click it again.',
+};
+
+export function PaidOrder({ label, variant = 'primary', size = 'lg', blocked = null, identity, costUsd, costUnknown, ordering, onPaidClick, items, noun = 'look', modelLabel, providerLabel, reportsBilled, children }: Shown & {
+  /** What exactly a click would buy (PaidButton), in one value that stays the same for as long as that does.
+   *  Undefined while there is no price to buy it at. */
+  identity: string | undefined;
   costUsd: number | null;
   costUnknown: boolean;
   ordering: boolean;
@@ -37,6 +45,7 @@ export function PaidOrder({ label, variant = 'primary', size = 'lg', blocked = n
 }) {
   const reasonId = useId();
   const kept = useKeptFocus<HTMLDivElement>(opener);
+  const [moved, setMoved] = useState(false);
   return (
     <div className={size === 'lg' ? 'space-y-3' : 'space-y-1.5'}>
       {/* the focus comes back to the button after an order, so a key that is held down must not press it again */}
@@ -44,19 +53,21 @@ export function PaidOrder({ label, variant = 'primary', size = 'lg', blocked = n
         <PaidButton
           variant={variant}
           size={size}
-          className={variant === 'ghost' ? '-ml-2.5' : undefined} // its words line up with the line under it
+          identity={blocked ? undefined : identity} // a button that went off behind the question sells nothing
+          onMoved={() => setMoved(true)}
           costUsd={costUsd}
           costUnknown={costUnknown}
           loading={ordering}
           disabled={!!blocked}
           title={blocked ?? undefined}
           aria-describedby={blocked ? reasonId : undefined}
-          onPaidClick={onPaidClick}
+          onPaidClick={() => { setMoved(false); onPaidClick(); }}
         >
           {label}
         </PaidButton>
       </div>
       {blocked && <p id={reasonId} className="text-caption text-ink-muted">{blocked}</p>}
+      <OrderNotice notice={moved ? MOVED : null} />
       {children}
       <CostFormula items={items} noun={noun} modelLabel={modelLabel} providerLabel={providerLabel} unknown={costUnknown} reportsBilled={reportsBilled} />
     </div>
@@ -110,6 +121,7 @@ export function DraftOrder({ terms, body, shapes, blocked, landing = null, onPla
       {...shown}
       {...maker}
       blocked={why}
+      identity={order.estimate?.quote}
       costUsd={order.costUsd}
       costUnknown={order.costUnknown}
       ordering={order.ordering}

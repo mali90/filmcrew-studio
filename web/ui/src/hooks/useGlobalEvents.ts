@@ -27,12 +27,18 @@ const clients: QueryClient[] = []; // one entry per useGlobalEvents subscriber
  *  open draft hears of the same change on its own stream, which waits for a burst to end before it reads the
  *  draft again: read here too, one change would be two or three reads. */
 function staleAfter(event: GlobalEvent): QueryKey[] {
-  const page = 'draftId' in event && !isStreamed(event.draftId) ? [['cast-draft', event.draftId]] : [];
+  const id = 'draftId' in event && !isStreamed(event.draftId) ? event.draftId : null;
+  const page = id ? [['cast-draft', id]] : [];
+  const text = id ? [['cast-draft-profile', id]] : []; // its profile's, a read of its own (api/draft-events.ts)
   switch (event.type) {
     case 'run-status': return [['runs']];
-    case 'cast-status': return [['cast-drafts'], ...page]; // its card on the Cast page, its own page
+    case 'cast-status': {
+      // saved, it goes from "In progress" into the cast: with the old roster it would be in neither
+      const roster = event.status === 'committing' || event.status === 'committed' ? [['cast-characters']] : [];
+      return [['cast-drafts'], ...roster, ...page, ...text]; // its card on the Cast page, its own page
+    }
     case 'job-status': // (the draft's own change is announced as cast-status)
-      return page.length && event.kind === 'cast-profile' ? [...page, ['cast-draft-profile', event.draftId]] : page;
+      return event.kind === 'cast-profile' ? [...page, ...text] : page;
     default: return [];
   }
 }

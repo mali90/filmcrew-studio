@@ -9,7 +9,7 @@
 //   · isStreamed(id) while the stream is up, and only then: the global stream leaves the draft to it
 //   · any other event invalidates its keys (draft-events.ts) once, 150 ms after the last of a burst:
 //     5 events → exactly one invalidation of ['cast-draft', id], and none before
-//   · profile → ['cast-draft-profile', id]; draft → ['cast-drafts']
+//   · profile → ['cast-draft-profile', id]; draft → that and ['cast-drafts'] — each once for the whole burst
 //   · the stream closes on unmount (a pending invalidation goes with it) and reopens on an id change
 import { act, render } from '@testing-library/react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
@@ -95,6 +95,19 @@ describe('useDraftEvents', () => {
     act(() => { vi.advanceTimersByTime(150); });
     expect(countOf(['cast-drafts'])).toBe(1);
     expect(countOf(['cast-draft', A])).toBe(2);
+    expect(countOf(['cast-draft-profile', A]), 'it may have been the text that was changed, in another tab').toBe(2);
+  });
+
+  it('a profile draft that ends says so three times: the text is read again once', async () => {
+    const { emit, countOf } = await mount(A);
+    const moved: CastDraftEvent = { type: 'draft', draftId: A, status: 'open', active: 0, updatedAt: '2026-12-12T10:05:00.000Z' };
+    for (const event of [moved, { type: 'profile', draftId: A, state: 'ready' } as const, moved]) {
+      emit(A, event);
+      act(() => { vi.advanceTimersByTime(100); });
+    }
+    expect(countOf(['cast-draft-profile', A])).toBe(0);
+    act(() => { vi.advanceTimersByTime(1000); });
+    expect(['cast-draft-profile', 'cast-draft'].map((key) => countOf([key, A]))).toEqual([1, 1]);
   });
 
   it('an event it cannot read is ignored, not thrown', async () => {

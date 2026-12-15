@@ -1,22 +1,22 @@
-// The set of views a save will copy, kept for the person (ux-spec §3.3). A view they paid for joins it by
-// itself when it arrives — whichever step is open, and after coming back — because nothing else would put it
-// there: the server records the image and leaves the set alone. What they decide stands: a take they chose
-// stays chosen until a newer one arrives, and a view they took out stays out.
+// What the person does about the set of views a save will copy (ux-spec §3.3): another take, one out, one back
+// in. The set is the draft's, and a view they paid for joins it on the server when it arrives, so nothing is
+// written here but what they ask for — each time one free PUT, worked out from the draft when its turn comes
+// (useSelectionWriter).
 //
-// Everything here is free. The decisions live in this browser and are written down BEFORE the draft is
-// changed, so another tab that sees the changed draft already knows why.
-import { useEffect, useMemo, useRef, useState } from 'react';
-import type { CastDraft, CastViewId } from '../../../../../shared/api-types';
-import { buildSlots, joinedSet, NO_NOTES, settle, setWith, type Slot, type SlotNotes } from '../../../lib/cast-slots';
+// One thing is this browser's own: the extra slots they have added, until a view fills them. The draft has no
+// place for a wish.
+import { useEffect, useState } from 'react';
+import type { CastDraft, CastViewId, CastViewRequest } from '../../../../../shared/api-types';
+import { buildSlots, setWith, type Slot } from '../../../lib/cast-slots';
 import { useToast } from '../../ui/Toast';
-import { retryDelay, wordsOf } from './common';
-import { onSlotNotes, readSlotNotes, writeSlotNotes } from './creator-storage';
-import { isRefusal } from './orders';
+import { wordsOf } from './common';
+import { readAddedSlots, writeAddedSlots } from './creator-storage';
 import type { WriteSelection } from './useSelectionWriter';
 
 export interface ViewSet {
-  notes: SlotNotes;
-  /** One more slot. A view that was taken out comes back with the takes it had. */
+  /** The extra slots that were added and have not been filled. */
+  added: CastViewRequest[];
+  /** One more slot — or, when the chosen look has a take of that view already, that take in the set. */
   add: (view: CastViewId, text?: string) => void;
   /** Out of the set. Its images stay in the draft. */
   remove: (view: CastViewId) => void;
@@ -24,54 +24,29 @@ export interface ViewSet {
   step: (view: CastViewId, by: -1 | 1) => void;
   /** A take that waits beside the set goes into it. */
   keep: (view: CastViewId) => void;
-  /** Why finished views are not in the set yet. */
-  problem: string | null;
-  tryAgain: () => void;
 }
+
+const slotOf = (draft: CastDraft, view: CastViewId, added: CastViewRequest[]) => buildSlots(draft, added).find((s) => s.view === view);
+const fromLook = (draft: CastDraft, slot: Slot | undefined) => slot?.takes.filter((i) => i.parentId === draft.selection.hero).at(-1);
 
 export function useViewSet(draft: CastDraft, write: WriteSelection): ViewSet {
   const { id } = draft;
   const { toast } = useToast();
-  const own = useRef(NO_NOTES); // stands in where the browser keeps nothing (private mode)
-  const latest = () => { own.current = readSlotNotes(id) ?? own.current; return own.current; }; // another tab may have written since
-  const [written, setWritten] = useState(0);
-  const again = () => setWritten((n) => n + 1);
-  const note = (next: SlotNotes) => { own.current = next; writeSlotNotes(id, next); again(); };
-  // Read again with every new draft, too: another tab notes why before it changes the draft, and a draft
-  // judged by older notes would look like one that still has a view to take in.
-  const notes = useMemo(latest, [id, draft, written]);
-  useEffect(() => onSlotNotes(id, again), [id]);
+  const [added, setAdded] = useState(() => readAddedSlots(id) ?? []);
+  const latest = () => readAddedSlots(id) ?? added; // another tab may have added some; a browser that keeps nothing has these
+  const note = (next: CastViewRequest[]) => { writeAddedSlots(id, next); setAdded(next); };
 
-  // ── finished views join by themselves ──
-  const [problem, setProblem] = useState<string | null>(null);
-  const failures = useRef(0);
-  const timer = useRef<ReturnType<typeof setTimeout>>();
-  const here = useRef(true);
-  useEffect(() => { here.current = true; return () => { here.current = false; clearTimeout(timer.current); }; }, []);
-
-  const allIn = () => { clearTimeout(timer.current); failures.current = 0; setProblem(null); };
-  const join = async () => {
-    clearTimeout(timer.current);
-    try {
-      await write((d) => { const views = joinedSet(d, latest()); return views && { views }; });
-      allIn();
-    } catch (e) {
-      setProblem(wordsOf(e));
-      // Refused is an answer: it is tried again when the draft changes, or when the person asks.
-      if (isRefusal(e) || !here.current) return;
-      failures.current += 1;
-      timer.current = setTimeout(() => void join(), retryDelay(failures.current));
-    }
-  };
+  // Once a view of it is in the set, that is why it has a slot: taken out again, in whatever browser, it is out.
   useEffect(() => {
-    if (draft.status === 'open' && joinedSet(draft, latest())) void join(); else allIn();
-  }, [draft, notes]);
+    const all = latest();
+    const waiting = all.filter((a) => !slotOf(draft, a.view, all)?.chosen);
+    if (waiting.length < all.length) note(waiting);
+  }, [draft]);
 
-  // ── what the person does ──
-  const change = async (view: CastViewId, decide: (draft: CastDraft, slot: Slot) => string[] | null) => {
+  const change = async (view: CastViewId, decide: (draft: CastDraft, slot: Slot) => string[] | null, among = latest()) => {
     try {
       await write((d) => {
-        const slot = buildSlots(d, latest()).find((s) => s.view === view);
+        const slot = slotOf(d, view, among);
         const views = slot ? decide(d, slot) : null;
         return views && { views };
       });
@@ -79,32 +54,28 @@ export function useViewSet(draft: CastDraft, write: WriteSelection): ViewSet {
       toast({ kind: 'error', text: `Couldn't change the set — ${wordsOf(e)}` });
     }
   };
+  const putIn = (d: CastDraft, slot: Slot) => {
+    const best = fromLook(d, slot) ?? slot.takes.at(-1);
+    return best && !slot.chosen ? setWith(d, null, best.id) : null;
+  };
 
   return {
-    notes,
+    added,
     add: (view, text) => {
-      const { added, settled: { [view]: _before, ...others } } = latest();
-      note({ added: [...added.filter((a) => a.view !== view), text ? { view, text } : { view }], settled: others });
+      const asked = text ? { view, text } : { view };
+      // Drawn from this look before, and taken out: it goes back in, and is not offered for money again.
+      if (fromLook(draft, slotOf(draft, view, [asked]))) void change(view, putIn, [asked]);
+      else note([...latest().filter((a) => a.view !== view), asked]);
     },
-    remove: (view) => void change(view, (d, slot) => {
-      const said = settle(d, latest(), view, true);
-      note({ ...said, added: said.added.filter((a) => a.view !== view) });
-      return slot.chosen ? setWith(d, slot.chosen, null) : null;
+    remove: (view) => {
+      note(latest().filter((a) => a.view !== view));
+      void change(view, (d, slot) => (slot.chosen ? setWith(d, slot.chosen.id, null) : null));
+    },
+    step: (view, by) => void change(view, (d, { takes, chosen }) => {
+      const at = takes.findIndex((i) => i.id === chosen?.id);
+      const next = at < 0 ? undefined : takes[at + by];
+      return next ? setWith(d, chosen!.id, next.id) : null;
     }),
-    step: (view, by) => void change(view, (d, slot) => {
-      const at = slot.takes.findIndex((i) => i.id === slot.chosen);
-      const next = at < 0 ? undefined : slot.takes[at + by];
-      if (!next) return null;
-      note(settle(d, latest(), view, false));
-      return setWith(d, slot.chosen, next.id);
-    }),
-    keep: (view) => void change(view, (d, slot) => {
-      const best = slot.takes.filter((i) => i.parentId === d.selection.hero).at(-1) ?? slot.takes.at(-1);
-      if (!best || slot.chosen) return null;
-      note(settle(d, latest(), view, false));
-      return setWith(d, null, best.id);
-    }),
-    problem,
-    tryAgain: () => void join(),
+    keep: (view) => void change(view, putIn),
   };
 }

@@ -50,8 +50,12 @@ export interface DraftAutosave {
 interface Work {
   /** Fields the person has changed, as they left them — trailing spaces and all. */
   typed: Partial<CreatorBrief>;
-  /** Those of them no PATCH has confirmed. */
+  /** Those of them the draft has yet to be told. Never one that says what the draft holds already: it would
+   *  hide what another tab makes of that field, and go out over it with the next save. */
   unsent: ReadonlySet<Field>;
+  /** Fields of a PATCH nobody has answered for, under way or lost. The draft may hold what it said, so what
+   *  this page has read of the draft settles nothing about them: what was typed back still has to be sent. */
+  unanswered: ReadonlySet<Field>;
   sending: boolean;
   failures: number;
   refusal: ApiClientError | null;
@@ -83,48 +87,57 @@ const patchOf = (fields: Field[], typed: Partial<CreatorBrief>): PatchCastDraftB
 export function useDraftAutosave(draft: CastDraft, nameIssue: NameIssue = nameProblem): DraftAutosave {
   const qc = useQueryClient();
   const id = draft.id;
-  const [work, setWork] = useState<Work>({ typed: {}, unsent: new Set(), sending: false, failures: 0, refusal: null, answer: null });
+  const [work, setWork] = useState<Work>({ typed: {}, unsent: new Set(), unanswered: new Set(), sending: false, failures: 0, refusal: null, answer: null });
   // The timers and answers below outlive the render that started them, so they read the latest from here.
   const now = useRef({ work, draft, nameIssue });
   now.current.draft = draft;
   now.current.nameIssue = nameIssue;
-  const update = (change: Partial<Work>) => { now.current.work = { ...now.current.work, ...change }; setWork(now.current.work); };
   const timer = useRef<ReturnType<typeof setTimeout>>();
   const open = useRef(true);
 
   const look = ({ work: w, draft: d, nameIssue: issue }: typeof now.current) => {
     const latest = w.answer && w.answer.updatedAt >= d.updatedAt ? w.answer : d;
     const stored = storedBrief(latest);
+    const isStored = (f: Field) => asStored(w.typed[f]) === asStored(stored[f]);
+    const behind = FIELDS.filter((f) => w.unsent.has(f) && (w.unanswered.has(f) || !isStored(f)));
     // A typed value stands while it is unsent, and while it is what the draft holds (so a save does not
     // eat the space the person is about to type after). Otherwise another tab has changed the field.
     const shown = { ...stored };
     for (const f of FIELDS) {
       const typed = w.typed[f];
-      if (typed !== undefined && (w.unsent.has(f) || asStored(typed) === asStored(stored[f]))) (shown as Record<Field, string | null>)[f] = typed;
+      if (typed !== undefined && (behind.includes(f) || isStored(f))) (shown as Record<Field, string | null>)[f] = typed;
     }
-    const behind = FIELDS.filter((f) => w.unsent.has(f) && asStored(w.typed[f]) !== asStored(stored[f]));
     return { latest, shown, behind, sendable: behind.filter((f) => isSendable(f, w.typed[f], issue)) };
   };
+  const update = (change: Partial<Work>) => {
+    now.current.work = { ...now.current.work, ...change };
+    const { behind } = look(now.current);
+    const { refusal } = now.current.work;
+    now.current.work = { ...now.current.work, unsent: new Set(behind), refusal: behind.length ? refusal : null }; // refused, and taken back
+    setWork(now.current.work);
+  };
+  // Another tab may have saved just what was typed here.
+  useEffect(() => { if (look(now.current).behind.length < now.current.work.unsent.size) update({}); }, [draft]);
 
   const send = async () => {
     clearTimeout(timer.current);
     timer.current = undefined;
-    const { typed, sending } = now.current.work;
+    const { typed, sending, unanswered } = now.current.work;
     const { sendable } = look(now.current);
     if (sending || !sendable.length) return; // what is being sent goes on to the rest by itself
-    update({ sending: true, refusal: null });
+    update({ sending: true, refusal: null, unanswered: new Set([...unanswered, ...sendable]) });
     try {
       const { draft: next } = await api.patchCastDraft(id, patchOf(sendable, typed));
       const { work: w } = now.current;
       const unsent = new Set([...w.unsent].filter((f) => !sendable.includes(f) || w.typed[f] !== typed[f]));
-      update({ sending: false, failures: 0, unsent, answer: next });
+      update({ sending: false, failures: 0, unsent, unanswered: new Set([...unanswered].filter((f) => !sendable.includes(f))), answer: next });
       qc.setQueryData(['cast-draft', id], { draft: next });
       void qc.invalidateQueries({ queryKey: ['cast-drafts'] });
       // typed while that was on its way, and not waiting for the typing to rest
       if (timer.current === undefined) void send();
     } catch (e) {
       if (isRefusal(e)) {
-        update({ sending: false, refusal: e });
+        update({ sending: false, refusal: e, unanswered }); // it answers for itself, not for one that was lost before it
         void qc.invalidateQueries({ queryKey: ['cast-draft', id] }); // the page may be showing an older draft
       } else {
         const failures = now.current.work.failures + 1;
@@ -158,6 +171,9 @@ export function useDraftAutosave(draft: CastDraft, nameIssue: NameIssue = namePr
   };
 
   const { latest, shown, behind, sendable } = look({ work, draft, nameIssue });
+  // A name that was kept back can become right by itself, when whoever had it leaves the cast: nothing else sends it.
+  const waits = sendable.length > 0 && !work.sending && !work.refusal;
+  useEffect(() => { if (waits && timer.current === undefined) void send(); }, [waits]);
   const retrying = work.failures > 0 && sendable.length > 0; // another tab may have saved the same meanwhile
   return {
     brief: shown,

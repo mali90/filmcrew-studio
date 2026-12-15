@@ -152,6 +152,31 @@ test('the whole standalone story: images → views → profile (fake LLM) → co
   assert.ok(jsonTail(list.stdout).drafts.some((x) => x.id === id), 'list includes the draft');
 });
 
+test('a view of the chosen look joins the set on whichever draft.json write first holds it — cast-images\' own, or the commit\'s — and a commit without flags saves it', P, async () => {
+  const cd = await import('../../src/lib/cast-draft.js');
+  const { imageCapsFor } = await import('../../src/lib/image-models.js');
+  const { dir } = await draftWithLooks('Joan', 1);
+  const looks = await cd.readDraft(dir);
+  await cd.writeDraft(dir, { ...looks, selection: cd.setSelection(looks, { hero: 'i001', views: [] }) }); // the look is chosen in the web app
+  const drawn = await runCli('src/cli/cast-images.js', ['--draft', dir, '--views', 'profile', '--hero', 'i001'], { env: env() });
+  assert.equal(drawn.code, 0, drawn.stderr);
+  assert.deepEqual(readDraft(dir).selection, { hero: 'i001', views: ['i002'], descriptions: {} });
+
+  // Another one drawn for the web app, whose server stopped before it could fold it in.
+  const d = await cd.readDraft(dir);
+  const { request, draftPatch } = cd.planBatch(d, { kind: 'views', heroId: 'i001', views: [{ view: 'three-quarter' }] }, { caps: imageCapsFor(d.model), prices: {} });
+  await cd.writeRequest(dir, request);
+  await cd.writeDraft(dir, { ...d, ...draftPatch });
+  const web = await runCli('src/cli/cast-images.js', ['--draft', dir, '--batch', request.batchId], { env: env() });
+  assert.equal(web.code, 0, web.stderr);
+  assert.deepEqual(readDraft(dir).selection.views, ['i002'], '--batch never writes draft.json');
+
+  const { code, stdout, stderr } = await runCli(SCRIPT, ['commit', '--draft', dir], { env: env() });
+  assert.equal(code, 0, stderr);
+  assert.deepEqual(jsonTail(stdout).files.map((f) => [fileName(f), f.imageId]), [['joan-01.png', 'i001'], ['joan-02.png', 'i003'], ['joan-03.png', 'i002']], 'in send order');
+  assert.deepEqual(readDraft(dir).selection.views, ['i003', 'i002']);
+});
+
 test('commit on a seeded draft: <slug>-01/-02 + sidecars, the profile, the character file; a repeat prints the same tail', P, async () => {
   const { id, dir } = await seededDraft('Kit', 2);
   const before = fal.requests.length;

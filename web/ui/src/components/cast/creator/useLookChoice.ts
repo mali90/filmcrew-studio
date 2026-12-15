@@ -1,8 +1,10 @@
 // The look being weighed, and the act of choosing it (ux-spec §3.2). Weighing is free and local: it is kept
 // in this browser and shown in the rail. Choosing is a write to the draft — every view is drawn from the
-// chosen look — so the Views step waits until the server has it.
+// chosen look — so the Views step waits until the server has it. The views drawn from it before come back
+// with it, in the same write.
 import { useEffect, useRef, useState } from 'react';
 import type { CastDraft, CastImage } from '../../../../../shared/api-types';
+import { setForLook } from '../../../lib/cast-slots';
 import { isUsableLook, looksOf } from '../../../lib/cast-tiles';
 import { useToast } from '../../ui/Toast';
 import { wordsOf } from './common';
@@ -37,8 +39,7 @@ export function useLookChoice(draft: CastDraft, { open, onChosen, write }: { ope
     busy.current = true;
     setUsing(true);
     try {
-      // the set is kept as it is, less the look itself: an image is in the set only once
-      await write(({ selection }) => ({ hero: image.id, views: selection.views.filter((id) => id !== image.id) }));
+      await write((d) => ({ hero: image.id, views: setForLook(d, image.id) }));
       if (waiting.current) onChosen();
     } catch (e) {
       toast({ kind: 'error', text: `Couldn't use this look — ${wordsOf(e)}` });

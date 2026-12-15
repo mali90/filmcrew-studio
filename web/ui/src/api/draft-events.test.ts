@@ -8,7 +8,8 @@
 //     handler, and a snapshot replaces the page's draft)
 //   · invalidationsFor: snapshot → ['cast-draft-profile', id] alone (it seeds the draft itself, and does not
 //     hold the text) · batch/image → ['cast-draft', id] · draft → also ['cast-drafts'] (the Cast page list
-//     moved too) · profile → also ['cast-draft-profile', id]
+//     moved too) and ['cast-draft-profile', id] (a text saved by hand in another tab is announced as a
+//     change of the draft) · profile → also ['cast-draft-profile', id]
 import { describe, expect, it } from 'vitest';
 import type { CastDraftEvent } from '../../../shared/api-types';
 import { CAST_DRAFT_ID as D, makeCastDraft } from '../test/fixtures';
@@ -44,9 +45,9 @@ describe('invalidationsFor', () => {
     for (const event of EVENTS.slice(1)) expect(keysOf(event), event.type).toContain(JSON.stringify(['cast-draft', D]));
   });
 
-  it('a draft event also moves the Cast page list; a profile event also moves the profile text', () => {
+  it('a draft event also moves the Cast page list; that and a profile event move the profile text, an image does not', () => {
     expect(keysOf(EVENTS[1])).toContain(JSON.stringify(['cast-drafts']));
-    expect(keysOf(EVENTS[4])).toContain(JSON.stringify(['cast-draft-profile', D]));
-    expect(keysOf(EVENTS[3])).not.toContain(JSON.stringify(['cast-draft-profile', D]));
+    const text = JSON.stringify(['cast-draft-profile', D]);
+    expect(EVENTS.filter((event) => keysOf(event).includes(text)).map((event) => event.type)).toEqual(['snapshot', 'draft', 'profile']);
   });
 });
