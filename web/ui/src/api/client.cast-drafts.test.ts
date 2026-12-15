@@ -33,7 +33,7 @@ function capture(answer: unknown = {}, status = 200): Seen[] {
 
 const D = CAST_DRAFT_ID;
 const LOOKS: CastBatchBody = { kind: 'looks', count: 4 };
-const EXPECT: CastCommitExpect = { name: 'Bea', hero: 'i002', views: ['i005', 'i006', 'i007'], descriptions: { i002: 'front' }, profile: 'e'.repeat(64) };
+const EXPECT: CastCommitExpect = { name: 'Bea', style: 'anime', hero: 'i002', views: ['i005', 'i006', 'i007'], descriptions: { i002: 'front' }, profile: 'e'.repeat(64) };
 
 const CASES: { name: string; call: () => Promise<unknown>; want: { method: string; path: string; search?: string; body?: unknown } }[] = [
   { name: 'castImageModels', call: () => api.castImageModels(), want: { method: 'GET', path: '/api/cast/image-models' } },
@@ -72,8 +72,8 @@ const CASES: { name: string; call: () => Promise<unknown>; want: { method: strin
   },
   {
     name: 'saveCastProfile',
-    call: () => api.saveCastProfile(D, '# Bea\n'),
-    want: { method: 'PUT', path: `/api/cast/drafts/${D}/profile`, body: { markdown: '# Bea\n' } },
+    call: () => api.saveCastProfile(D, { markdown: '# Bea\n', expect: null }),
+    want: { method: 'PUT', path: `/api/cast/drafts/${D}/profile`, body: { markdown: '# Bea\n', expect: null } },
   },
   { name: 'commitCastDraft', call: () => api.commitCastDraft(D, EXPECT), want: { method: 'POST', path: `/api/cast/drafts/${D}/commit`, body: { expect: EXPECT } } },
   { name: 'discardCastDraft', call: () => api.discardCastDraft(D), want: { method: 'POST', path: `/api/cast/drafts/${D}/discard` } },

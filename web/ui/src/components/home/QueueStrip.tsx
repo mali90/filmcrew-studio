@@ -23,10 +23,14 @@ function JobRef({ runId }: { runId: string }) {
 
 export function QueueStrip() {
   const { active, queued } = useGlobalEvents();
-  // Only a run's runId is a run id: a cast job and a voice mint go through the queue's own cancel — by
-  // that runId, which names one job for good (cast:<draft>/<job>), never by the queue number, which
-  // restarts at j1 with every server start: a stale tab must not cancel whatever job holds that number now.
-  const cancel = useMutation<unknown, Error, QueueItem>({ mutationFn: ({ runId }) => (jobTarget(runId).kind === 'run' ? api.cancel(runId) : api.cancelQueued(runId)) });
+  // Only a run's runId is a run id: a cast job and a voice mint go through the queue's own cancel, and never by the
+  // queue number alone, which starts over at j1 with the server: a stale tab must not cancel whatever job has it now.
+  const cancel = useMutation<unknown, Error, QueueItem>({
+    mutationFn: ({ id, runId }) => {
+      const { kind } = jobTarget(runId);
+      return kind === 'run' ? api.cancel(runId) : kind === 'voice' ? api.cancelQueued(id, runId) : api.cancelQueued(runId);
+    },
+  });
 
   if (active.length === 0 && queued.length === 0) return null;
 

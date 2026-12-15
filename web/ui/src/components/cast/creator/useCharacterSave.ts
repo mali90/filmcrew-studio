@@ -1,6 +1,6 @@
 // The save (ux-spec §3.5): a local file write that copies the chosen look and the views, under the
-// character's name, out of the draft. It sends back everything this page shows of it — the name, the images
-// in order, their descriptions, the revision of the profile text — and the server writes nothing unless all
+// character's name, out of the draft. It sends back everything this page shows of it — the name, the style, the
+// images in order, their descriptions, the revision of the profile text — and the server writes nothing unless all
 // of that is still so. Hence the two rules here: nothing can be saved while something on screen is still on
 // its way to the draft, or from it; and a save that was refused reads it all again and waits for the person.
 import { useEffect, useRef, useState } from 'react';
@@ -58,6 +58,7 @@ function expectOf({ brief, selection }: CastDraft, hero: string, rev: string): C
   const { views, descriptions } = selection;
   return {
     name: brief.name,
+    style: brief.style,
     hero,
     views,
     descriptions: Object.fromEntries([hero, ...views].flatMap((id) => (descriptions[id] ? [[id, descriptions[id]]] : []))),

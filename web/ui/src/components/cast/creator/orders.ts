@@ -7,9 +7,12 @@ import type { CastBatch, CastBatchBody, CastDraft, CastEstimate, CastOrderResult
 import { api, ApiClientError } from '../../../api/client';
 import { readUnanswered, writeUnanswered, type Unanswered } from './creator-storage';
 
-/** An order as it was clicked: what it buys, the quote it was shown at, and the key of that click. Sent again
- *  it is the same order, whatever else was ordered meanwhile: the server places one order per key. */
-export interface Clicked { body: CastBatchBody; quote: string; token: string }
+/** The price on a paid button (`unknown` = it says "rate not on file"). */
+export interface ShownPrice { usd: number | null; unknown: boolean }
+
+/** An order as it was clicked: what it buys, the price and the quote it was shown at, and the key of that click.
+ *  Sent again it is the same order, whatever else was ordered meanwhile: the server places one order per key. */
+export interface Clicked { body: CastBatchBody; shown: ShownPrice; quote: string; token: string }
 
 /**
  * Orders sent and not yet answered for certain, per draft: clientToken → quote. The quote is the server's own
@@ -88,6 +91,10 @@ export const isRefusal = (e: unknown): e is ApiClientError => e instanceof ApiCl
 
 /** No rate on file. A missing total counts too: it must never reach a button as $0 or as "loading". */
 export const isUnpriced = (estimate: CastEstimate): boolean => estimate.unknownPrice === true || estimate.estUsd == null;
+
+/** …and as a button shows it; no estimate, no price. */
+export const priceOf = (estimate: CastEstimate | undefined): ShownPrice => (
+  { usd: estimate && !isUnpriced(estimate) ? estimate.estUsd : null, unknown: !!estimate && isUnpriced(estimate) });
 
 /** PAID: one POST …/batches, for one click. Never repeats itself; throws what the server (or the lack
  *  of an answer) said. */

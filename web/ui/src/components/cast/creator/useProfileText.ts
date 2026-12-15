@@ -1,6 +1,8 @@
 // The profile's text: what a save would write now (GET …/profile), under whatever the person has typed since.
-// It is theirs, so nothing on this page may lose it: typing is saved as one PUT once it rests (free, and it
-// only ever says "this is the text now"), and a text that an LLM draft replaces stays at hand for the session.
+// It is theirs, so nothing on this page may lose it: typing is saved as one PUT once it rests (free), and goes
+// with them when they leave (useLastWords). A PUT replaces the whole text, so it says which one it was typed into
+// (`expect`), and the server refuses it when the draft holds another by now: two tabs never write over each other.
+// What was typed is set aside then, as when an LLM draft replaces it, and stays at hand for the session.
 //
 // Held by the page, not by the step: the Save step sends back the revision of the text it shows, so it has to
 // know whether the last words are saved, and read again. Like useDraftAutosave, a lost answer is sent again
@@ -13,6 +15,7 @@ import { PROFILE_EDIT_MAX } from '../../../lib/cast-limits';
 import { retryDelay, wordsOf } from './common';
 import { readPreviousProfile, writePreviousProfile } from './creator-storage';
 import { isRefusal } from './orders';
+import { useLastWords } from './useLastWords';
 
 const REST_MS = 800;
 /** Where the server keeps the person's own text. */
@@ -56,12 +59,16 @@ interface Work {
   typed: string | null;
   /** No PUT has confirmed it. */
   unsent: boolean;
-  /** Nobody has answered for the last PUT: it is under way, or its answer was lost. The draft may hold that text
-   *  by now, whatever this page has read: typing the old one back does not bring it back. */
-  unanswered: boolean;
+  /** The revision of the text it replaces (textRev): the one on screen when the typing began, then what each save left. */
+  base: string | null;
+  /** The texts nobody has answered for: the PUT under way, and those whose answer was lost. The draft may hold one of
+   *  them by now, whatever this page has read: typing the old text back does not bring it back. */
+  unanswered: string[];
   sending: boolean;
   failures: number;
   refusal: ApiClientError | null;
+  /** What was typed here was set aside, for the text another tab has saved meanwhile. */
+  overtaken: boolean;
   /** When the last PUT was confirmed: a text read before that is an old one. */
   savedAt: number;
 }
@@ -83,7 +90,7 @@ export function useProfileText(draft: CastDraft, open: boolean): ProfileText {
     placeholderData: keepPreviousData,
     retry: (failures, e) => !isRefusal(e) && failures < 1,
   });
-  const [work, setWork] = useState<Work>({ typed: null, unsent: false, unanswered: false, sending: false, failures: 0, refusal: null, savedAt: 0 });
+  const [work, setWork] = useState<Work>({ typed: null, unsent: false, base: null, unanswered: [], sending: false, failures: 0, refusal: null, overtaken: false, savedAt: 0 });
   const [previous, setPrevious] = useState(() => readPreviousProfile(id));
   // The timers and answers below outlive the render that started them, so they read the latest from here.
   const now = useRef({ work, q });
@@ -91,7 +98,6 @@ export function useProfileText(draft: CastDraft, open: boolean): ProfileText {
   const update = (change: Partial<Work>) => { now.current.work = { ...now.current.work, ...change }; setWork(now.current.work); };
   const timer = useRef<ReturnType<typeof setTimeout>>();
   const out = useRef<Promise<void>>();
-  const here = useRef(true);
 
   const isReadSince = ({ work: w, q: read }: typeof now.current) => read.dataUpdatedAt >= w.savedAt;
   /** What was typed stands until it is saved and a later read shows another text (another tab's, or a new draft). */
@@ -102,24 +108,50 @@ export function useProfileText(draft: CastDraft, open: boolean): ProfileText {
    *  over a text that another tab saves meanwhile. */
   const isTakenBack = (typed: string) => {
     const { work: w, q: read } = now.current;
-    return !w.unanswered && !!read.data && isReadSince(now.current) && isHeld(typed, read.data);
+    return !w.unanswered.length && !!read.data && isReadSince(now.current) && isHeld(typed, read.data);
   };
 
-  const put = async (markdown: string) => {
-    const { unanswered } = now.current.work;
-    update({ sending: true, refusal: null, unanswered: true });
+  const keep = (text: string) => { if (text.trim()) { writePreviousProfile(id, text); setPrevious(text); } };
+  /** Another text has come in the place of the one on screen. What was typed here must not go over it later: it is kept
+   *  as the previous text instead. */
+  const stepAside = (overtaken: boolean) => {
+    const { typed } = now.current.work;
+    clearTimeout(timer.current);
+    timer.current = undefined;
+    if (typed !== null) keep(typed);
+    update({ typed: null, unsent: false, unanswered: [], refusal: null, failures: 0, overtaken });
+  };
+
+  const put = async (markdown: string, leaving: boolean) => {
+    const { base, unanswered } = now.current.work;
+    update({ sending: true, refusal: null, unanswered: [...unanswered, markdown] });
     try {
-      const saved = await api.saveCastProfile(id, markdown);
+      const saved = await api.saveCastProfile(id, { markdown, expect: base, pending: unanswered.at(-1) }, { keepalive: leaving });
       const { typed, unsent } = now.current.work;
-      update({ sending: false, failures: 0, unsent: unsent && typed !== markdown, unanswered: false, savedAt: Date.now() });
-      qc.setQueryData(['cast-draft', id], saved);
+      update({ sending: false, failures: 0, unsent: unsent && typed !== markdown, base: saved.textRev, unanswered: [], savedAt: Date.now() });
+      qc.setQueryData(['cast-draft', id], { draft: saved.draft });
       void qc.invalidateQueries({ queryKey: ['cast-draft-profile', id] });
       void qc.invalidateQueries({ queryKey: ['cast-drafts'] });
       // typed while that was on its way, and not waiting for the typing to rest
       if (timer.current === undefined) void send();
     } catch (e) {
       if (isRefusal(e)) {
-        update({ sending: false, refusal: e, unanswered }); // it answers for itself, not for one that was lost before it
+        // A 409 is also how a busy draft answers, and a closed one. What the draft holds now tells them apart: over the
+        // text this was typed into, or the one named as pending, it would have been taken.
+        const held = e.status === 409 ? await api.castProfile(id).catch(() => null) : null;
+        const isOurs = (text: string) => isHeld(text, held!);
+        if (now.current.work.typed === null) {
+          update({ sending: false }); // a draft has landed meanwhile, and they were set aside for that
+        } else if (!held || held.source === 'recorded' || held.textRev === base || unanswered.slice(-1).some(isOurs)) {
+          update({ sending: false, refusal: e, unanswered }); // it answers for itself, not for one that was lost before it
+        } else if (unanswered.some(isOurs)) {
+          update({ sending: false, base: held.textRev, unanswered: [] }); // an earlier one had arrived: these words go on from it
+          void send();
+        } else {
+          update({ sending: false });
+          stepAside(true);
+          void qc.invalidateQueries({ queryKey: ['cast-draft-profile', id] });
+        }
         void qc.invalidateQueries({ queryKey: ['cast-draft', id] }); // a draft is being written, perhaps, or it is closed
       } else {
         const failures = now.current.work.failures + 1;
@@ -128,72 +160,68 @@ export function useProfileText(draft: CastDraft, open: boolean): ProfileText {
       }
     }
   };
-  const send = (): Promise<void> => {
+  const send = (leaving = false): Promise<void> => {
     clearTimeout(timer.current);
     timer.current = undefined;
     const { typed, unsent, sending } = now.current.work;
-    if (sending) return out.current!; // what is being sent goes on to the rest by itself
+    if (sending && !leaving) return out.current!; // what is being sent goes on to the rest by itself
     if (!unsent || typed === null || typed.length > PROFILE_EDIT_MAX) return Promise.resolve();
     if (isTakenBack(typed)) {
       update({ unsent: false, refusal: null });
       return Promise.resolve();
     }
-    out.current = put(typed);
+    out.current = put(typed, leaving);
     return out.current;
   };
   const flush = () => { if (timer.current !== undefined) void send(); };
-  const leave = useRef(flush);
-  leave.current = flush;
-  useEffect(() => {
-    here.current = true;
-    return () => { here.current = false; leave.current(); }; // the last words go with the person, not with the page
-  }, []);
+  const here = useLastWords((leaving) => { if (!leaving) flush(); else if (!now.current.work.refusal) void send(true); });
 
   const edit = (typed: string) => {
-    update({ typed, unsent: !isTakenBack(typed), refusal: null, failures: 0 });
+    const { work: w, q: read } = now.current;
+    const isNew = !w.unsent && !w.unanswered.length; // typed into the text on screen, not on from words still on their way
+    const base = isNew && isReadSince(now.current) ? read.data?.textRev ?? null : w.base;
+    update({ typed, base, unsent: !isTakenBack(typed), refusal: null, failures: 0, overtaken: false });
     clearTimeout(timer.current);
     timer.current = setTimeout(() => void send(), REST_MS);
   };
-  const keep = (text: string) => { if (text.trim()) { writePreviousProfile(id, text); setPrevious(text); } };
 
-  // A draft that lands replaces the text, whoever asked for it. What was typed here and could not be saved
-  // meanwhile must not go over it later: it is kept as the previous text instead.
+  // A draft that lands replaces the text, whoever asked for it.
   const landed = draft.profile.drafts.at(-1)?.n ?? 0;
   const seen = useRef(landed);
   useEffect(() => {
     if (seen.current === landed) return;
     seen.current = landed;
-    const { typed } = now.current.work;
-    if (typed === null) return;
-    clearTimeout(timer.current);
-    timer.current = undefined;
-    keep(typed);
-    update({ typed: null, unsent: false, unanswered: false, refusal: null, failures: 0 });
+    stepAside(false);
   }, [landed]);
 
   const text = shownOf({ work, q });
-  const { unsent, sending, failures, refusal } = work;
+  const { unsent, sending, failures, refusal, overtaken } = work;
   const tooLong = unsent && text.length > PROFILE_EDIT_MAX;
   const trouble = refusal ? `Couldn't save the profile — ${wordsOf(refusal)}`
     : tooLong ? `The profile is ${text.length} characters long and the limit is ${PROFILE_EDIT_MAX}: it is saved once it is shorter.`
-      : failures && unsent ? "Couldn't save the profile — retrying." : null;
+      : failures && unsent ? "Couldn't save the profile — retrying."
+        : overtaken ? 'The profile was changed in another tab while you were typing. That text is shown now, and yours is kept as the previous one.' : null;
   return {
     text,
-    known: !!q.data || !draft.profile.file, // with no file there is nothing to read that could surprise anyone
+    // Read, and not since in vain: after a failed read the text on screen may be an old one. With no file there is
+    // nothing to read that could surprise anyone.
+    known: unsent || (!!q.data && !q.isError && !q.failureCount) || !draft.profile.file,
     edit,
     saved: !unsent && !sending,
     current: q.data && !q.isPlaceholderData && !q.error && q.fetchStatus === 'idle' && isReadSince({ work, q }) ? q.data : null,
     unread: q.fetchStatus === 'idle' ? q.error : null,
     readAgain: () => void q.refetch(),
-    status: trouble ? "Couldn't save the profile." : unsent || sending ? 'Saving…' : null,
+    status: trouble && !overtaken ? "Couldn't save the profile." : unsent || sending ? 'Saving…' : null,
     trouble,
     stuck: !!refusal || tooLong,
     saveAgain: refusal ? () => void send() : undefined,
     flush,
     settle: async () => {
+      const { overtaken: before } = now.current.work;
       await out.current;
       await send();
-      return !now.current.work.unsent;
+      const { unsent: waiting, overtaken: after } = now.current.work;
+      return !waiting && (before || !after); // set aside just now, they are not on the draft either
     },
     setAside: () => keep(shownOf(now.current)),
     previous: previous !== null && previous !== text ? previous : null,

@@ -9,6 +9,8 @@
 //     back is sent
 //   · a refusal of something that was taken back meanwhile stands in nobody's way
 //   · whatever can be sent goes by itself — also a name that was taken when it was typed, and is not any more
+//   · when the document goes (a reload, a closed tab) nothing waits for the typing to rest, or for a save that is out:
+//     what is not confirmed leaves at once, in a request that outlives the page
 import { act, fireEvent, screen, waitFor } from '@testing-library/react';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import type { CastDraft, PatchCastDraftBody } from '../../../../../shared/api-types';
@@ -66,6 +68,46 @@ async function open(step: 'describe' | 'save' = 'describe', answer: (n: number) 
 let restoreStorage: () => void;
 beforeEach(() => { restoreStorage = installStorage(PAID_CONFIRMED); });
 afterEach(() => restoreStorage());
+
+describe('autosave — the document goes', () => {
+  const leave = () => act(() => { window.dispatchEvent(new Event('pagehide')); });
+  const outlives = (seen: SeenRequest[]) => requestsTo(seen, 'PATCH', DRAFT).map((r) => r.keepalive);
+
+  it('words typed a moment ago leave with it', async () => {
+    const { state, seen } = await open();
+    leave();
+    await sleep(100);
+    expect(patches(seen), 'nothing is waiting').toEqual([]);
+    type(who(), 'A day-shift baker');
+    leave();
+    await waitFor(() => expect(state.draft.brief.description).toBe('A day-shift baker'), { timeout: 300 });
+    await sleep(900);
+    expect(patches(seen), 'once').toEqual([{ brief: { description: 'A day-shift baker' } }]);
+    expect(outlives(seen)).toEqual([true]);
+  });
+
+  it('so do those whose save is out, with what was typed since: it may never get there', async () => {
+    const { open: answer, opened } = gate();
+    const { state, seen } = await open('describe', async (n) => { if (n === 1) await opened; });
+    type(who(), 'A day-shift baker');
+    await waitFor(() => expect(patches(seen)).toHaveLength(1), { timeout: 2000 });
+    type(looks(), 'tall');
+    leave();
+    await waitFor(() => expect(state.draft.brief).toMatchObject({ description: 'A day-shift baker', look: 'tall' }), { timeout: 300 });
+    expect(patches(seen)[1]).toEqual({ brief: { description: 'A day-shift baker', look: 'tall' } });
+    expect(outlives(seen)).toEqual([false, true]);
+    answer();
+  });
+
+  it('but not what the server has refused', async () => {
+    const { seen } = await open('describe', async () => refusal(409, 'a profile is being drafted'));
+    type(who(), 'A day-shift baker');
+    await screen.findByRole('button', { name: 'Save again' }, { timeout: 2000 });
+    leave();
+    await sleep(200);
+    expect(patches(seen)).toHaveLength(1);
+  });
+});
 
 describe('autosave — typed, and typed back within a moment', () => {
   const typedBack = async () => {

@@ -5,7 +5,7 @@
 //   · 'Draft the profile' has no price and says 'Uses your LLM, no image spend'; nothing on the step
 //     says "free"; a click is ONE POST …/profile with a clientToken, however often it is clicked
 //   · 'Draft again' is a new request: a fresh token
-//   · the text is the person's: editing saves it with PUT {markdown}, debounced into one write with
+//   · the text is the person's: editing saves it with PUT {markdown, expect}, debounced into one write with
 //     the whole text; while a draft is being written the text cannot be edited (the server would refuse)
 //   · with nothing drafted or written the text is empty and 'Insert template' fills in Wren's headings
 //   · drafting needs a name — asked for here when it is missing
@@ -14,7 +14,7 @@ import userEvent from '@testing-library/user-event';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import type { CastDraft } from '../../../shared/api-types';
 import { http, HttpResponse, server } from '../test/msw';
-import { CAST_DRAFT_ID as D, makeCastDraft, makeCastProfile } from '../test/fixtures';
+import { CAST_DRAFT_ID as D, makeCastDraft, makeCastProfile, textRevOf } from '../test/fixtures';
 import { MockEventSource } from '../test/mock-event-source';
 import { TOKEN, changesIn, ordersIn, recordRequests, requestsTo } from '../test/cast';
 import { pageText, textWith } from '../test/text';
@@ -40,7 +40,7 @@ function open(draft: CastDraft = makeCastDraft(), profile = makeCastProfile()) {
       const { markdown } = (await request.json()) as { markdown: string };
       state.profile = makeCastProfile({ state: 'edited', file: 'profile/edited.md', source: 'profile/edited.md', text: markdown, rev: 'd'.repeat(64) });
       state.draft = { ...state.draft, profile: { ...state.draft.profile, state: 'edited', file: 'profile/edited.md' } };
-      return HttpResponse.json({ draft: state.draft });
+      return HttpResponse.json({ draft: state.draft, textRev: state.profile.textRev });
     }),
   );
   localStorage.setItem(`kva-cast-step:${D}`, 'profile');
@@ -101,7 +101,7 @@ describe('CastCreator — the profile text', () => {
     await userEvent.type(text(), 'She hums.');
     expect(edits(seen), 'not one write per keystroke').toHaveLength(0);
     await waitFor(() => expect(edits(seen)).toHaveLength(1), { timeout: 3000 });
-    expect(edits(seen)[0]!.json).toEqual({ markdown: `${DRAFTED}She hums.` });
+    expect(edits(seen)[0]!.json, 'and it says which text it replaces').toEqual({ markdown: `${DRAFTED}She hums.`, expect: textRevOf(DRAFTED) });
     await new Promise((r) => setTimeout(r, 1200));
     expect(edits(seen)).toHaveLength(1);
   });

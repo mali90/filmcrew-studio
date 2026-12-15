@@ -1,7 +1,8 @@
 // What the person does about the set of views a save will copy (ux-spec §3.3): another take, one out, one back
 // in. The set is the draft's, and a view they paid for joins it on the server when it arrives, so nothing is
 // written here but what they ask for — each time one free PUT, worked out from the draft when its turn comes
-// (useSelectionWriter).
+// (useSelectionWriter). What they ask for is about the take they saw: when another one has come in its place by the
+// time of the write, nothing is done to that one unseen.
 //
 // One thing is this browser's own: the extra slots they have added, until a view fills them. The draft has no
 // place for a wish.
@@ -42,21 +43,24 @@ export function useViewSet(draft: CastDraft, write: WriteSelection): ViewSet {
     if (waiting.length < all.length) note(waiting);
   }, [draft]);
 
-  const change = async (view: CastViewId, decide: (draft: CastDraft, slot: Slot) => string[] | null, among = latest()) => {
+  /** `wish` is the take the slot is to hold instead of the one it has (null: none); undefined leaves it. */
+  const change = async (view: CastViewId, wish: (slot: Slot) => string | null | undefined, among = latest()) => {
+    let asked: { was: string | null; now: string | null } | undefined;
     try {
       await write((d) => {
         const slot = slotOf(d, view, among);
-        const views = slot ? decide(d, slot) : null;
-        return views && { views };
+        const held = slot?.chosen?.id ?? null;
+        const now = slot && wish(slot);
+        if (now !== undefined) asked ??= { was: held, now }; // as it was seen: the draft may be another one when this runs again
+        if (!asked || held === asked.now) return null; // nothing to do, or somebody has done it
+        if (held !== asked.was) throw new Error('that view changed meanwhile. What it holds now is on screen.');
+        return { views: setWith(d, asked.was, asked.now) };
       });
     } catch (e) {
       toast({ kind: 'error', text: `Couldn't change the set — ${wordsOf(e)}` });
     }
   };
-  const putIn = (d: CastDraft, slot: Slot) => {
-    const best = slot.current ?? slot.takes.at(-1);
-    return best && !slot.chosen ? setWith(d, null, best.id) : null;
-  };
+  const putIn = ({ chosen, current, takes }: Slot) => (chosen ? undefined : (current ?? takes.at(-1))?.id);
 
   return {
     added,
@@ -68,12 +72,11 @@ export function useViewSet(draft: CastDraft, write: WriteSelection): ViewSet {
     },
     remove: (view) => {
       note(latest().filter((a) => a.view !== view));
-      void change(view, (d, slot) => (slot.chosen ? setWith(d, slot.chosen.id, null) : null));
+      void change(view, ({ chosen }) => (chosen ? null : undefined));
     },
-    step: (view, by) => void change(view, (d, { takes, chosen }) => {
+    step: (view, by) => void change(view, ({ takes, chosen }) => {
       const at = takes.findIndex((i) => i.id === chosen?.id);
-      const next = at < 0 ? undefined : takes[at + by];
-      return next ? setWith(d, chosen!.id, next.id) : null;
+      return at < 0 ? undefined : takes[at + by]?.id;
     }),
     keep: (view) => void change(view, putIn),
   };

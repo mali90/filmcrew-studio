@@ -75,15 +75,19 @@ export function registerActionRoutes(app) {
   // and cancels nothing). Only a job the manager holds right now is found: anything else is a 404.
   // Any other job is cancelled by its own queue id, so a run's sibling jobs are never touched; the
   // run service records it from the manager's own 'error' event, exactly as for a run cancel.
+  // {runId}: the job with that queue id must also be that run's, or nothing is cancelled. Two voice mints of
+  // one character share a run id, and queue ids start at j1 again with the server: only both name one job.
   app.post('/api/queue/:queueId/cancel', async (req) => {
-    const body = req.body;
-    if (body != null && (typeof body !== 'object' || Array.isArray(body) || Object.keys(body).length)) {
-      throw Object.assign(new Error('a cancel takes no body'), { statusCode: 400, hint: 'POST it empty — nothing was cancelled' });
+    const body = req.body ?? {};
+    const { runId, ...more } = typeof body === 'object' && !Array.isArray(body) ? body : { body };
+    if (Object.keys(more).length || (runId !== undefined && typeof runId !== 'string')) {
+      throw Object.assign(new Error('a cancel takes no body but {"runId": "…"}'), { statusCode: 400, hint: 'POST it empty, or with the run id the queue lists — nothing was cancelled' });
     }
     const want = String(req.params.queueId ?? '');
     const q = mgr.snapshot();
     const jobs = [...q.active, ...q.queued];
-    const job = jobs.find((j) => j.id === want) ?? jobs.find((j) => j.runId === want);
+    const job = runId === undefined ? jobs.find((j) => j.id === want) ?? jobs.find((j) => j.runId === want)
+      : jobs.find((j) => j.id === want && j.runId === runId);
     if (!job) throw Object.assign(new Error('no such job in the queue'), { statusCode: 404, hint: 'it may have finished already — the queue lists only work that is waiting or running' });
     if (castSvc.owns(job.runId)) return { ...(await castSvc.cancelJob(job.runId)), jobId: job.id, runId: job.runId };
     // THIS job, by its queue id alone: a queued run named like that id must not be taken instead.

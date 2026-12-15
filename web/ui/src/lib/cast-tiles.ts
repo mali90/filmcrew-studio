@@ -89,11 +89,24 @@ export function retryBody(image: CastImage, batch: CastBatch | undefined): CastB
   return null;
 }
 
-/** "GPT Image 2.6 Sunburst" and "fal.ai". A custom model is named by the server's settings, and what this
- *  build cannot name is shown as it is: a name is never a reason to lose the page. */
+/** "GPT Image 2.6 Sunburst" and "fal.ai". A custom model goes by its endpoint (`custom`), and what this build cannot
+ *  name is shown as it is: a name is never a reason to lose the page. */
 export function modelNames(id: string, custom?: CustomImageModel | null): { model: string; provider: string | null } {
   const attempt = (name: () => string) => { try { return name(); } catch { return null; } };
   return { model: attempt(() => imageModelLabel(id, custom)) ?? id, provider: attempt(() => IMAGE_PROVIDER_LABELS[providerOf(id)]) };
+}
+
+/** Who a draft's model is. Its batches run on the endpoint it took from the settings when the model was picked, whatever
+ *  they say by now; only a model that is not the draft's yet would take `settings`. */
+export const draftModelNames = (id: string, draft: Pick<CastDraft, 'model' | 'custom'> | null, settings: CustomImageModel | null | undefined) =>
+  modelNames(id, draft?.model === id ? draft.custom : settings);
+
+/** …and who an image was asked of. A custom model goes by the endpoint that image was sent to: the draft may be on
+ *  another one by now, or on a listed model. */
+export function makerOf({ provenance }: CastImage, batch: CastBatch | undefined): ReturnType<typeof modelNames> {
+  const id = provenance?.model ?? batch?.model ?? 'The image model';
+  const names = modelNames(id);
+  return id.startsWith('custom@') && provenance?.target ? { ...names, model: `Custom model (${provenance.target})` } : names;
 }
 
 // ── The words for an image that did not simply arrive (ux-spec §5.4) ──────────────────────────
@@ -225,8 +238,8 @@ function costOf(images: CastImage[], batch: CastBatch | undefined): string {
   return totals.submits ? castSpendLabel(totals) : 'nothing billed';
 }
 
-/** Every batch of looks, oldest first. `custom` is the server's own endpoint, if its settings name one. */
-export function lookBatches(draft: Pick<CastDraft, 'images' | 'batches' | 'brief'>, custom?: CustomImageModel | null): LookBatch[] {
+/** Every batch of looks, oldest first. */
+export function lookBatches(draft: Pick<CastDraft, 'images' | 'batches' | 'brief'>): LookBatch[] {
   const looks = looksOf(draft);
   const numberOf = (id: string | null | undefined) => looks.findIndex((i) => i.id === id) + 1;
   return lookBatchIds(looks).map((id, k) => {
@@ -236,7 +249,7 @@ export function lookBatches(draft: Pick<CastDraft, 'images' | 'batches' | 'brief
       const number = numberOf(image.id);
       const style = image.prompt ? styleOfPrompt(image.prompt) : STYLE_PRESETS.find((s) => s.id === draft.brief.style);
       const state = tileStateOf(image, batch);
-      const { model, provider } = modelNames(image.provenance?.model ?? batch?.model ?? 'The image model', custom);
+      const { model, provider } = makerOf(image, batch);
       const { checking, answered } = checksOn(draft, image.id);
       return {
         id: image.id, image, batch, number, state, model,

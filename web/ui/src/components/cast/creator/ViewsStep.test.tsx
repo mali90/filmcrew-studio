@@ -14,15 +14,15 @@
 //     change is worked out anew from what is there now, three times at most; any other 409 is said, once
 //   · an extra slot is this browser's until a view fills it, and one that can be had for nothing is not for sale
 //   · an unpriced view says so, and never $0 · Check again and Cancel buy nothing · a saved draft takes nothing
-import { act, screen, waitFor, within } from '@testing-library/react';
+import { act, fireEvent, screen, waitFor, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import type { CastBatch, CastDraft, CastImage, CastOrderBody, CastSelectionBody, CastViewId } from '../../../../../shared/api-types';
 import { STYLE_PRESETS } from '../../../../../shared/cast-styles';
 import { viewPrompt } from '../../../../../../src/lib/cast-prompts.js';
-import { armBatches, changesIn, estimatesIn, gate, orderedBody, ordersIn, quotesItself, recordRequests, refusal, requestsTo, selectionRoute, SET_MOVED, TOKEN } from '../../../test/cast';
+import { armBatches, CHANGED, changesIn, estimatesIn, gate, orderedBody, ordersIn, priceAt, quotesItself, recordRequests, refusal, requestsTo, selectionRoute, SET_MOVED, TOKEN } from '../../../test/cast';
 import { focusedOnStep, pricedButton, railButton, renderCreator, stepButton } from '../../../test/creator';
-import { CAST_DRAFT_ID as D, makeCastBatch, makeCastDraft, makeCastEstimate, makeCastImage } from '../../../test/fixtures';
+import { CAST_DRAFT_ID as D, castQuote, makeCastBatch, makeCastDraft, makeCastEstimate, makeCastImage } from '../../../test/fixtures';
 import { MockEventSource } from '../../../test/mock-event-source';
 import { http, HttpResponse, server } from '../../../test/msw';
 import { installStorage, PAID_CONFIRMED } from '../../../test/storage';
@@ -137,17 +137,43 @@ describe('Views — every order', () => {
     expect(ordersIn(seen)).toEqual([]);
   });
 
+  it('ordered in another tab since the price was shown: the order is refused, and while this page cannot read the draft it sells them to nobody', async () => {
+    const seen = recordRequests();
+    const { state, tell } = await openViews(draftOf([]));
+    priceAt(() => state.draft.updatedAt);
+    armBatches({ // a quote for views names the takes there are of them
+      estimate: (_n, body) => HttpResponse.json(makeCastEstimate(body, { quote: castQuote(D, [body, state.draft.images.map((i) => i.id)]) })),
+      order: () => refusal(409, CHANGED),
+    });
+    const generate = await pricedButton(/^generate 3 views\b/i, '≈ $0.15');
+    server.use(http.get('/api/cast/drafts/:id', () => HttpResponse.error()));
+    state.draft = { ...draftOf(THREE.map((i) => ({ ...i, ...drawing })), [], [{ state: 'running' }]), updatedAt: '2026-12-12T11:00:00.000Z' };
+    await userEvent.click(generate);
+    expect(await screen.findByText(textWith('The order changed since the price was shown — nothing was bought.'))).toBeInTheDocument();
+    const estimates = estimatesIn(seen).length;
+    await sleep(1000); // past a double click, and past the price being read again
+    expect(estimates, 'it was: for the draft as that tab left it').toBe(2);
+    expect(button(/^generate 3 views\b/i), 'for slots that are not open any more').toBeDisabled();
+    fireEvent.click(button(/^generate 3 views\b/i));
+
+    server.use(http.get('/api/cast/drafts/:id', () => HttpResponse.json({ draft: state.draft })));
+    tell();
+    expect(await screen.findByRole('button', { name: 'Three-quarter view, drawing' })).toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: /^generate \d/i })).not.toBeInTheDocument();
+    expect(ordersIn(seen), 'the one that bought nothing').toHaveLength(1);
+  });
+
   it('what the order of one view came to is not said of another', async () => {
     const seen = recordRequests();
     armBatches({ order: () => refusal(502, 'bad gateway') });
     await openViews(draftOf(THREE, IN));
     await userEvent.click(slot(/^three-quarter/i));
     await userEvent.click(await pricedButton(/^redraw\b/i, '≈ $0.05'));
-    expect(await screen.findByRole('button', { name: 'Retry the same order' })).toBeInTheDocument();
+    expect(await screen.findByRole('button', { name: /^retry 1 view\b/i })).toHaveTextContent('≈ $0.05');
     await userEvent.click(slot(/^profile/i));
     await pricedButton(/^redraw\b/i, '≈ $0.05');
     expect(screen.queryByText(textWith('the order may have been accepted'))).not.toBeInTheDocument();
-    expect(screen.queryByRole('button', { name: 'Retry the same order' }), 'it would order the other view').not.toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: /^retry/i }), 'it would order the other view').not.toBeInTheDocument();
     expect(ordered(seen)).toEqual([{ kind: 'views', heroId: HERO, views: [{ view: 'three-quarter' }] }]);
   });
 
@@ -473,6 +499,24 @@ describe('Views — the set the draft comes with', () => {
     expect(await screen.findByRole('button', { name: 'Profile view, done, take 1 of 1' })).toBeInTheDocument();
   });
 
+  it.each([
+    ['taken out', ['i006', 'i004', 'i005'], 'Remove from set'],
+    ['changed for another take', ['i006', 'i004', 'i005'], 'Previous take'],
+    ['put in', ['i004', 'i005'], 'Put it in the set'],
+  ])('a view %s while a newer take of it arrives: that one has not been seen, so it stays, and the page says so', async (_what, set, press) => {
+    const seen = recordRequests();
+    const takes = [...THREE, view('i006', 'three-quarter')];
+    const { state } = await openViews(draftOf([...takes, view('i007', 'three-quarter', { batchId: 'b003', ...drawing })], set, [{}, { id: 'b003', state: 'running' }]));
+    await userEvent.click(slot(/^three-quarter/i));
+    state.draft = draftOf([...takes, view('i007', 'three-quarter', { batchId: 'b003' })], ['i007', 'i004', 'i005'], [{}, { id: 'b003' }]); // nobody has told this page yet
+    const before = JSON.stringify(state.draft);
+    await userEvent.click(button(press));
+    expect(await screen.findByText("Couldn't change the set — that view changed meanwhile. What it holds now is on screen.")).toBeInTheDocument();
+    expect(await screen.findByRole('button', { name: 'Three-quarter view, done, take 3 of 3' })).toBeInTheDocument();
+    expect(JSON.stringify(state.draft), 'nothing was written').toBe(before);
+    expect(puts(seen), 'the one that was refused').toHaveLength(1);
+  });
+
   it('a change somebody else has made already is not made again', async () => {
     const seen = recordRequests();
     const { state } = await openViews(draftOf(THREE, IN));
@@ -592,6 +636,20 @@ describe('Views — under way', () => {
     land(draftOf([THREE[0]!, ...others], IN, [{ state: 'done' }, check('done')]));
     expect(await screen.findByRole('button', { name: 'Three-quarter view, done, take 1 of 1' })).toBeInTheDocument();
     expect(changesIn(seen).map((r) => [r.method, r.path])).toEqual([['POST', `${DRAFT}/batches/b002/retrieve`]]);
+  });
+
+  it('of two batches that each left one behind, each can be asked', async () => {
+    const seen = recordRequests();
+    const lost = { status: 'abandoned' as const, url: null, error: { kind: 'transient', message: 'timed out' } };
+    server.use(http.post('/api/cast/drafts/:id/batches/:bid/retrieve', () => refusal(409, 'another command holds this draft')));
+    await openViews(draftOf([view('i003', 'three-quarter', lost), view('i006', 'three-quarter', { batchId: 'b003', ...lost })], [], [{ state: 'failed' }, { id: 'b003', state: 'failed' }]));
+    expect(screen.getAllByRole('button', { name: 'Check again' })).toHaveLength(2);
+    for (const k of [0, 1]) {
+      await userEvent.click(screen.getAllByRole('button', { name: 'Check again' })[k]!);
+      await waitFor(() => expect(changesIn(seen)).toHaveLength(k + 1));
+      await waitFor(() => expect(screen.getAllByRole('button', { name: 'Check again' })).toHaveLength(2));
+    }
+    expect(changesIn(seen).map((r) => r.path)).toEqual([`${DRAFT}/batches/b002/retrieve`, `${DRAFT}/batches/b003/retrieve`]);
   });
 
   it('is announced like the looks are', async () => {

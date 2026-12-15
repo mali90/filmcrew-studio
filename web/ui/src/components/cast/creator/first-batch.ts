@@ -12,8 +12,8 @@ import { api } from '../../../api/client';
 import { newClientToken } from '../../../lib/client-token';
 import { messageOf, wordsOf } from './common';
 import { clearBrief, writeLastDraft, writeStep, type CreatorBrief, type LooksCount } from './creator-storage';
-import { hasLanded, holdOrders, type Clicked } from './orders';
-import { placeQuotedOrder, type ShownPrice } from './placeQuotedOrder';
+import { hasLanded, holdOrders, type Clicked, type ShownPrice } from './orders';
+import { placeQuotedOrder } from './placeQuotedOrder';
 import { noticeOf, type CastOrderNotice } from './useCastOrder';
 import { requestProfile, UNTOUCHED, type ProfileProblem } from './useProfileDraft';
 

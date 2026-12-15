@@ -51,14 +51,15 @@
 // profile/draft-N.md: the server records the answer the journal names (or, failing that, the child's
 // own tail) — never "the newest file in the folder" — judges a lost job by the worker's pid, never the
 // queuing server's, and refuses a save, a discard or a delete while it is pending — the paid answer
-// would be thrown away. GET …/profile shows the text a save would write, and its revision.
+// would be thrown away. GET …/profile shows the text a save would write, and its revision; an edit of it
+// (PUT) replaces the whole text, so like a selection it names the one it was based on (`expect`).
 //
 // THE SAVE (commit) runs in-process in one section: fold, refuse pending work, answer an earlier save
-// with its recorded result, check the person still sees the selection being saved (hero and views, in
-// order), persist the fold (so a replaced edit is set aside first), plan (planCommit: #10 cap, #11
-// prefix takeover, existing bytes), check the profile it would write is the revision the person read,
-// and only then applyCommit — which records the plan before the first copy, so a crash resumes the
-// same save and never overwrites a file (#12).
+// with its recorded result, check the person still sees what is being saved (the name, the style, hero and
+// views in order, their descriptions), persist the fold (so a replaced edit is set aside first), plan
+// (planCommit: #10 cap, #11 prefix takeover, existing bytes), check the profile it would write is the
+// revision the person read, and only then applyCommit — which records the plan before the first copy, so
+// a crash resumes the same save and never overwrites a file (#12).
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
@@ -733,6 +734,10 @@ export function createCastService({
       const { setAsideEdit: _done, ...profile } = draft.profile;
       next = { ...draft, profile };
     }
+    // updatedAt is the draft's revision (a page shows no price quoted on another one), so a change never stamps
+    // the time of the one before it, or earlier: two can share a millisecond, and the clock can step back.
+    const last = Date.parse(draft.updatedAt);
+    if (opts?.now && Date.parse(opts.now) <= last) opts = { ...opts, now: new Date(last + 1).toISOString() };
     const written = await writeDraft(dir, next, opts);
     forgetFacts(draft.id);
     return written;
@@ -1386,6 +1391,17 @@ export function createCastService({
     }
   }
 
+  /** The profile a save would write now, as GET …/profile shows it: a redraft that replaced the person's edit and
+   *  is not on disk yet is read as the save will read it. (Check profileFolder first.) */
+  const shownProfile = (dir, draft) => profileFor(dir, String(draft.brief?.name ?? '').trim(),
+    { maxBytes: PROFILE_READ_MAX, skipEdited: draft.profile?.setAsideEdit === true });
+  /** The revision of a profile text as an edit names it: the sha256 of all of it (`rev` is of the 4000 characters a
+   *  save keeps), and null for the template, which is no text of the draft's own and follows the name. */
+  const textRev = ({ source, raw }) => (source === 'template' ? null : sha256(raw));
+  /** The person's own text as its file has it, blank included; null without one, or when a redraft replaced it. */
+  const ownText = (dir, draft) => (draft.profile?.setAsideEdit ? null
+    : draftOwnFile(dir, PROFILE_EDITED, 'profile').then((file) => fs.promises.readFile(file, 'utf8')).catch(() => null));
+
   /** A profile job's state, on the global stream (the queue strip) and on the draft's own. */
   function profileStatus(draftId, runId, state, extra = {}) {
     const said = extra.message ? { message: clientText(extra.message) } : {};
@@ -1889,7 +1905,9 @@ export function createCastService({
      * What a batch body would cost on this draft, by the same planBatch (and the same price table)
      * that writes the request file a child executes — so the quote IS the order's figure. An unknown
      * price is null with unknownPrice, never 0. `quote` fingerprints the whole plan (quoteOf): the
-     * order sends it back and is refused if the plan changed in between. Spends nothing, writes nothing.
+     * order sends it back and is refused if the plan changed in between. `updatedAt` is the revision it
+     * priced: every change a plan reads moves it (save()), so a page that shows another revision shows no
+     * price until it has read this one. Spends nothing, writes nothing.
      */
     estimate(id, body) {
       const dir = dirOf(id);
@@ -1906,6 +1924,8 @@ export function createCastService({
           provider: plan.request.provider,
           ...(plan.skipped ? { skipped: plan.skipped } : {}),
           quote: quoteOf(draft, plan),
+          // the revision it was priced on: a page that shows another one is behind, and shows no price
+          updatedAt: draft.updatedAt,
         };
       });
     },
@@ -2035,6 +2055,7 @@ export function createCastService({
      *   text            that file as it is (the template's text for 'template')
      *   rev             the sha256 of the text a save writes (capped at 4000): POST …/commit confirms it
      *   capped          true when a save keeps less than `text`
+     *   textRev         the revision of `text` itself, null for the template: what an edit of it expects (PUT)
      */
     readProfile(id) {
       const dir = dirOf(id);
@@ -2063,34 +2084,53 @@ export function createCastService({
             const r = await profileFor(dir, name, { maxBytes: PROFILE_READ_MAX }).catch(() => null);
             if (r && sha256(r.text) === rec.profileSha256) text = r.raw;
           }
-          return { state: p.state ?? 'none', file: p.file ?? null, source: 'recorded', text, chars: text?.length ?? 0, rev: rec.profileSha256, capped: false };
+          return { state: p.state ?? 'none', file: p.file ?? null, source: 'recorded', text, chars: text?.length ?? 0, rev: rec.profileSha256, capped: false, textRev: null };
         }
-        const r = await profileFor(dir, String(draft.brief?.name ?? '').trim(), { maxBytes: PROFILE_READ_MAX, skipEdited: p.setAsideEdit === true });
+        const r = await shownProfile(dir, draft);
         return {
           state: p.state ?? 'none', file: p.file ?? null,
-          source: r.source, text: r.raw, chars: r.raw.length, rev: sha256(r.text), capped: r.text.trimEnd() !== r.raw.trimEnd(),
+          source: r.source, text: r.raw, chars: r.raw.length, rev: sha256(r.text), capped: r.text.trimEnd() !== r.raw.trimEnd(), textRev: textRev(r),
         };
       });
     },
 
     /**
-     * PUT …/profile {markdown ≤ 6000} — the person's own text, saved as profile/edited.md (which a save
-     * reads before any LLM draft). Free: a local file write. Refused while a profile draft is pending
-     * (its answer would land over this edit in the person's view), on a draft that is not open, and
+     * PUT …/profile {markdown ≤ 6000, expect?, pending?} — the person's own text, saved as profile/edited.md
+     * (which a save reads before any LLM draft). Free: a local file write. Refused while a profile draft is
+     * pending (its answer would land over this edit in the person's view), on a draft that is not open, and
      * when profile/ is not a real folder inside the draft. Blank text is no edit: the newest LLM draft
      * (if any) is what a save would use, and the profile says so.
+     * It replaces the whole text, so `expect` names the one it was based on: the `textRev` GET …/profile or
+     * the last PUT gave (null: the template, no text of its own). When the draft holds another text by now —
+     * another tab's, a new LLM draft — it is a 409 and nothing is written. Unless the draft holds this very
+     * text (a save whose answer was lost, sent again), or `pending`: the text of this page's last save that
+     * got no answer, which may have landed. Without `expect` the text is replaced as it is.
+     * {draft, textRev}: textRev is the revision of the text the draft holds now — the next edit's `expect`.
      */
     saveProfile(id, body) {
       const dir = dirOf(id);
-      checkFields(body, { markdown: 'string!' }, 'a profile edit');
-      if (body.markdown.length > PROFILE_EDIT_MAX) {
-        throw bad(`the profile is ${body.markdown.length} characters — the limit is ${PROFILE_EDIT_MAX}`, 'shorten it (a save keeps the first 4000: profiles ride along in every planner prompt) — nothing was written');
+      checkFields(body, { markdown: 'string!', expect: 'string|null', pending: 'string' }, 'a profile edit');
+      for (const text of [body.markdown, body.pending ?? '']) {
+        if (text.length > PROFILE_EDIT_MAX) {
+          throw bad(`the profile is ${text.length} characters — the limit is ${PROFILE_EDIT_MAX}`, 'shorten it (a save keeps the first 4000: profiles ride along in every planner prompt) — nothing was written');
+        }
       }
+      if (typeof body.expect === 'string' && !/^[0-9a-f]{64}$/.test(body.expect)) {
+        throw bad('expect must be the textRev GET …/profile gave for the text this edit replaces (null for the template)', 'nothing was written');
+      }
+      let after = null;
       return mutate(id, async (draft) => {
         assertOpen(draft, 'edited');
         assertNotExtend(draft, 'nothing was written');
         assertNoProfileJob(draft, 'nothing was written');
         const folder = await profileFolder(dir, { create: true });
+        if (body.expect !== undefined && textRev(await shownProfile(dir, draft)) !== body.expect) {
+          const own = await ownText(dir, draft);
+          if (own === null || (own !== body.markdown && own !== body.pending)) {
+            throw conflict('the profile changed since this page showed it (in another tab, or a new draft landed) — nothing was written',
+              'read it again (GET …/profile), and edit that one');
+          }
+        }
         // A redraft that landed over an earlier edit and is not on disk yet: that edit is set aside
         // first, as save() would have — kept, never overwritten by this one.
         const { setAsideEdit: setAside, ...p } = draft.profile ?? {};
@@ -2098,7 +2138,7 @@ export function createCastService({
         await replaceFile(path.join(folder, 'edited.md'), body.markdown);
         const drafts = Array.isArray(p.drafts) ? p.drafts : [];
         const blank = !body.markdown.trim();
-        return {
+        const next = {
           ...draft,
           profile: {
             ...p,
@@ -2107,18 +2147,20 @@ export function createCastService({
             error: null,
           },
         };
-      });
+        after = textRev(await shownProfile(dir, next));
+        return next;
+      }).then((out) => ({ ...out, textRev: after }));
     },
 
     /**
-     * POST …/commit {expect:{name, hero, views, descriptions, profile}} — save the draft as a character
+     * POST …/commit {expect:{name, style, hero, views, descriptions, profile}} — save the draft as a character
      * (create mode). Free: local file writes only. ONE section (mutex + lock):
      *   1. fold and reconcile;  2. already saved → 200 with the recorded result (nothing written);
      *   3. 409 while a batch or a profile draft is pending;
      *   4. `expect` must be everything of the save the person reviewed, as the draft stores it now: the
-     *      character's name (it names every file), the hero and the views IN ORDER (each becomes a
-     *      numbered reference file), and the one-line descriptions of those images (their sidecars) —
-     *      else a 409 says what changed (another tab can change any of them);
+     *      character's name (it names every file), the art style (kept for new views), the hero and the
+     *      views IN ORDER (each becomes a numbered reference file), and the one-line descriptions of
+     *      those images (their sidecars) — else a 409 says what changed (another tab can change any of them);
      *   5. the fold is persisted FIRST — a redraft that replaced the person's edit sets the edit aside
      *      here — so the plan reads the profile the page shows, never an edit that was replaced;
      *   6. planCommit (the 7-reference cap, the name, #11 prefix takeover both ways, files already
@@ -2133,8 +2175,8 @@ export function createCastService({
     commit(id, body) {
       const dir = dirOf(id);
       checkFields(body, { expect: 'object!' }, 'a save');
-      checkFields(body.expect, { name: 'string!', hero: 'string!', views: 'array!', descriptions: 'object!', profile: 'string!' }, 'expect');
-      const { name: wantName, hero, views: wantViews, descriptions: wantDescriptions, profile: wantProfile } = body.expect;
+      checkFields(body.expect, { name: 'string!', style: 'string|null!', hero: 'string!', views: 'array!', descriptions: 'object!', profile: 'string!' }, 'expect');
+      const { name: wantName, style, hero, views: wantViews, descriptions: wantDescriptions, profile: wantProfile } = body.expect;
       if (!IMAGE_ID_RE.test(hero)) throw bad(`expect.hero: not an image id (${JSON.stringify(hero).slice(0, 40)})`, 'image ids look like i003');
       if (wantViews.length > MAX_REFS - 1 || !wantViews.every((v) => typeof v === 'string' && IMAGE_ID_RE.test(v))) {
         throw bad(`expect.views must be the view image ids in order (at most ${MAX_REFS - 1})`, 'e.g. ["i004", "i005"] — nothing was written');
@@ -2166,6 +2208,9 @@ export function createCastService({
             if (name !== wantName.trim()) {
               throw conflict('the character\'s name changed since this page showed it — nothing was saved',
                 `this draft now saves as ${JSON.stringify(name)}: reload it, check the name, and save again`);
+            }
+            if ((folded.brief?.style ?? null) !== style) {
+              throw conflict('the art style changed since this page showed it — nothing was saved', 'reload the draft, check the style, and save again');
             }
             const sel = folded.selection ?? {};
             const views = Array.isArray(sel.views) ? sel.views : [];

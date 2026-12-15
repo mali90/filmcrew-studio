@@ -16,6 +16,7 @@
 import { describe, expect, it } from 'vitest';
 import type { CastBatch, CastDraft, CastImage, CastViewId, CastViewRequest } from '../../../shared/api-types';
 import { STYLE_PRESETS } from '../../../shared/cast-styles';
+import { imageModelLabel } from '../../../shared/image-models';
 // The engine's own prompt: the words of a custom view are read back out of what it really asks for.
 import { viewPrompt } from '../../../../src/lib/cast-prompts.js';
 import { makeCastBatch, makeCastDraft, makeCastImage } from '../test/fixtures';
@@ -150,6 +151,24 @@ describe('openForBatch', () => {
     expect(openViews(draftOf(images, views, batch))).toEqual([]);
   });
 
+  it.each([
+    ['refused', refused, 'It may still bill'],
+    ['perhaps made and billed', lost, 'Check again fetches the result'],
+    ['perhaps made, with nothing to ask about', { ...lost, status: 'failed' as const, error: { kind: 'ambiguous', message: 'reset' } }, 'look for it in your fal.ai dashboard'],
+  ])('nor one that was %s, when the redraw after it failed or was never sent — and the slot still says so', (_what, first, says) => {
+    const notSent = { status: 'not-sent' as const, url: null, provenance: unsent };
+    for (const [then, over, state] of [['failed', failed, 'failed'], ['called off', notSent, 'cancelled']] as const) {
+      const draft = draftOf([view('i003', 'profile', first), view('i006', 'profile', { batchId: 'b003', ...over })], [], { state: 'failed' }, [{ id: 'b003', kind: 'views', state }]);
+      expect(openViews(draft), then).toEqual(['three-quarter', 'full-body']);
+      const slot = slotOf(buildSlots(draft), 'profile');
+      expect(slot.troubles[0]!.words.join(' '), then).toContain(says);
+      expect(slot.request, 'another try is this slot\'s own').toEqual({ view: 'profile' });
+    }
+    // drawn from the other look, it says nothing about one from this
+    const other = draftOf([view('i003', 'profile', { ...first, parentId: OLD }), view('i006', 'profile', { batchId: 'b003', ...failed })], [], { state: 'failed' }, [{ id: 'b003', kind: 'views', state: 'failed' }]);
+    expect(openViews(other)).toContain('profile');
+  });
+
   it('a stale slot is open until its redraw is ordered, and what became of that redraw decides', () => {
     const stale = view('i003', 'three-quarter', { parentId: OLD });
     const redrawn = (over: Partial<CastImage>, state: CastBatch['state']) => draftOf(
@@ -178,6 +197,36 @@ describe('openForBatch', () => {
     expect(slot.state).toBe('done');
     expect(slot.troubles).toMatchObject([{ state: 'unknown', canCheck: true, checking: false }]);
   });
+});
+
+describe('images of a view that can still be fetched', () => {
+  const checks = (draft: CastDraft, v: CastViewId) => slotOf(buildSlots(draft), v).troubles.filter((t) => t.canCheck).map((t) => [t.image.id, t.image.batchId]);
+
+  it('each batch that has one can be asked about, not only the newest; a check asks for all of its batch, so once is enough', () => {
+    const two = [view('i003', 'profile', lost), view('i006', 'profile', { batchId: 'b003', ...lost })];
+    const b003 = [{ id: 'b003', kind: 'views' as const, state: 'failed' as const }];
+    expect(checks(draftOf(two, [], { state: 'failed' }, b003), 'profile')).toEqual([['i003', 'b002'], ['i006', 'b003']]);
+    expect(checks(draftOf([...two, view('i007', 'profile', { batchId: 'b003', ...lost })], [], { state: 'failed' }, b003), 'profile')).toEqual([['i003', 'b002'], ['i007', 'b003']]);
+    expect(checks(draftOf([...two, view('i008', 'profile', { batchId: 'b004' })], ['i008'], { state: 'failed' }, [...b003, { id: 'b004', kind: 'views' }]), 'profile'), 'and whatever came of a later one').toHaveLength(2);
+  });
+
+  it('also a custom view in other words than the one in the slot, which then says which one that is', () => {
+    const draft = draftOf([custom('i006', 'asleep', lost), custom('i007', 'waving', { batchId: 'b003' })], ['i007'], { state: 'failed' }, [{ id: 'b003', kind: 'views' }]);
+    const slot = slotOf(buildSlots(draft), 'custom');
+    expect(slot).toMatchObject({ hint: 'waving', state: 'done' });
+    expect(slot.troubles.map((t) => [t.canCheck, t.words[0]])).toEqual([[true, '“asleep”']]);
+  });
+});
+
+it('an image of a custom model is named by the endpoint it was sent to, whatever the draft has picked since', () => {
+  const sent = draftOf([view('i003', 'profile', { ...refused, provenance: { ...makeCastImage().provenance, model: 'custom@fal', target: 'old-model/edit' } })], [], { state: 'failed' });
+  const name = imageModelLabel('custom@fal', { family: 'gpt-image', t2i: 'old-model/edit', edit: null }); // as everywhere else
+  for (const now of [
+    { model: 'custom@fal', custom: { provider: 'fal', family: 'gpt-image', t2i: 'new-model', edit: 'new-model/edit' } },
+    { model: 'nano-banana-3@fal', custom: null },
+  ]) {
+    expect(slotOf(buildSlots({ ...sent, ...now }), 'profile').troubles[0]!.words[0], now.model).toContain(`${name} on fal.ai refused this image`);
+  }
 });
 
 describe('a view that was asked about again', () => {

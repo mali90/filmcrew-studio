@@ -3,7 +3,7 @@
 // same draft may be open in another tab. So a write says which set it was worked out from (`expect`), the server
 // refuses it when the draft holds another by now, and the change is then worked out anew from the draft as it
 // is — never an old look put back, nor a view that has just arrived dropped. `change` may therefore run more than
-// once, and does nothing but answer.
+// once, and does nothing but answer: what to write, null to leave it, or (thrown) why it is not to be done any more.
 //
 // Writes take turns, so that the next one starts from what the last one left. It is all free, and says "this is
 // the set now": writing the same thing twice does no harm.

@@ -3,8 +3,8 @@
 // that stands in its way, and every way its answer can go wrong.)
 //
 // SPEC (A3-7, ux-spec §3.5, HANDOVER §3 "Save"):
-//   · POST …/commit {expect} carries exactly what this page shows: the stored name, the look, the views in
-//     their order, the descriptions of those images that have one, and the revision of the profile text
+//   · POST …/commit {expect} carries exactly what this page shows: the stored name, the style, the look, the views
+//     in their order, the descriptions of those images that have one, and the revision of the profile text
 //   · nothing is sent while something on screen is still on its way to the draft or from it: a name, the last
 //     words of the profile — and the blank profile is another one after a rename
 //   · the set is the draft's: a view that arrives meanwhile is in it, and so in the save; this step writes none
@@ -19,7 +19,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { CastBatch, CastBatchKind, CastCommitExpect, CastDraft, CastImage, CastProfileView, PatchCastDraftBody } from '../../../../../shared/api-types';
 import { changesIn, gate, ordersIn, recordRequests, refusal, requestsTo, type SeenRequest } from '../../../test/cast';
 import { arrivedAt, cameBy, focusedOnStep, here, railButton, renderCreator, stepButton, stepHeading } from '../../../test/creator';
-import { CAST_DRAFT_ID as D, makeCastBatch, makeCastDraft, makeCastImage, makeCastProfile } from '../../../test/fixtures';
+import { CAST_DRAFT_ID as D, makeCastBatch, makeCastDraft, makeCastImage, makeCastProfile, textRevOf } from '../../../test/fixtures';
 import { MockEventSource } from '../../../test/mock-event-source';
 import { http, HttpResponse, server } from '../../../test/msw';
 import { installStorage, PAID_CONFIRMED } from '../../../test/storage';
@@ -62,7 +62,8 @@ function serve(draft: CastDraft = complete(), commit: (n: number, expect: CastCo
     http.get('/api/cast/drafts/:id/profile', () => HttpResponse.json(profile())),
     http.put('/api/cast/drafts/:id/profile', async ({ request }) => {
       state.edited = ((await request.json()) as { markdown: string }).markdown;
-      return change({ profile: { ...state.draft.profile, state: 'edited', file: 'profile/edited.md' } });
+      change({ profile: { ...state.draft.profile, state: 'edited', file: 'profile/edited.md' } });
+      return HttpResponse.json({ draft: state.draft, textRev: profile().textRev });
     }),
     http.patch('/api/cast/drafts/:id', async ({ request }) => {
       const { brief } = (await request.json()) as PatchCastDraftBody;
@@ -112,7 +113,7 @@ describe('Save — what it sends', () => {
     act(() => { button.click(); button.click(); }); // with no time for the page to show the first
     await arrivedAt('/cast/bea?welcome=1');
     expect(cameBy(), 'Back does not lead into a draft that is done with').toBe('REPLACE');
-    expect(commits(seen)).toEqual([{ name: 'Bea', hero: 'i002', views: ['i007', 'i005', 'i006'], descriptions: { i002: 'front, smiling', i006: 'side on' }, profile: rev() }]);
+    expect(commits(seen)).toEqual([{ name: 'Bea', style: '3d-animated', hero: 'i002', views: ['i007', 'i005', 'i006'], descriptions: { i002: 'front, smiling', i006: 'side on' }, profile: rev() }]);
     expect(changesIn(seen)).toHaveLength(1);
     expect(ordersIn(seen)).toEqual([]);
     expect(screen.queryByRole('alert')).not.toBeInTheDocument();
@@ -168,7 +169,8 @@ describe('Save — what it sends', () => {
       const { markdown } = (await request.json()) as { markdown: string };
       await opened;
       state.edited = markdown;
-      return change({ profile: { ...state.draft.profile, state: 'edited', file: 'profile/edited.md' } });
+      change({ profile: { ...state.draft.profile, state: 'edited', file: 'profile/edited.md' } });
+      return HttpResponse.json({ draft: state.draft, textRev: textRevOf(markdown) });
     }));
     await openStep('profile');
     const box = await screen.findByRole('textbox', { name: 'Profile text' });

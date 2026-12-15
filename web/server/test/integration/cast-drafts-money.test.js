@@ -272,6 +272,46 @@ test('an order for views is bound to nothing else of the draft: looks, another v
   }
 });
 
+// A quote binds what is bought, not what the person sees beside the price: asked for after another tab changed the
+// draft, it is a good quote for a draft this page does not show. So an estimate says which revision it priced, and the
+// page holds the price back until it shows that one — which rests on every change a plan reads moving the revision.
+test('an estimate names the revision of the draft it priced, and every write an order depends on moves it — forward, whatever the clock says', async () => {
+  const d = await S.newDraft({ name: 'Revisions', model: SUNBURST_FAL });
+  await S.seedImages(d.id, 2);
+  const looks = { kind: 'looks', count: 1 };
+  const priced = async () => {
+    const r = await api.post(`/api/cast/drafts/${d.id}/estimate`, looks);
+    assert.equal(r.statusCode, 200, r.body);
+    assert.equal(r.json().updatedAt, (await S.view(d.id)).updatedAt, 'the one a page that reads the draft now shows');
+    return r.json().updatedAt;
+  };
+  let last = await priced();
+  const moves = async (what, write) => {
+    const r = await write();
+    assert.ok(r.statusCode < 300, `${what}: ${r.statusCode} ${r.body}`);
+    const now = await priced();
+    assert.ok(now > last, `${what}: ${last} → ${now}`);
+    last = now;
+  };
+  const patch = (body) => () => api.patch(`/api/cast/drafts/${d.id}`, body);
+  const select = (body) => () => api.put(`/api/cast/drafts/${d.id}/selection`, body);
+  await moves('the description', patch({ brief: { description: 'A day-shift baker' } }));
+  await moves('how they look', patch({ brief: { look: 'a grey bun' } }));
+  await moves('the style', patch({ style: 'anime' }));
+  await moves('the model', patch({ model: 'nano-banana-3@fal' }));
+  await moves('the chosen look', select({ hero: 'i001', views: [] }));
+  await moves('another one', select({ hero: 'i002', views: [] }));
+  await moves('an order', () => S.order(d.id, { ...looks, clientToken: token() }));
+  await S.waitBatch(d.id, 'b001');
+  await S.waitIdle(d.id);
+
+  const ahead = '2099-01-01T00:00:00.000Z'; // written while the clock was ahead
+  fs.writeFileSync(path.join(S.draftDir(d.id), 'draft.json'), JSON.stringify({ ...S.draftJson(d.id), updatedAt: ahead }));
+  last = await priced();
+  assert.equal(last, ahead);
+  await moves('a change after the clock went back', patch({ brief: { description: 'A night-shift baker' } }));
+});
+
 test('the bodiless routes take NO body — a cancel, a "Check again", a discard and a profile draft sent with options are a 400 that changes nothing (an option is refused, never dropped)', async () => {
   const d = await S.newDraft({ name: 'Bodiless', model: SUNBURST_FAL });
   // An ended batch whose one image the provider accepted and nobody fetched. Without the guards, each
@@ -415,7 +455,7 @@ test('#9 traversal: draft ids that try to walk out are 400/404 on every route �
       ['PUT', `/api/cast/drafts/${id}/selection`, { hero: null, views: [] }],
       ['POST', `/api/cast/drafts/${id}/profile`, { clientToken: token() }],
       ['PUT', `/api/cast/drafts/${id}/profile`, { markdown: 'x' }],
-      ['POST', `/api/cast/drafts/${id}/commit`, { expect: { name: 'x', hero: 'i001', views: [], descriptions: {}, profile: NO_REV } }],
+      ['POST', `/api/cast/drafts/${id}/commit`, { expect: { name: 'x', style: 'anime', hero: 'i001', views: [], descriptions: {}, profile: NO_REV } }],
       ['POST', `/api/cast/drafts/${id}/discard`, {}],
       ['GET', `/api/cast/drafts/${id}/events`],
     ]) {

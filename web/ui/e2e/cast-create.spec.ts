@@ -19,6 +19,8 @@
 //   8. a batch waiting in the queue is called off from Home before anything of it is sent, and the one that
 //      was drawing says it is ready, with the way back to its draft
 //   9. looks ordered on Segmind are submitted there and not at fal, and its receipts replace the estimate
+//  10. a second tab that has not heard of an order sells nothing at a price for a draft it does not show
+//  11. words typed the moment before a reload are on the draft after it
 // The render counter never moves in any of it.
 // Needs two demo hooks (specified in web/server/test/unit/demo-cast-hooks.test.js):
 //   GET /__demo/image-requests  {fal: [{path, inputs: [sha256]}], segmind: […]} — one row per image submit
@@ -362,6 +364,41 @@ test('a draft that changed since the price was shown: the order buys nothing, an
   expect(answers).toEqual([409, 202]);
   expect(await asked(request)).toEqual(imagesMore(before, 2));
   for (const r of (await imageRequests(request)).fal.slice(requestsBefore)) expect(r.path, 'on the model the new price is for').toMatch(/nano-banana-3/);
+});
+
+test('views ordered in one tab are not for sale in another that has not heard of it: it reads the draft first, and shows them', async ({ page, request, context }) => {
+  const id = await drawLooks(page, unique('Bea'), 2);
+  await chooseSecondLook(page, request);
+  const deaf = await context.newPage();
+  await deaf.route(/\/api\/(cast\/drafts\/[^/]+\/)?events$/, (route) => route.abort());
+  await deaf.goto(`/cast/drafts/${id}`);
+  await expect(deaf.getByRole('button', { name: /^generate 3 views\b/i })).toBeEnabled();
+  await step(deaf, 'Look').click();
+  await expect(heading(deaf, 'Pick a look')).toBeVisible();
+
+  await drawViews(page, request, id);
+  const before = await asked(request);
+  await step(deaf, 'Views').click(); // it asks for the price now, and the server's is for another draft than this one
+  await expect(deaf.getByRole('button', { name: 'Three-quarter view, done, take 1 of 1' })).toBeVisible();
+  await expect(deaf.getByRole('button', { name: /^generate \d views?\b/i })).toHaveCount(0);
+  expect((await draft(request, id)).batches.map((b) => b.kind)).toEqual(['looks', 'views']);
+  expect(await asked(request), 'looking buys nothing').toEqual(before);
+});
+
+test('words typed the moment before a reload are there after it: the description, and the profile text', async ({ page, request }) => {
+  await drawLooks(page, unique('Bea'), 1);
+  const who = page.getByLabel(/who are they/i);
+  await step(page, 'Describe').click();
+  await who.fill('A day-shift baker who hums');
+  await page.reload();
+  await expect(who).toHaveValue('A day-shift baker who hums');
+  const text = page.getByRole('textbox', { name: 'Profile text' });
+  await step(page, 'Profile').click();
+  await expect(text).toBeEditable();
+  await text.fill('# Bea\n\nShe hums.');
+  await page.reload();
+  await expect(text).toHaveValue('# Bea\n\nShe hums.');
+  expect((await (await request.get(`/api/cast/drafts/${await draftId(page)}/profile`)).json()).text).toBe('# Bea\n\nShe hums.');
 });
 
 test('an image that was accepted and never came back is fetched by "Check again", never bought again', async ({ page, request }) => {

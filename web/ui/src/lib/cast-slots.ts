@@ -11,15 +11,15 @@
 // Two rules carry the money:
 //   · a slot is `open` (counted by the one button that fills the set) only while the draft has no picture of that
 //     view from the chosen look — in the set, kept beside it or on its way: what is there is not for sale again.
-//     And never after a refusal or an outcome nobody knows. Another take, and another try at those, is a decision
-//     of its own, made on that slot;
+//     And never once an attempt at it was refused or has an outcome nobody knows, whatever was tried after that.
+//     Another take, and another try at those, is a decision of its own, made on that slot;
 //   · a view is drawn from the chosen look, so one drawn from an earlier look is `stale`. It stays where it is
 //     until the person redraws it, or puts one of the chosen look in its place.
 import type { CastBatch, CastDraft, CastImage, CastViewId, CastViewRequest, ImageShape } from '../../../shared/api-types';
 import { DEFAULT_VIEWS, VIEWS, viewTextOfPrompt } from '../../../shared/cast-styles';
-import { shapeFor, type CustomImageModel } from '../../../shared/image-models';
+import { shapeFor } from '../../../shared/image-models';
 import { MAX_REFS } from './cast-limits';
-import { canCheck, checksOn, failureCopy, isUsableLook, modelNames, plural, refusalCopy, tileCost, tileStateOf, unknownCopy, unsentCopy, type TileState } from './cast-tiles';
+import { canCheck, checksOn, failureCopy, isUsableLook, makerOf, plural, refusalCopy, tileCost, tileStateOf, unknownCopy, unsentCopy, type TileState } from './cast-tiles';
 
 // ── The slots ─────────────────────────────────────────────────────────────────────────────────
 
@@ -71,7 +71,7 @@ const textOf = (image: CastImage | null | undefined): string | null => (image?.p
 /** Front, the three default views, then the extra ones — in send order, each view once, so there are never more
  *  than MAX_REFS. An extra view has its slot while it is in the set, while something of it is on its way or can
  *  still be fetched, and while the person has only `added` it: a picture of one that was taken out is no reason. */
-export function buildSlots(draft: Draft, added: CastViewRequest[] = [], custom?: CustomImageModel | null): Slot[] {
+export function buildSlots(draft: Draft, added: CastViewRequest[] = []): Slot[] {
   const { hero, views } = draft.selection;
   return VIEWS.flatMap(({ id: view, label, hint }): Slot[] => {
     const shape = shapeFor(view);
@@ -93,11 +93,11 @@ export function buildSlots(draft: Draft, added: CastViewRequest[] = [], custom?:
     const chosen = drawn.find((i) => views.includes(i.id)) ?? null;
     const busy = drawn.filter(isPending).at(-1);
     const asked = added.find((a) => a.view === view);
-    const doubt = drawn.filter(isLost).at(-1);
-    if (extra && !chosen && !busy && !asked && !doubt) return [];
+    const lost = drawn.filter(isLost); // of any look, in any words: each was paid for, perhaps, and can still be fetched
+    if (extra && !chosen && !busy && !asked && !lost.length) return [];
     // Custom views of other words are other views: they are not takes of this one.
     const about = chosen ?? busy;
-    const text = view !== 'custom' ? null : about ? textOf(about) : asked?.text ?? textOf(doubt);
+    const text = view !== 'custom' ? null : about ? textOf(about) : asked?.text ?? textOf(lost.at(-1));
     const all = text ? drawn.filter((i) => (textOf(i) ?? text) === text) : drawn;
 
     const takes = all.filter(isUsableLook);
@@ -118,26 +118,30 @@ export function buildSlots(draft: Draft, added: CastViewRequest[] = [], custom?:
               : chosen ? 'done' : 'empty';
     const request: CastViewRequest | null = view !== 'custom' ? { view } : text ? { view, text } : null;
 
-    const lost = all.filter(isLost).at(-1);
+    const risky = fromLook.filter((i) => stateOf(i) === 'refused' || stateOf(i) === 'unknown'); // made or billed, perhaps
     const missed = last && (lastState === 'refused' || lastState === 'failed' || lastState === 'unknown') ? last : undefined;
-    const troubles = [...new Set([lost, missed])].flatMap((image): SlotTrouble[] => {
+    // One of each batch that can be asked about (a check asks for all of it), why the button that fills the set
+    // leaves this slot out, and how the last attempt ended.
+    const told = [...new Map(lost.map((i) => [i.batchId, i])).values(), current ? undefined : risky.at(-1), missed];
+    const troubles = [...new Set(told)].flatMap((image): SlotTrouble[] => {
       if (!image) return [];
-      const { model, provider } = modelNames(image.provenance?.model ?? batchOf(image)?.model ?? 'The image model', custom);
+      const { model, provider } = makerOf(image, batchOf(image));
       const who = provider ?? 'the provider';
       const { checking, answered } = checksOn(draft, image.id);
       const outcome = stateOf(image) as SlotTrouble['state'];
       const words = outcome === 'refused' ? [refusalCopy(image, model, who)]
         : outcome === 'failed' ? [failureCopy(image, who)]
           : unknownCopy(who, { canCheck: canCheck(image), answered: answered && !checking });
-      return [{ image, state: outcome, words, canCheck: canCheck(image), checking }];
+      const other = view === 'custom' && textOf(image) !== text ? textOf(image) : null;
+      return [{ image, state: outcome, words: other ? [`“${other}”`, ...words] : words, canCheck: canCheck(image), checking }];
     });
     const priced = pending ?? chosen ?? onItsWay ?? (state === 'empty' ? undefined : last);
     return [{
       view, label, shape,
       hint: kept ? `${plural(takes.length, 'take')} kept, not in the set` : state === 'cancelled' && last ? unsentCopy(last, batchOf(last)) : text ?? hint,
       extra, locked: false, request, takes, current, chosen, state, stale, coming: !!pending,
-      open: !!request && !pending && !holds && !current && lastState !== 'refused' && lastState !== 'unknown',
-      removable: !!chosen || (!!asked && !busy && !lost),
+      open: !!request && !pending && !holds && !current && !risky.length,
+      removable: !!chosen || (!!asked && !busy && !lost.length),
       troubles,
       cost: priced ? tileCost(priced, batchOf(priced)) : null,
     }];

@@ -7,6 +7,7 @@ import { Link } from 'react-router-dom';
 import { useQuery, type UseQueryResult } from '@tanstack/react-query';
 import type { CastDraft, CastImageModelsResponse } from '../../../../../shared/api-types';
 import { api } from '../../../api/client';
+import { draftModelNames } from '../../../lib/cast-tiles';
 import { PaidButton } from '../../run/review/PaidButton';
 import { Button } from '../../ui/Button';
 import { AutosaveTrouble, NOT_SAVED } from './AutosaveTrouble';
@@ -28,17 +29,18 @@ export const CLOSED = 'This draft is closed — nothing more can be generated in
 export const isBlank = (brief: CreatorBrief) => !brief.description.trim() && !brief.look.trim();
 
 /** The model the next batch runs on, and why it could not run right now. */
-function modelInUse(models: CastImageModelsResponse, brief: CreatorBrief) {
+function modelInUse(models: CastImageModelsResponse, brief: CreatorBrief, draft: CastDraft | null) {
   const model = brief.model ?? models.default;
   const option = modelOptions(models).find((o) => o.id === model);
-  const maker: OrderMaker = { modelLabel: option?.label ?? model, providerLabel: option?.providerLabel ?? 'its provider', reportsBilled: option?.billedCost };
+  const names = draftModelNames(model, draft, models.custom);
+  const maker: OrderMaker = { modelLabel: names.model, providerLabel: names.provider ?? 'its provider', reportsBilled: option?.billedCost };
   return { model, option, maker, blocked: option?.available ? null : option?.reason ?? 'Pick an image model in Options.' };
 }
 
 /** What any order on this draft is priced against; null while the models are not read. */
 export function draftTerms(draft: CastDraft, brief: CreatorBrief, autosave: DraftAutosave, models: CastImageModelsResponse | undefined): DraftTerms | null {
   if (!models) return null;
-  const { maker, blocked } = modelInUse(models, brief);
+  const { maker, blocked } = modelInUse(models, brief, draft);
   // what is kept back is not in the quote either, so a price would never come
   const held = !autosave.held ? null : brief.description.trim() ? FIX_NAME : DESCRIBE_FIRST;
   return { ...maker, blocked: held ?? blocked, draftId: draft.id, saved: autosave.saved, updatedAt: autosave.updatedAt, batches: draft.batches };
@@ -90,7 +92,7 @@ export function GenerateLooks({ label, onPlaced, className, footer, ...props }: 
       </div>
     );
   } else {
-    const { model, option, maker, blocked: unavailable } = modelInUse(models, brief);
+    const { model, option, maker, blocked: unavailable } = modelInUse(models, brief, draft);
     // On a draft the server asks for the description itself; before one, either field will do (first-batch.ts).
     const undescribed = draft ? !brief.description.trim() : isBlank(brief);
     const blocked = undescribed ? DESCRIBE_FIRST : nameIssue(brief.name) ? FIX_NAME : null;

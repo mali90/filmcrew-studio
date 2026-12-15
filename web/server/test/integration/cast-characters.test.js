@@ -373,14 +373,37 @@ async function waitUntil(fn, what, timeoutMs = 10000) {
   }
 }
 
-test('POST /api/queue/:queueId/cancel takes no body — a cancel sent with options is a 400 that cancels NOTHING', async () => {
+// Two mints of one character share a run id, and queue ids start at j1 again with the server: only both name one job.
+test('POST /api/queue/:queueId/cancel with {runId}: the job with that queue id, if it is that run\'s — of two mints for one character the one that was meant; anything else is a 404 that cancels NOTHING', async () => {
+  holdMints = true;
+  try {
+    const ids = [];
+    for (let n = 0; n < 2; n += 1) ids.push((await mintVoice('Echo')).json().queued.id);
+    await sleep(50);
+    const [running, waiting] = ids;
+    const cancel = (id, runId) => post(`/api/queue/${id}/cancel`, { runId });
+    for (const [id, runId] of [[waiting, 'voice-Other'], [running, 'voice-Other'], ['voice-Echo', 'voice-Echo'], ['j999999', 'voice-Echo']]) {
+      const r = await cancel(id, runId);
+      assert.equal(r.statusCode, 404, `${id} of ${runId} → ${r.statusCode} ${r.body}`);
+    }
+    assert.deepEqual(queued().map((j) => j.id), ids, 'both are there');
+    const r = await cancel(waiting, 'voice-Echo');
+    assert.equal(r.statusCode, 200, r.body);
+    assert.equal(r.json().jobId, waiting);
+    assert.deepEqual(queued().map((j) => j.id), [running], 'and the one that runs goes on');
+    assert.equal((await cancel(running, 'voice-Echo')).statusCode, 200);
+    await waitUntil(() => !queued().length, 'the running mint to stop');
+  } finally { holdMints = false; }
+});
+
+test('POST /api/queue/:queueId/cancel takes no other body — a cancel sent with options is a 400 that cancels NOTHING', async () => {
   holdMints = true;
   try {
     const mint = await mintVoice('Delta');
     assert.equal(mint.statusCode, 202, mint.body);
     const qid = mint.json().queued.id;
     await sleep(50);
-    for (const payload of [{ force: true }, ['all'], { runId: 'voice-Delta' }]) {
+    for (const payload of [{ force: true }, ['all'], { runId: 'voice-Delta', force: true }, { runId: 7 }]) {
       const r = await app.inject({ method: 'POST', url: `/api/queue/${qid}/cancel`, payload });
       assert.equal(r.statusCode, 400, `${JSON.stringify(payload)} → ${r.statusCode} ${r.body}`);
       assert.ok(queued().some((j) => j.id === qid), `${JSON.stringify(payload)}: the job is untouched`);

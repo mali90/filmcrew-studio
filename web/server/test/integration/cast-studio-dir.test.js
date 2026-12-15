@@ -129,7 +129,7 @@ test('PROFILES_DIR / ELEMENTS_REFERENCES_DIR in the project .env: a character sa
     });
     assert.equal((await inject('PUT', `/api/cast/drafts/${id}/selection`, { hero: 'i001', views: [] })).statusCode, 200);
     const rev = (await inject('GET', `/api/cast/drafts/${id}/profile`)).json().rev;
-    const saved = await inject('POST', `/api/cast/drafts/${id}/commit`, { expect: { name: 'Envy', hero: 'i001', views: [], descriptions: {}, profile: rev } });
+    const saved = await inject('POST', `/api/cast/drafts/${id}/commit`, { expect: { name: 'Envy', style: d.brief.style, hero: 'i001', views: [], descriptions: {}, profile: rev } });
     assert.equal(saved.statusCode, 201, saved.body);
     assert.ok(fs.existsSync(path.join(profiles, 'envy.md')), 'the profile is in PROFILES_DIR');
     assert.ok(fs.existsSync(path.join(refs, 'envy-01.png')), 'the reference is in ELEMENTS_REFERENCES_DIR');

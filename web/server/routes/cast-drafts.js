@@ -7,7 +7,7 @@
 // config.js (the demo server points the transports at its mocks after app.js loads).
 //
 // Every route states its own small body ceiling. The largest legitimate body here (a brief: 2000 +
-// 1000 characters, or a profile edit of 6000) is a few dozen KiB even fully escaped; the server-wide
+// 1000 characters, or a profile edit: one text of 6000, or two) is a few dozen KiB; the server-wide
 // 8 MiB is sized for screenplay prompts and would let a stray client post megabytes into a draft. A
 // body past it is refused by the parser before any handler runs, so nothing is written.
 
@@ -62,17 +62,19 @@ export function registerCastDraftRoutes(app) {
   app.put('/api/cast/drafts/:id/selection', opts, async (req) => castSvc.select(req.params.id, req.body));
 
   // Draft the profile with the person's LLM: 202 {queued, profile, note} — one LLM call, no image
-  // spend (never "free"). The edit is a local file write: {draft}.
+  // spend (never "free").
   // {clientToken}: one per click — the same token again answers 200 {duplicate:true} and calls nothing.
   app.post('/api/cast/drafts/:id/profile', opts, async (req, reply) => {
     const out = await castSvc.enqueueProfile(req.params.id, req.body);
     return reply.code(out.duplicate ? 200 : 202).send(out);
   });
+  // {markdown, expect?, pending?}: an edit, a local file write, and the revision of the text it was based on — a 409
+  // when the draft holds another by now. Answers {draft, textRev}: what the next edit expects.
   app.put('/api/cast/drafts/:id/profile', opts, async (req) => castSvc.saveProfile(req.params.id, req.body));
-  // The text a save would write, to review and edit: {state, file, source, text, chars, rev, capped}.
+  // The text a save would write, to review and edit: {state, file, source, text, chars, rev, capped, textRev}.
   app.get('/api/cast/drafts/:id/profile', opts, async (req) => castSvc.readProfile(req.params.id));
 
-  // The save: {expect:{hero, views, profile}} — the set and the profile `rev` the person reviewed.
+  // The save: {expect:{name, style, hero, views, descriptions, profile}} — all the person reviewed (profile: its `rev`).
   // 201 {slug, files, profile, mode} — or 200 with the same body when it was already saved.
   app.post('/api/cast/drafts/:id/commit', opts, async (req, reply) => {
     const out = await castSvc.commit(req.params.id, req.body);

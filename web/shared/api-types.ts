@@ -261,6 +261,8 @@ export interface CastImage {
     source?: 'generated' | 'upload' | 'existing';
     model?: string | null;
     provider?: string | null;
+    /** The endpoint it was sent to. */
+    target?: string | null;
     requestId?: string | null;
     submits?: number;
     width?: number | null;
@@ -303,6 +305,9 @@ export interface CastDraft {
   updatedAt: string;
   brief: { name: string; description: string; look: string; style: string | null };
   model: string;
+  /** The endpoints behind a custom model, as the settings had them when the draft picked it: its batches run on
+   *  these, whatever the settings name by now. Null for a listed model. */
+  custom: { provider: string; family: string; t2i: string; edit: string | null } | null;
   batches: CastBatch[];
   images: CastImage[];
   selection: CastSelection;
@@ -390,6 +395,8 @@ export interface CastEstimate {
   /** The plan's fingerprint: the order sends it back; a changed plan is a 409 and buys nothing. For views, the takes
    *  the draft has of them are part of it: ordered by somebody else meanwhile, they are not bought again unseen. */
   quote: string;
+  /** The revision of the draft it was priced on. A page that shows another one is behind: for it this is no price. */
+  updatedAt: string;
 }
 /** POST …/batches: 202 for a new order, 200 {duplicate:true} for a repeated clientToken (nothing bought). */
 export type CastOrderResult =
@@ -410,14 +417,22 @@ export interface CastProfileView {
   chars: number;
   rev: string;
   capped: boolean;
+  /** The revision of `text` itself, all of it: what an edit of it expects. Null for the template. */
+  textRev: string | null;
 }
+/** PUT …/profile: the whole text. `expect` is the revision (textRev) of the one it was based on: a 409 when the draft
+ *  holds another by now — unless that is this very text, or `pending`, the text of an earlier save of this page that
+ *  got no answer. */
+export interface CastProfileBody { markdown: string; expect?: string | null; pending?: string }
+/** `textRev`: what the draft holds now, so the next edit can be based on it without a read. */
+export interface CastProfileSaved { draft: CastDraft; textRev: string | null }
 /** POST …/profile: one LLM call, no image spend (never "free"); a repeated clientToken is a duplicate. */
 export type CastProfileDraftResult =
   | { duplicate?: undefined; queued: { id: string; position: number }; profile: CastDraft['profile']; note: string }
   | { duplicate: true; jobId: string; queued: null; profile: CastDraft['profile']; note: string };
 
 /** POST …/commit `expect`: everything of the save the person reviewed, as the draft stores it now. */
-export interface CastCommitExpect { name: string; hero: string; views: string[]; descriptions: Record<string, string>; profile: string }
+export interface CastCommitExpect { name: string; style: string | null; hero: string; views: string[]; descriptions: Record<string, string>; profile: string }
 export interface CastCommitResult {
   slug: string;
   files: { file: string; imageId: string | null; view: string | null; sha256: string | null }[];

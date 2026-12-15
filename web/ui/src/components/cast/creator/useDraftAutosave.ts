@@ -3,7 +3,8 @@
 // is the value now", so after a lost answer it is simply sent again. A refusal is not: the server's words
 // go on the page and nothing more is sent until the person changes something or asks again.
 //
-// What they typed stays on screen through all of it. `saved` is what a price may be read against: the
+// What they typed stays on screen through all of it, and what is still waiting goes with them when they leave
+// (useLastWords). `saved` is what a price may be read against: the
 // server quotes the brief it HAS, so a quote taken before the last words arrived is for another order.
 import { useEffect, useRef, useState } from 'react';
 import { useQueryClient } from '@tanstack/react-query';
@@ -14,6 +15,7 @@ import { timeAgo } from '../../../lib/format';
 import { retryDelay } from './common';
 import type { CreatorBrief } from './creator-storage';
 import { isRefusal } from './orders';
+import { useLastWords } from './useLastWords';
 
 const REST_MS = 800;
 
@@ -93,7 +95,6 @@ export function useDraftAutosave(draft: CastDraft, nameIssue: NameIssue = namePr
   now.current.draft = draft;
   now.current.nameIssue = nameIssue;
   const timer = useRef<ReturnType<typeof setTimeout>>();
-  const open = useRef(true);
 
   const look = ({ work: w, draft: d, nameIssue: issue }: typeof now.current) => {
     const latest = w.answer && w.answer.updatedAt >= d.updatedAt ? w.answer : d;
@@ -119,15 +120,15 @@ export function useDraftAutosave(draft: CastDraft, nameIssue: NameIssue = namePr
   // Another tab may have saved just what was typed here.
   useEffect(() => { if (look(now.current).behind.length < now.current.work.unsent.size) update({}); }, [draft]);
 
-  const send = async () => {
+  const send = async (leaving = false) => {
     clearTimeout(timer.current);
     timer.current = undefined;
     const { typed, sending, unanswered } = now.current.work;
     const { sendable } = look(now.current);
-    if (sending || !sendable.length) return; // what is being sent goes on to the rest by itself
+    if ((sending && !leaving) || !sendable.length) return; // what is being sent goes on to the rest by itself
     update({ sending: true, refusal: null, unanswered: new Set([...unanswered, ...sendable]) });
     try {
-      const { draft: next } = await api.patchCastDraft(id, patchOf(sendable, typed));
+      const { draft: next } = await api.patchCastDraft(id, patchOf(sendable, typed), { keepalive: leaving });
       const { work: w } = now.current;
       const unsent = new Set([...w.unsent].filter((f) => !sendable.includes(f) || w.typed[f] !== typed[f]));
       update({ sending: false, failures: 0, unsent, unanswered: new Set([...unanswered].filter((f) => !sendable.includes(f))), answer: next });
@@ -142,18 +143,13 @@ export function useDraftAutosave(draft: CastDraft, nameIssue: NameIssue = namePr
       } else {
         const failures = now.current.work.failures + 1;
         update({ sending: false, failures });
-        if (open.current && timer.current === undefined) timer.current = setTimeout(() => void send(), retryDelay(failures));
+        if (here.current && timer.current === undefined) timer.current = setTimeout(() => void send(), retryDelay(failures));
       }
     }
   };
 
   const flush = () => { if (timer.current !== undefined) void send(); };
-  const leave = useRef(flush);
-  leave.current = flush;
-  useEffect(() => {
-    open.current = true;
-    return () => { open.current = false; leave.current(); }; // the last words go with the person, not with the page
-  }, []);
+  const here = useLastWords((leaving) => { if (!leaving) flush(); else if (!now.current.work.refusal) void send(true); });
 
   const edit = (next: CreatorBrief) => {
     const { shown } = look(now.current);

@@ -7,7 +7,7 @@ import { useCallback, useEffect, useRef, useState, type ComponentType, type Reac
 import { Link, useNavigate, useParams } from 'react-router-dom';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
 import { ArrowLeft, UserX } from 'lucide-react';
-import type { CastDraft, CastImageModelsResponse } from '../../../shared/api-types';
+import type { CastDraft } from '../../../shared/api-types';
 import { api, ApiClientError } from '../api/client';
 import { useDraftEvents } from '../api/useDraftEvents';
 import { CharacterRail, ForwardButton, RailFooter, UNNAMED, type ForwardAction } from '../components/cast/creator/CharacterRail';
@@ -38,7 +38,7 @@ import { ViewsStep } from '../components/cast/creator/ViewsStep';
 import { Button } from '../components/ui/Button';
 import { EmptyState } from '../components/ui/EmptyState';
 import { Spinner } from '../components/ui/Spinner';
-import { modelNames } from '../lib/cast-tiles';
+import { draftModelNames } from '../lib/cast-tiles';
 
 const HEADINGS: Record<CreatorStep, string> = {
   describe: 'Describe them', look: 'Pick a look', views: 'Reference views', profile: 'Profile', save: 'Save to your cast',
@@ -59,13 +59,6 @@ const NEXT: Partial<Record<CreatorStep, { label: string; step: CreatorStep }>> =
 
 /** Ask again once for a lost answer — but a refusal (no such draft) IS the answer. */
 const retryUnanswered = (failures: number, e: Error) => !isRefusal(e) && failures < 1;
-
-/** "GPT Image 2.6 Sunburst on fal.ai". */
-function imageModelName(id: string | null | undefined, models: CastImageModelsResponse | undefined): string | null {
-  if (!id) return null;
-  const { model, provider } = modelNames(id, models?.custom);
-  return provider ? `${model} on ${provider}` : model;
-}
 
 export default function CastCreatorPage() {
   const { id } = useParams();
@@ -252,6 +245,8 @@ function CreatorFrame({ step, go: goTo, keptAs, onDiscard, beside, ...stepProps 
     : next ? { label: next.label, onClick: () => go(next.step), blocked: locks[next.step] } : null;
   // Once a look is chosen, the other steps are about that one; the one being weighed is the Look step's.
   const selected = step === 'look' || !draft?.selection.hero ? look?.image : null;
+  const modelId = brief.model ?? models.data?.default;
+  const { model, provider } = modelId ? draftModelNames(modelId, draft, models.data?.custom) : { model: null, provider: null };
   const stuck = draft && stuckReport(draft, step);
   const Body = STEP_BODY[step];
   return (
@@ -279,7 +274,7 @@ function CreatorFrame({ step, go: goTo, keptAs, onDiscard, beside, ...stepProps 
           draft={draft}
           brief={brief}
           selected={selected}
-          modelName={imageModelName(brief.model ?? models.data?.default, models.data)}
+          modelName={model && provider ? `${model} on ${provider}` : model} // "GPT Image 2.6 Sunburst on fal.ai"
           forward={forward}
           autosave={keptAs}
           onDiscard={onDiscard}

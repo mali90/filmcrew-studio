@@ -35,7 +35,7 @@ export function ViewsStep({ draft, brief, go, locks, autosave, set }: StepProps)
   if (!draft || !autosave || !set || !hero) return null; // the step is locked without a chosen look
 
   const isOpen = draft.status === 'open';
-  const slots = buildSlots(draft, set.added, modelsQ.data?.custom);
+  const slots = buildSlots(draft, set.added);
   const slot = slots.find((s) => s.view === picked);
   const open = openForBatch(slots);
   const views = plural(open.length, 'view');

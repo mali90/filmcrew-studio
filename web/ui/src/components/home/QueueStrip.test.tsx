@@ -57,12 +57,13 @@ describe('QueueStrip — what a job is called', () => {
 
 describe('QueueStrip — cancel', () => {
   // Only a run id belongs in the run route: it answers anything else with a 404, and the job goes on.
-  for (const [what, item, path] of [
-    ['a run', job('web-queued-1', 'spend', 'render'), '/api/runs/web-queued-1/cancel'],
-    ['a cast job', LOOKS, `/api/queue/cast:${D}/b001/cancel`],
-    ['a voice mint', job('voice-keeper', 'spend', 'mint-voice'), '/api/queue/voice-keeper/cancel'],
+  // Two mints of one character have one run id, and queue numbers start over with the server: a mint takes both.
+  for (const [what, how, item, path, body] of [
+    ['a run', 'its run', job('web-queued-1', 'spend', 'render'), '/api/runs/web-queued-1/cancel', undefined],
+    ['a cast job', 'the queue, by its run id', LOOKS, `/api/queue/cast:${D}/b001/cancel`, undefined],
+    ['a voice mint', 'the queue, by its number and its run id', { ...job('voice-keeper', 'spend', 'mint-voice'), id: 'j7' }, '/api/queue/j7/cancel', { runId: 'voice-keeper' }],
   ] as const) {
-    it(`${what} is cancelled through ${what === 'a run' ? 'its run' : 'the queue, by its run id'}`, async () => {
+    it(`${what} is cancelled through ${how}`, async () => {
       const seen = recordRequests(/^\/api\//);
       server.use(
         http.post('/api/runs/:id/cancel', () => HttpResponse.json({ cancelled: 'queued' })),
@@ -72,6 +73,7 @@ describe('QueueStrip — cancel', () => {
       await userEvent.click(screen.getByRole('button', { name: /^cancel queued/i }));
       await waitFor(() => expect(seen).toHaveLength(1));
       expect(`${seen[0]!.method} ${decodeURIComponent(seen[0]!.path)}`).toBe(`POST ${path}`);
+      expect(seen[0]!.json).toEqual(body);
     });
   }
 });

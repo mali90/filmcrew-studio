@@ -215,7 +215,10 @@ export function sentPromptView(jobId: string, take: string, over: Partial<Prompt
 // Shapes copied from real answers of web/server/routes/cast-drafts.js (the cast-studio test
 // harness), figures included: ≈ $0.0527 per square Sunburst image on fal.ai, ≈ $0.0412 per portrait.
 export const CAST_DRAFT_ID = '20261212-100000-abcd';
-const CAST_AT = '2026-12-12T10:00:00.000Z';
+/** When everything on the cast fixtures happened: the revision of a draft nobody has changed since. */
+export const CAST_AT = '2026-12-12T10:00:00.000Z';
+/** The revision estimates are priced on: that, until a spec whose draft moves on says where to read it (priceAt, test/cast.ts). */
+export const pricing = { at: () => CAST_AT };
 const SUNBURST = 'gpt-image-2.6-sunburst@fal';
 
 const castModel = (model: string, label: string, provider: 'fal' | 'segmind', prices: { square: number; portrait: number }, over: Partial<CastImageModelsResponse['models'][number]> = {}) => ({
@@ -276,6 +279,7 @@ export function makeCastDraft(over: Partial<CastDraft> = {}): CastDraft {
     v: 1, id: CAST_DRAFT_ID, kind: 'scratch', status: 'open', createdAt: CAST_AT, updatedAt: CAST_AT,
     brief: { name: 'Bea', description: 'A night-shift baker who sings to her dough', look: '', style: '3d-animated' },
     model: SUNBURST,
+    custom: null,
     batches: [makeCastBatch()],
     images,
     selection: { hero: null, views: [], descriptions: {} },
@@ -320,12 +324,16 @@ export function makeCastEstimate(body: CastBatchBody, over: Partial<CastEstimate
       : body.kind === 'retrieve' ? [] : [price('square')];
   return {
     estUsd: Number(perImage.reduce<number>((sum, p) => sum + p, 0).toFixed(6)),
-    perImage, model: SUNBURST, provider: 'fal', quote: castQuote(draftId, body), ...over,
+    perImage, model: SUNBURST, provider: 'fal', quote: castQuote(draftId, body), updatedAt: pricing.at(), ...over,
   };
 }
+
+/** The revision of a profile text, standing in for the server's textRev: another text, another revision. */
+export const textRevOf = (text: string) => castQuote('profile text', text);
 
 /** GET …/profile for a draft nobody drafted or wrote a profile for: the engine's template. */
 export function makeCastProfile(over: Partial<CastProfileView> = {}): CastProfileView {
   const text = over.text ?? (profileTemplate('Bea') as string);
-  return { state: 'none', file: null, source: 'template', text, chars: text?.length ?? 0, rev: 'e'.repeat(64), capped: false, ...over };
+  const textRev = (over.source ?? 'template') === 'template' ? null : textRevOf(text);
+  return { state: 'none', file: null, source: 'template', text, chars: text?.length ?? 0, rev: 'e'.repeat(64), capped: false, textRev, ...over };
 }

@@ -76,7 +76,7 @@ describe('CastCreator — saving the character', () => {
     fireEvent.click(save());
     fireEvent.click(save());
     await arrivedAt('/cast/bea?welcome=1');
-    expect(commits(seen)).toEqual([{ name: 'Bea', hero: 'i002', views: ['i005', 'i006', 'i007'], descriptions: {}, profile: 'e'.repeat(64) }]);
+    expect(commits(seen)).toEqual([{ name: 'Bea', style: '3d-animated', hero: 'i002', views: ['i005', 'i006', 'i007'], descriptions: {}, profile: 'e'.repeat(64) }]);
     expect(ordersIn(seen)).toHaveLength(0);
     expect(screen.getByRole('heading', { name: 'character page bea' })).toBeInTheDocument();
     expect(screen.queryByText(textWith(/saved/i)), 'the character page narrates it, not a toast').not.toBeInTheDocument();

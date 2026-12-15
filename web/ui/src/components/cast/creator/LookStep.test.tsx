@@ -19,7 +19,7 @@ import { act, fireEvent, render, screen, waitFor, within } from '@testing-librar
 import userEvent from '@testing-library/user-event';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { CastBatch, CastDraft, CastImage, CastOrderBody } from '../../../../../shared/api-types';
-import { accepted, armBatches, changesIn, estimatesIn, gate, orderedBody, ordersIn, quotesItself, recordRequests, refusal, requestsTo, selectionRoute, shop, TOKEN } from '../../../test/cast';
+import { accepted, armBatches, changesIn, estimatesIn, gate, orderedBody, ordersIn, priceAt, quotesItself, recordRequests, refusal, requestsTo, selectionRoute, shop, TOKEN } from '../../../test/cast';
 import { focusedOnStep, pricedButton, rail, railButton, renderCreator, stepButton } from '../../../test/creator';
 import { CAST_DRAFT_ID as D, CAST_IMAGE_MODELS, makeCastBatch, makeCastDraft, makeCastEstimate, makeCastImage } from '../../../test/fixtures';
 import { MockEventSource } from '../../../test/mock-event-source';
@@ -166,7 +166,7 @@ describe('Look — every order', () => {
     const tile = (n: number) => within(screen.getByRole('group', { name: `Look ${n}` }));
     const tryAgain = async (n: number) => { await waitFor(() => expect(tile(n).getByRole('button', { name: /^try again/i })).toBeEnabled()); return tile(n).getByRole('button', { name: /^try again/i }); };
     await userEvent.click(await tryAgain(5));
-    expect(await tile(5).findByRole('button', { name: 'Retry the same order' })).toBeInTheDocument();
+    expect(await tile(5).findByRole('button', { name: /^retry 1 look\b/i })).toHaveTextContent('≈ $0.05');
     await userEvent.click(await tryAgain(6));
     expect(await tile(6).findByText(textWith('this click bought nothing more'))).toBeInTheDocument();
     expect(bought).toHaveLength(1);
@@ -174,11 +174,82 @@ describe('Look — every order', () => {
     state.draft = { ...draft, batches: [...draft.batches, ...bought] };
     tell();
     expect(await tile(5).findByText('Your order had gone through after all — its looks are on the Look step.')).toBeInTheDocument();
-    expect(screen.queryByRole('button', { name: 'Retry the same order' })).not.toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: /^retry/i })).not.toBeInTheDocument();
     await userEvent.click(await tryAgain(5)); // now it is another one
     await waitFor(() => expect(bought).toHaveLength(2));
     const tokens = ordersIn(seen).map((r) => (r.json as CastOrderBody).clientToken);
     expect([tokens[1] === tokens[0], tokens[2] === tokens[0]]).toEqual([true, false]);
+  });
+
+  it('a price for a draft that another tab has changed is none: no button sells at it, and once this page has read the draft the new one stands beside the new words and the new model', async () => {
+    const seen = recordRequests();
+    const { state } = await openLook(fourLooks());
+    priceAt(() => state.draft.updatedAt);
+    await pricedButton(/^generate 4 more looks\b/i, '≈ $0.21');
+    const { open, opened } = gate();
+    server.use(http.get('/api/cast/drafts/:id', async () => { await opened; return HttpResponse.json({ draft: state.draft }); }));
+    state.draft = fourLooks({ model: 'nano-banana-3@fal', brief: { ...state.draft.brief, description: 'A day-shift baker' }, updatedAt: '2026-12-12T11:00:00.000Z' });
+    armBatches({ estimate: (_n, body) => HttpResponse.json(makeCastEstimate(body, { model: 'nano-banana-3@fal', estUsd: 0.0828, perImage: [0.0414, 0.0414] })) });
+    const reads = () => requestsTo(seen, 'GET', DRAFT).length;
+    const before = reads();
+    await userEvent.click(screen.getByRole('button', { name: 'Options' }));
+    await userEvent.click(screen.getByRole('radio', { name: '2' })); // …and nobody has told this page
+
+    await waitFor(() => expect(reads(), 'it goes to read the draft').toBe(before + 1));
+    const button = screen.getByRole('button', { name: /^generate 2 more looks\b/i });
+    await sleep(400);
+    expect(button).toBeDisabled();
+    expect(button).toHaveTextContent('≈ $…');
+    expect(screen.queryByText(textWith('2 looks ×')), 'nor is it told how a price is made up').not.toBeInTheDocument();
+    fireEvent.click(button);
+
+    open();
+    await pricedButton(/^generate 2 more looks\b/i, '≈ $0.08');
+    expect(screen.getByText(textWith('2 looks × ≈ $0.041 · Nano Banana 3 on fal.ai'))).toBeInTheDocument();
+    expect(screen.getByText('A day-shift baker')).toBeInTheDocument();
+    expect(reads()).toBe(before + 1);
+    expect(changesIn(seen), 'ZERO orders').toEqual([]);
+  });
+
+  it('an order nobody answered for is repeated as what it was: Retry says what it buys and for how much, whatever the button beside it is for by now', async () => {
+    const seen = recordRequests();
+    armBatches({ order: (n, body) => (n === 1 ? HttpResponse.error() : accepted(body)) });
+    await openLook(fourLooks());
+    await userEvent.click(await pricedButton(/^generate 4 more looks\b/i, '≈ $0.21'));
+    expect(await screen.findByText(textWith('if the first one arrived, nothing is bought twice'))).toBeInTheDocument();
+    await userEvent.click(screen.getByRole('button', { name: 'Options' }));
+    await userEvent.click(screen.getByRole('radio', { name: '1' }));
+    await pricedButton(/^generate 1 more look\b/i, '≈ $0.05');
+    await userEvent.click(await pricedButton(/^retry 4 looks\b/i, '≈ $0.21'));
+    await waitFor(() => expect(ordersIn(seen)).toHaveLength(2));
+    expect(ordersIn(seen)[1]!.json, 'the same body, quote and key').toEqual(ordersIn(seen)[0]!.json);
+    expect(ordered(seen)[1]).toEqual({ kind: 'looks', count: 4 });
+  });
+
+  it('… and one without a rate says that, never $0', async () => {
+    armBatches({ estimate: (_n, body) => HttpResponse.json(makeCastEstimate(body, { estUsd: null, unknownPrice: true, perImage: [null] })), order: () => HttpResponse.error() });
+    await openLook(fourLooks());
+    await userEvent.click(await pricedButton(/^generate 4 more looks\b/i, 'rate not on file'));
+    await pricedButton(/^retry 4 looks\b/i, 'rate not on file');
+    expect(pageText()).not.toContain('$0.00');
+  });
+
+  it('a custom model goes by the endpoint this draft runs on, whatever the settings name by now — only Options, where it would be picked anew, names theirs', async () => {
+    const custom = (t2i: string) => ({ family: 'gpt-image', t2i, edit: null });
+    server.use(http.get('/api/cast/image-models', () => HttpResponse.json({
+      ...CAST_IMAGE_MODELS, custom: { ...custom('new-model'), ready: true, error: null, models: [{ id: 'custom@fal', provider: 'fal', providerLabel: 'fal.ai', prices: null, available: true }] },
+    })));
+    armBatches({ estimate: (_n, body) => HttpResponse.json(makeCastEstimate(body, { model: 'custom@fal', estUsd: null, unknownPrice: true, perImage: [null] })) });
+    const made = { provenance: { ...makeCastImage().provenance, model: 'custom@fal', estUsd: null, target: 'old-model' } };
+    const refused = makeCastImage({ id: 'i002', status: 'refused', error: { kind: 'refused', message: 'content_policy_violation: violence' }, ...made });
+    await openLook(draftOf([makeCastImage(made), refused], [{ state: 'partial', model: 'custom@fal' }], { model: 'custom@fal', custom: { provider: 'fal', ...custom('old-model') } }));
+    await pricedButton(/^generate 4 more looks\b/i, 'rate not on file');
+    expect(screen.getByText(textWith("there's no per-image rate on file for Custom model (old-model) on fal.ai"))).toBeInTheDocument();
+    expect(rail()).toHaveTextContent('Custom model (old-model) on fal.ai');
+    expect(screen.getByText(textWith('Custom model (old-model) on fal.ai refused this image — reason: violence.'))).toBeInTheDocument();
+    expect(pageText()).not.toContain('new-model');
+    await userEvent.click(screen.getByRole('button', { name: 'Options' }));
+    expect(screen.getByRole('radio', { name: /custom model/i })).toHaveTextContent('Custom model (new-model)');
   });
 
   it('4 more like this is of the look on screen, whichever was looked at before', async () => {
@@ -204,21 +275,21 @@ describe('Look — every order', () => {
     await openLook(fourLooks());
     await userEvent.click(look(1));
     await userEvent.click(await pricedButton(/^4 more like this\b/i, '≈ $0.21'));
-    await screen.findByRole('button', { name: 'Retry the same order' });
+    expect(await screen.findByRole('button', { name: /^retry 4 more like this\b/i })).toHaveTextContent('≈ $0.21');
     await userEvent.click(look(3));
     await pricedButton(/^4 more like this\b/i, '≈ $0.21');
     expect(screen.getByText('Look 3 · batch 1')).toBeInTheDocument();
-    expect(screen.queryByRole('button', { name: 'Retry the same order' })).not.toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: /^retry/i })).not.toBeInTheDocument();
 
     // the same for a change — and the words of it stay, to be tried on the look one goes to
     await userEvent.click(screen.getByRole('button', { name: 'Change something' }));
     await userEvent.type(screen.getByRole('textbox', { name: 'What should change?' }), 'a hat');
     await userEvent.click(await pricedButton(/^apply change\b/i, '≈ $0.05'));
-    await screen.findByRole('button', { name: 'Retry the same order' });
+    expect(await screen.findByRole('button', { name: /^retry the change\b/i })).toHaveTextContent('≈ $0.05');
     await userEvent.click(look(2));
     await pricedButton(/^apply change\b/i, '≈ $0.05');
     expect(screen.getByRole('textbox', { name: 'What should change?' })).toHaveValue('a hat');
-    expect(screen.queryByRole('button', { name: 'Retry the same order' })).not.toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: /^retry/i })).not.toBeInTheDocument();
     expect(ordered(seen)).toEqual([{ kind: 'more', imageId: 'i001', count: 4 }, { kind: 'edit', imageId: 'i003', instruction: 'a hat' }]);
   });
 

@@ -37,7 +37,7 @@ describe('the first-paid question on a draft', () => {
   /** A draft whose quote follows its description, as the server's does. `hold` keeps every later price back. */
   async function open(hold?: Promise<void>) {
     const state = { draft: makeCastDraft() };
-    armBatches({ estimate: async (n, body) => { if (n > 1) await hold; return HttpResponse.json(makeCastEstimate(body, { quote: quoteOf(state.draft) })); } });
+    armBatches({ estimate: async (n, body) => { if (n > 1) await hold; return HttpResponse.json(makeCastEstimate(body, { quote: quoteOf(state.draft), updatedAt: state.draft.updatedAt })); } });
     server.use(http.get('/api/cast/drafts/:id', () => HttpResponse.json({ draft: state.draft })));
     localStorage.setItem(`kva-cast-step:${D}`, 'look');
     const seen = recordRequests();

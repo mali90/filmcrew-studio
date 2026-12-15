@@ -2,14 +2,14 @@
 // every request to the cast routes is logged at msw (handled or not) and counted — never by what the
 // page says it did.
 import { onTestFinished } from 'vitest';
-import type { CastBatch, CastBatchBody, CastDraft, CastOrderBody, CastSelectionBody } from '../../../shared/api-types';
+import type { CastBatch, CastBatchBody, CastDraft, CastOrderBody, CastProfileBody, CastProfileView, CastSelectionBody } from '../../../shared/api-types';
 import { http, HttpResponse, server } from './msw';
-import { CAST_DRAFT_ID, castQuote, makeCastBatch, makeCastEstimate } from './fixtures';
+import { CAST_AT, CAST_DRAFT_ID, castQuote, makeCastBatch, makeCastEstimate, pricing } from './fixtures';
 
 /** The server's client-token shape (web/server/lib/cast-service.js CLIENT_TOKEN_RE). */
 export const TOKEN = /^[A-Za-z0-9_-]{8,64}$/;
 
-export interface SeenRequest { method: string; path: string; search: string; body: string; json: unknown }
+export interface SeenRequest { method: string; path: string; search: string; body: string; json: unknown; /** It outlives the page. */ keepalive: boolean }
 
 /** Log every request to a path from now until the test ends (read it inside waitFor: bodies land async). */
 export function recordRequests(match: RegExp = /^\/api\/(cast|queue)\//): SeenRequest[] {
@@ -20,7 +20,7 @@ export function recordRequests(match: RegExp = /^\/api\/(cast|queue)\//): SeenRe
     const body = await request.clone().text();
     let json: unknown;
     try { json = body ? JSON.parse(body) : undefined; } catch { json = undefined; }
-    seen.push({ method: request.method, path: url.pathname, search: url.search, body, json });
+    seen.push({ method: request.method, path: url.pathname, search: url.search, body, json, keepalive: request.keepalive });
   };
   server.events.on('request:start', onStart);
   onTestFinished(() => { server.events.removeListener('request:start', onStart); });
@@ -68,6 +68,13 @@ export function armBatches({ estimate, order }: {
   );
 }
 
+/** For the rest of this test an estimate is priced on this revision, read when it is asked for: the server prices the
+ *  draft it holds, which may be another one than the page shows. */
+export function priceAt(revision: () => string) {
+  pricing.at = revision;
+  onTestFinished(() => { pricing.at = () => CAST_AT; });
+}
+
 /** The server's 202 for an order: the batch, queued. */
 export function accepted(body: CastBatchBody) {
   const count = 'count' in body ? body.count : 'views' in body ? body.views.length : 1;
@@ -107,6 +114,15 @@ export const selectionRoute = (held: { draft: CastDraft }) => http.put('/api/cas
   return HttpResponse.json({ draft: held.draft });
 });
 export const SET_MOVED = 'the chosen look or the set of views changed since this page showed it — nothing was changed';
+
+/**
+ * PUT …/profile as the server judges it (saveProfile in web/server/lib/cast-service.js): a 409 when the draft holds
+ * another text than the one the edit was based on — unless it holds this very one, or the last one this page has no
+ * answer for. Null when it is taken. `own` is the person's file as it is, blank included.
+ */
+export const profileRefusal = (now: CastProfileView, own: string | null, { markdown, expect: from, pending }: CastProfileBody) => (
+  from === undefined || now.textRev === from || (own !== null && (own === markdown || own === pending)) ? null : refusal(409, PROFILE_MOVED, 'read it again'));
+export const PROFILE_MOVED = 'the profile changed since this page showed it (in another tab, or a new draft landed) — nothing was written';
 export const CHANGED = 'this is no longer the order that was quoted — the draft, the order or the price list changed since the price was shown. Nothing was sent and nothing was written.';
 
 /** A promise a handler can wait on, resolved by the test. */

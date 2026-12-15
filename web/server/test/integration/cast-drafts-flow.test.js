@@ -15,7 +15,9 @@
 //                                         — body REQUIRES clientToken (/^[A-Za-z0-9_-]{8,64}$/)
 //   PUT  …/selection {hero, views, descriptions?, expect?:{hero, views}}: `expect` is the set the caller
 //                                         worked from — a 409, with nothing written, when the draft holds another
-//   POST|PUT …/profile · POST …/commit {expect:{hero,count}} · POST …/discard
+//   POST|PUT …/profile · POST …/commit {expect:{name, style, hero, views, descriptions, profile}} · POST …/discard
+//   PUT …/profile {markdown, expect?, pending?} → {draft, textRev}: `expect` is the text the edit was based on (its
+//                                         textRev) — a 409, with nothing written, when the draft holds another
 //   GET  …/events                        SSE: snapshot first, then the draft's own events
 // Unknown body fields and wrong types are a 400 BEFORE anything is written; no absolute path ever
 // leaves the server; a terminal command holding the draft's writer lock turns every write into a
@@ -676,6 +678,11 @@ test('an UNPRICED model (custom@fal): the order says estUsd null + unknownPrice 
     assert.equal(row.estUsd, null, 'the row reads unknown, never "$0.00"');
     assert.equal(row.unpriced, true);
     assert.equal((await api.get('/api/cast/drafts')).json().drafts.find((x) => x.id === d.id).totals.unpriced, true, 'the list says so too');
+    // A page names this model by its endpoint: the draft's own, which the settings may have left since, and each image's.
+    setEnv('IMAGE_CUSTOM_FAMILY=gpt-image\nIMAGE_CUSTOM_T2I=my/other-t2i\n');
+    assert.equal((await api.get('/api/cast/image-models')).json().custom.t2i, 'my/other-t2i');
+    const told = await S.view(d.id);
+    assert.deepEqual([told.custom.t2i, ...told.images.map((i) => i.provenance.target)], ['my/custom-t2i', 'my/custom-t2i', 'my/custom-t2i']);
 
     // The provider reports what it charged: that is the bill (a custom model has no price of its own).
     S.fal.opts.imageCost = 0.031;
@@ -900,6 +907,76 @@ test('PUT …/profile saves the person\'s edit as profile/edited.md (≤ 6000 ch
   assert.equal(fs.readFileSync(path.join(S.draftDir(main), 'profile', 'edited.md'), 'utf8'), text, 'a refused edit changes nothing');
 });
 
+// A PUT replaces the whole text, so of two tabs the one typed into last would write over the other. An edit therefore names
+// the text it was typed into (`expect`, the textRev of GET …/profile or of the last PUT), and over another one it is refused.
+test('PUT …/profile with `expect`: over another text than it was based on, a 409 with profile/ and draft.json byte-identical; a writer who goes on from each answer, or whose answers are lost, is never refused', async () => {
+  const d = await S.newDraft({ name: 'Two Writers' });
+  const folder = path.join(S.draftDir(d.id), 'profile');
+  const put = (body) => api.put(`/api/cast/drafts/${d.id}/profile`, body);
+  const read = async () => (await api.get(`/api/cast/drafts/${d.id}/profile`)).json();
+  const onDisk = () => [S.draftBytes(d.id), ...tree(folder).map((f) => [f, fs.readFileSync(path.join(folder, f))])];
+  const taken = async (what, body) => {
+    const r = await put(body);
+    assert.equal(r.statusCode, 200, `${what}: ${r.body}`);
+    const { textRev } = r.json();
+    const now = await read();
+    assert.equal(textRev, now.textRev, `${what}: the answer names the text the draft holds now`);
+    if (body.markdown) assert.equal(now.text, body.markdown, what);
+    return textRev;
+  };
+  const refused = async (what, body) => {
+    const before = onDisk();
+    const r = await put(body);
+    assert.equal(r.statusCode, 409, `${what}: ${r.statusCode} ${r.body}`);
+    assert.match(r.json().error, /changed since this page showed it.*nothing was written/, what);
+    assert.deepEqual(onDisk(), before, `${what}: byte-identical`);
+  };
+
+  // No text of its own is null — also under another name, which makes another template.
+  assert.deepEqual([(await read()).source, (await read()).textRev], ['template', null]);
+  assert.equal((await api.patch(`/api/cast/drafts/${d.id}`, { brief: { name: 'Two Authors' } })).statusCode, 200);
+  const first = await taken('the first words', { markdown: '# A', expect: null });
+  await refused('the first words, in another tab', { markdown: '# B', expect: null });
+
+  let rev = first;
+  for (const markdown of ['# A\n\nShe hums.', '# A\n\nShe hums. Loudly.']) rev = await taken('one save after the other', { markdown, expect: rev });
+  await refused('typed into the first words, in a tab that has not heard of the rest', { markdown: '# A, too', expect: first });
+
+  // An answer that was lost: the same again, or more words since. The draft may hold that text by now.
+  await taken('a save whose answer is lost', { markdown: 'One.', expect: rev });
+  await taken('sent again', { markdown: 'One.', expect: rev });
+  await taken('with what was typed since', { markdown: 'One. Two.', expect: rev, pending: 'One.' });
+  await refused('another tab, whose lost save never arrived', { markdown: 'Uno. Due.', expect: rev, pending: 'Uno.' });
+
+  // The revision is of the whole text: a save to the cast keeps 4000 characters of this one.
+  const long = `${'x'.repeat(3000)}\n${'y'.repeat(1500)}`;
+  rev = await taken('a long one', { markdown: long, expect: (await read()).textRev });
+  const { rev: saved, capped } = await read();
+  const after = await taken('a change past what a save keeps', { markdown: `${long}!`, expect: rev });
+  assert.deepEqual([capped, (await read()).rev], [true, saved], 'a save would write the same');
+  await refused('… is a change all the same', { markdown: `${long}?`, expect: rev });
+
+  assert.equal(await taken('emptied: the template again', { markdown: '', expect: after }), null);
+  await taken('emptied, and the answer lost', { markdown: '', expect: after });
+  rev = await taken('and typed into', { markdown: 'Anew.', expect: null });
+
+  // A new LLM draft takes the place of the text. The one it replaced is not brought back by a late save.
+  assert.equal((await S.draftProfile(d.id)).statusCode, 202);
+  await waitFor(() => S.draftJson(d.id).profile?.state === 'ready', { what: 'the LLM draft, on disk' });
+  await S.waitIdle(d.id);
+  await refused('words typed into the text that a draft replaced', { markdown: 'Anew. More.', expect: rev });
+  await refused('… nor that very text', { markdown: 'Anew.', expect: rev });
+  await taken('words typed into the new one', { markdown: 'Over it.', expect: (await read()).textRev });
+
+  await taken('without `expect` the text is replaced as it is', { markdown: 'Whatever was there.' });
+  const before = onDisk();
+  for (const more of [{ expect: 7 }, { expect: 'rev' }, { expect: 'A'.repeat(64) }, { expect: null, pending: 7 }, { pending: 'x'.repeat(6001) }]) {
+    const r = await put({ markdown: 'x', ...more });
+    assert.equal(r.statusCode, 400, `${JSON.stringify(more).slice(0, 60)} → ${r.body}`);
+  }
+  assert.deepEqual(onDisk(), before);
+});
+
 // ── the save ────────────────────────────────────────────────────────────────
 test('POST …/commit: the expectation must be what the person reviewed — the hero, the views IN ORDER, the profile rev; then the character is saved once — references, sidecars, profile, studio file', async () => {
   const sel = await api.put(`/api/cast/drafts/${main}/selection`, { hero: 'i001', views: ['i003', 'i004'], descriptions: { i003: 'three-quarter, calm' } });
@@ -909,12 +986,14 @@ test('POST …/commit: the expectation must be what the person reviewed — the 
   assert.match(E.profile, /^[0-9a-f]{64}$/, 'GET …/profile gives the rev a save confirms');
   for (const [body, status, why] of [
     [{}, 400],
-    [{ expect: { name: 'Bea', hero: 'i001', views: ['i003', 'i004'], descriptions: {} } }, 400, 'no profile rev'],
-    [{ expect: { hero: 'i001', views: ['i003', 'i004'], descriptions: {}, profile: E.profile } }, 400, 'no name'],
+    [{ expect: { ...E, profile: undefined } }, 400, 'no profile rev'],
+    [{ expect: { ...E, name: undefined } }, 400, 'no name'],
+    [{ expect: { ...E, style: undefined } }, 400, 'no style'],
     [{ expect: { ...E, descriptions: undefined } }, 400, 'no descriptions'],
     [{ expect: { ...E, descriptions: { '../i001': 'x' } } }, 400],
     [{ expect: { ...E, descriptions: { i001: 7 } } }, 400],
     [{ expect: { ...E, name: 3 } }, 400],
+    [{ expect: { ...E, style: 3 } }, 400],
     [{ expect: { ...E }, bogus: 1 }, 400],
     [{ expect: { ...E, force: true } }, 400],
     [{ expect: { hero: 'i001', count: 3, profile: E.profile } }, 400, 'the old {hero, count} shape is refused, never half-read'],
@@ -934,6 +1013,7 @@ test('POST …/commit: the expectation must be what the person reviewed — the 
     [{ expect: { ...E, profile: NO_REV } }, 409, 'a profile other than the one reviewed'],
     // …and the name every file is called by, and the descriptions written beside each reference.
     [{ expect: { ...E, name: 'Bee' } }, 409, 'the character renamed in another tab'],
+    [{ expect: { ...E, style: 'anime' } }, 409, 'another art style picked in another tab'],
     [{ expect: { ...E, descriptions: { ...E.descriptions, i003: 'a description nobody stored' } } }, 409, 'a description changed in another tab'],
   ]) {
     const r = await api.post(`/api/cast/drafts/${main}/commit`, body);
@@ -1232,7 +1312,9 @@ test('a save right after a blocking lock is released saves the redraft the page 
   const shown = (await api.get(`/api/cast/drafts/${d.id}/profile`)).json();
   assert.equal(shown.source, 'profile/draft-1.md', 'GET …/profile reads as the save will: the edit set aside');
   assert.match(shown.text, /fake-llm cast profile/);
-  const res = await api.post(`/api/cast/drafts/${d.id}/commit`, { expect: { name: 'Latch', hero: 'i001', views: [], descriptions: {}, profile: shown.rev } });
+  const late = await api.put(`/api/cast/drafts/${d.id}/profile`, { markdown: mine, expect: null });
+  assert.equal(late.statusCode, 409, `the edit, sent again because its answer was lost: it is on disk, and replaced all the same — ${late.body}`);
+  const res = await api.post(`/api/cast/drafts/${d.id}/commit`, { expect: { name: 'Latch', style: d.brief.style, hero: 'i001', views: [], descriptions: {}, profile: shown.rev } });
   assert.equal(res.statusCode, 201, res.body);
   const saved = fs.readFileSync(path.join(S.dirs.profiles, 'latch.md'), 'utf8');
   assert.match(saved, /fake-llm cast profile/, 'the redraft the page showed is the profile saved');
@@ -1366,7 +1448,7 @@ test('a repeated save of a saved draft is the 200 with the recorded result even 
   fs.writeFileSync(path.join(S.draftDir(id), 'draft.json'), `${JSON.stringify({ ...raw, batches: [...(raw.batches ?? []), pending] }, null, 2)}\n`);
   try {
     assert.equal((await S.batchOf(id, 'b001'))?.state, 'running', 'the retrieve reads as pending');
-    const again = await api.post(`/api/cast/drafts/${id}/commit`, { expect: { name: 'Rex', hero: 'i001', views: [], descriptions: {}, profile: NO_REV } });
+    const again = await api.post(`/api/cast/drafts/${id}/commit`, { expect: { name: 'Rex', style: raw.brief.style, hero: 'i001', views: [], descriptions: {}, profile: NO_REV } });
     assert.equal(again.statusCode, 200, again.body);
     assert.deepEqual(again.json(), saved, 'the same answer as the first save');
   } finally {

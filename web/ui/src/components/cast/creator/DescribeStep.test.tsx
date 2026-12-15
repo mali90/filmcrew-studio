@@ -16,7 +16,7 @@ import { act, fireEvent, screen, waitFor, within } from '@testing-library/react'
 import userEvent from '@testing-library/user-event';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import type { CastDraft, CastOrderBody, CreateCastDraftBody, PatchCastDraftBody } from '../../../../../shared/api-types';
-import { accepted, armBatches, changesIn, estimatesIn, gate, ordersIn, recordRequests, refusal, requestsTo, TOKEN, type SeenRequest } from '../../../test/cast';
+import { accepted, armBatches, changesIn, estimatesIn, gate, ordersIn, priceAt, recordRequests, refusal, requestsTo, TOKEN, type SeenRequest } from '../../../test/cast';
 import { arrivedAt, cameBy, focusedOnStep, here, pricedButton, rail, renderCreator, stepButton, stepHeading } from '../../../test/creator';
 import { CAST_DRAFT_ID as D, CAST_IMAGE_MODELS, castQuote, makeCastBatch, makeCastDraft, makeCastEstimate, makeCastImage } from '../../../test/fixtures';
 import { MockEventSource } from '../../../test/mock-event-source';
@@ -40,6 +40,7 @@ const patches = (seen: SeenRequest[]) => requestsTo(seen, 'PATCH', DRAFT).map((r
 /** One draft as the server keeps it: made by the create route or given, changed by PATCH, read back. */
 function serveDraft(over: Partial<CastDraft> = {}, { patch }: { patch?: (n: number) => Response | Promise<void | Response> | undefined } = {}) {
   const state = { draft: makeCastDraft({ images: [], batches: [], ...over }) };
+  priceAt(() => state.draft.updatedAt);
   let revision = 0;
   let calls = 0;
   const change = (next: Partial<CastDraft>) => {
@@ -283,9 +284,7 @@ describe('Describe on /cast/new', () => {
     await openNew();
     await userEvent.type(who(), WHO);
     await userEvent.click(await priced('≈ $0.21'));
-    const retry = await screen.findByRole('button', { name: 'Retry the same order' }, { timeout: 2000 });
-    await waitFor(() => expect(retry).toBeEnabled());
-    await userEvent.click(retry);
+    await userEvent.click(await pricedButton(/^retry 4 looks\b/i, '≈ $0.21'));
     await focusedOnStep('look');
     expect(ordersIn(seen)[1]!.json).toEqual(ordersIn(seen)[0]!.json);
   });
@@ -511,8 +510,7 @@ describe('Describe on a draft', () => {
     expect(await screen.findByRole('alert')).toHaveTextContent("Couldn't start generating — no fal key — add one in Settings");
     await userEvent.click(await priced('≈ $0.21'));
     await waitFor(() => expect(screen.getByRole('alert')).toHaveTextContent('the order may have been accepted'));
-    await waitFor(() => expect(screen.getByRole('button', { name: 'Retry the same order' })).toBeEnabled());
-    await userEvent.click(screen.getByRole('button', { name: 'Retry the same order' }));
+    await userEvent.click(await pricedButton(/^retry 4 looks\b/i, '≈ $0.21'));
     await focusedOnStep('look');
     const tokens = ordersIn(seen).map((r) => (r.json as CastOrderBody).clientToken);
     expect(tokens).toHaveLength(3);

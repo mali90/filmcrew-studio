@@ -3,6 +3,8 @@
 // exactly what the button showed at the price it showed, at most once:
 //   · only the free estimate leaves before a click, and while a price is being read (or read again)
 //     there is none to show — Button waits, so nothing can be bought at an outdated figure;
+//   · nor is there one while the server prices another revision of the draft than the one on screen (another tab
+//     changed the words or the model, or ordered these views): this page reads the draft again first;
 //   · one click is one order with one token, and the second half of a double click is no click, whichever
 //     button it lands on (orders.ts). Nothing is ever re-sent by itself: after an answer that settles
 //     nothing, retry() repeats the very same click, key and all, which cannot buy twice — whatever any
@@ -11,13 +13,13 @@
 //     so instead of offering to repeat it, and the next click is an order of its own;
 //   · until then, a click on anything else first looks what became of it (orders.ts lookUp): one that had landed is
 //     said, and nothing is bought on top of it unseen; only one that never arrived makes way for the new order.
-import { useRef, useState, useSyncExternalStore } from 'react';
+import { useEffect, useRef, useState, useSyncExternalStore } from 'react';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
 import type { CastBatch, CastBatchBody, CastBatchKind, CastEstimate, CastOrderResult } from '../../../../../shared/api-types';
 import { api, type ApiClientError } from '../../../api/client';
 import { newClientToken } from '../../../lib/client-token';
 import { messageOf } from './common';
-import { hasLanded, holdOrders, inDoubt, isHeld, isRefusal, isUnpriced, lookUp, sendOrder, watchHolds, type Clicked } from './orders';
+import { hasLanded, holdOrders, inDoubt, isHeld, isRefusal, lookUp, priceOf, sendOrder, watchHolds, type Clicked } from './orders';
 
 /** What the last order had to tell the person. `kind` picks the copy; `message` is the server's words. */
 export interface CastOrderNotice {
@@ -43,8 +45,8 @@ export interface UseCastOrderInput {
   body: CastBatchBody | null;
   /** Price only while the button is on screen — nothing is priced in the background. */
   enabled: boolean;
-  /** The draft's updatedAt: a changed draft is a new plan, so it is a new quote. */
-  updatedAt?: string;
+  /** The updatedAt of the draft on screen: only a price quoted on that revision is one, and a new one is a new quote. */
+  updatedAt: string;
   /** The batches the draft on screen holds: they say which orders have landed. */
   batches?: readonly CastBatch[];
   /** What the click that led here came to (first-batch.ts): said until this button has something to say. */
@@ -70,7 +72,7 @@ export interface UseCastOrder {
   notice: CastOrderNotice | null;
 }
 
-/** How soon to ask for a price again when the question got no answer (asking is free). */
+/** How soon to ask for a price again when the question got no answer, or one this page is behind (asking is free). */
 const REASK_MS = 5_000;
 
 const rejected = (e: ApiClientError): CastOrderNotice => ({ kind: 'rejected', message: e.message, hint: e.hint });
@@ -108,10 +110,16 @@ export function useCastOrder({ draftId, body, enabled, updatedAt, batches = [], 
     enabled: asking,
     staleTime: 0, // a button that comes back asks again: the price list may have moved meanwhile
     retry: (failures, e) => !isRefusal(e) && failures < 1, // a refusal is an answer
-    refetchInterval: (q) => (q.state.error && !isRefusal(q.state.error) ? REASK_MS : false),
+    refetchInterval: ({ state: { data, error } }) => ((error ? !isRefusal(error) : !!data && data.updatedAt !== updatedAt) ? REASK_MS : false),
   });
   // `idle` and not just "has data": while a price is read again, the old one is no longer the price.
-  const estimate = asking && priceQ.isSuccess && priceQ.fetchStatus === 'idle' ? priceQ.data : undefined;
+  const answer = asking && priceQ.isSuccess && priceQ.fetchStatus === 'idle' ? priceQ.data : undefined;
+  // Priced on another revision, it is for words, a model or views that are not on screen. The draft is read again (once
+  // per answer), and the revision that brings has a key, so a price, of its own.
+  const isBehind = !!answer && answer.updatedAt !== updatedAt;
+  useEffect(() => { if (isBehind) void qc.invalidateQueries({ queryKey: ['cast-draft', draftId] }); }, [isBehind, priceQ.dataUpdatedAt]);
+  const estimate = isBehind ? undefined : answer;
+  const shown = priceOf(estimate);
 
   const held = useSyncExternalStore(watchHolds, () => isHeld(draftId));
   const [ordering, setOrdering] = useState(false);
@@ -171,8 +179,8 @@ export function useCastOrder({ draftId, body, enabled, updatedAt, batches = [], 
   };
 
   return {
-    costUsd: estimate && !isUnpriced(estimate) ? estimate.estUsd : null,
-    costUnknown: !!estimate && isUnpriced(estimate),
+    costUsd: shown.usd,
+    costUnknown: shown.unknown,
     perImage: estimate?.perImage ?? [],
     estimate,
     refusal: !asking || !priceQ.error ? null
@@ -181,9 +189,9 @@ export function useCastOrder({ draftId, body, enabled, updatedAt, batches = [], 
     // Only what is on the button right now can be bought: no current price, no order.
     order: async () => {
       if (!draftId || !estimate || !body) return null;
-      const { same, others } = inDoubt(draftId, estimate.quote, batches);
       const { quote } = estimate;
-      return same ? send({ body, quote, token: same }, { isRepeat: true }) : send({ body, quote, token: newClientToken() }, { after: others });
+      const { same, others } = inDoubt(draftId, quote, batches);
+      return send({ body, shown, quote, token: same ?? newClientToken() }, same ? { isRepeat: true } : { after: others });
     },
     retry: async () => (last?.click ? send(last.click) : null),
     ordering: ordering || held,

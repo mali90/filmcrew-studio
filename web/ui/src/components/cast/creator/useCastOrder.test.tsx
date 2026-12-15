@@ -7,6 +7,8 @@
 //     invalidates ['cast-draft', id] and ['cast-drafts']
 //   · two clicks are two orders with two tokens; a double click (or two order() calls in one tick)
 //     while one is in flight is ONE order
+//   · a price is one for the draft on screen: quoted on another revision (updatedAt) it is none. The button waits, the
+//     draft is read again — once per answer, not in a loop — and its revision brings a price of its own
 //   · 409 (the plan moved): nothing was bought; the estimate is re-read, the button waits, and the
 //     NEW price is on screen before it can be clicked again — the next click carries the new quote and
 //     a new token
@@ -31,7 +33,7 @@ import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
 import { describe, expect, it, onTestFinished, vi } from 'vitest';
 import type { CastBatch, CastBatchBody, CastOrderBody } from '../../../../../shared/api-types';
 import { http, HttpResponse, server } from '../../../test/msw';
-import { CAST_DRAFT_ID as D, castQuote, makeCastBatch, makeCastDraft, makeCastEstimate } from '../../../test/fixtures';
+import { CAST_AT, CAST_DRAFT_ID as D, castQuote, makeCastBatch, makeCastDraft, makeCastEstimate } from '../../../test/fixtures';
 import { CHANGED, TOKEN, accepted, armBatches, estimatesIn, gate, orderedBody, ordersIn, recordRequests, refusal, requestsTo, shop, type SeenRequest } from '../../../test/cast';
 import { installStorage } from '../../../test/storage';
 import { pageText } from '../../../test/text';
@@ -43,7 +45,7 @@ const tokenOf = (r: { json: unknown }) => (r.json as CastOrderBody).clientToken;
 const BUSY = 'a cast command is already working on this draft';
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 
-function Harness({ body = LOOKS, enabled = true, updatedAt = 't1', batches }: { body?: CastBatchBody | null; enabled?: boolean; updatedAt?: string; batches?: CastBatch[] }) {
+function Harness({ body = LOOKS, enabled = true, updatedAt = CAST_AT, batches }: { body?: CastBatchBody | null; enabled?: boolean; updatedAt?: string; batches?: CastBatch[] }) {
   const o = useCastOrder({ draftId: D, body, enabled, updatedAt, batches });
   return (
     <div>
@@ -89,7 +91,7 @@ describe('useCastOrder — before and at the click', () => {
 
   it('a click sends the priced body with the LATEST quote and a token, then refreshes the draft and the list', async () => {
     const seen = recordRequests();
-    armBatches({ estimate: (n, body) => HttpResponse.json(makeCastEstimate(body, { quote: (n === 1 ? 'a' : 'b').repeat(64) })) });
+    armBatches({ estimate: (n, body) => HttpResponse.json(makeCastEstimate(body, n === 1 ? { quote: 'a'.repeat(64), updatedAt: 't1' } : { quote: 'b'.repeat(64), updatedAt: 't2' })) });
     const { invalidate, rerender } = mount({ updatedAt: 't1' });
     await priced('≈ $0.21');
     rerender({ updatedAt: 't2' }); // the draft moved: a new plan, so a new quote
@@ -152,6 +154,28 @@ describe('useCastOrder — before and at the click', () => {
     expect(ordersIn(seen)).toHaveLength(1);
     await priced('≈ $0.21'); // and the button comes back for a click of its own
   });
+
+  it('a price quoted on another revision of the draft is none: nothing can be bought at it, and the draft is read again, once per answer', async () => {
+    const seen = recordRequests();
+    armBatches({ estimate: (_n, body) => HttpResponse.json(makeCastEstimate(body, { updatedAt: 't2' })) }); // another tab changed it
+    const { invalidate, rerender } = mount({ updatedAt: 't1' });
+    const reads = () => invalidate.mock.calls.filter((c) => JSON.stringify(c[0]?.queryKey) === JSON.stringify(['cast-draft', D])).length;
+    const twoMore = () => fireEvent.click(screen.getByRole('button', { name: 'two in one tick' })); // past the disabled button
+    await waitFor(() => expect(reads()).toBe(1));
+    await act(async () => { await sleep(1000); });
+    expect([estimatesIn(seen).length, reads()], 'asked once, read once').toEqual([1, 1]);
+    expect(buy()).toBeDisabled();
+    expect(buy()).toHaveTextContent('≈ $…');
+    twoMore();
+    await waitFor(() => expect(reads(), 'that could not be read, perhaps: it looks again by and by').toBe(2), { timeout: 6000 });
+    expect(estimatesIn(seen)).toHaveLength(2);
+    twoMore();
+
+    rerender({ updatedAt: 't2' }); // now this page shows that one
+    await priced('≈ $0.21');
+    expect(reads()).toBe(2);
+    expect(ordersIn(seen)).toHaveLength(0);
+  }, 10_000);
 
   it('cannot buy while the price is being read: no price on the button, no order', async () => {
     const seen = recordRequests();

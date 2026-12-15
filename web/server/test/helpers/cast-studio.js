@@ -219,7 +219,7 @@ export async function bootCastStudio({
     const views = v.selection?.views ?? [];
     const all = v.selection?.descriptions ?? {};
     const descriptions = Object.fromEntries([hero, ...views].filter((x) => all[x]).map((x) => [x, all[x]]));
-    return { expect: { name: v.brief?.name ?? '', hero, views, descriptions, profile: p.json().rev, ...over } };
+    return { expect: { name: v.brief?.name ?? '', style: v.brief?.style ?? null, hero, views, descriptions, profile: p.json().rev, ...over } };
   }
   /** POST …/profile as the page does: one fresh clientToken per click (pass one to repeat a click). */
   const draftProfile = (id, clientToken = token()) => api.post(`/api/cast/drafts/${id}/profile`, { clientToken });

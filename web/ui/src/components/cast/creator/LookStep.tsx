@@ -30,7 +30,7 @@ export function LookStep(props: StepProps) {
   const models = useQuery({ queryKey: ['cast-image-models'], queryFn: api.castImageModels }).data;
   const actions = useBatchActions(draft?.id);
 
-  const batches = draft ? lookBatches(draft, models?.custom) : [];
+  const batches = draft ? lookBatches(draft) : [];
   const onStage = useOnStage(batches);
   const shown = batches.filter((b) => onStage.includes(b.id)).reverse();
   const earlier = batches.filter((b) => !onStage.includes(b.id) && !isCalledOff(b)).reverse();

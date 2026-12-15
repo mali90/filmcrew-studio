@@ -2,7 +2,7 @@
 // server's {error, hint} body — surfaces verbatim in the UI's error states.
 import type {
   ApproveBody, CastBatchBody, CastCancelResult, CastCommitExpect, CastCommitResult, CastDeleteResult, CastDraft, CastDraftRow,
-  CastDraftStatus, CastEstimate, CastImageModelsResponse, CastOrderBody, CastOrderResult, CastProfileDraftResult, CastProfileView, CastSelectionBody,
+  CastDraftStatus, CastEstimate, CastImageModelsResponse, CastOrderBody, CastOrderResult, CastProfileBody, CastProfileDraftResult, CastProfileSaved, CastProfileView, CastSelectionBody,
   CharactersResponse, CliStatus, CreateRunBody, DoctorReport, EnvironmentsResponse, Estimate, EstimateParams,
   CreateCastDraftBody, InstallCliEvent, ModelsResponse, PatchCastDraftBody, PromptView, PromptsResponse, ReferencesList, RerenderJobBody, RerenderJobResult,
   RunDetail, RunSummary, SetPromptBody, SetupStatus, UpscaleProvider, VoicesList,
@@ -32,8 +32,11 @@ async function req<T>(path: string, init?: RequestInit): Promise<T> {
 
 const get = <T,>(p: string) => req<T>(p);
 const post = <T,>(p: string, body?: unknown) => req<T>(p, { method: 'POST', body: body === undefined ? undefined : JSON.stringify(body) });
-const put = <T,>(p: string, body: unknown) => req<T>(p, { method: 'PUT', body: JSON.stringify(body) });
+const put = <T,>(p: string, body: unknown, how?: Outlives) => req<T>(p, { method: 'PUT', body: JSON.stringify(body), ...how });
 const del = <T,>(p: string) => req<T>(p, { method: 'DELETE' });
+
+/** `keepalive`: the request gets through although the page that sends it is being left (64 KiB at most). */
+type Outlives = { keepalive?: boolean };
 
 // A cast draft's own routes. The id comes from the page's URL, so it is encoded: one that is not a
 // draft id must reach that route (and its refusal), never resolve to a different one.
@@ -128,10 +131,11 @@ export const api = {
    *  timestamp in the manifest — the delivered file stays on disk and stays downloadable. */
   reopen: (id: string) => post<{ reopenedAt: string; final: string }>(`/runs/${id}/reopen`),
   cancel: (id: string) => post<{ cancelled: 'queued' | 'active' | 'stale' | false }>(`/runs/${id}/cancel`),
-  /** Cancel ONE job through the queue's own route — for work that is not a run (a voice mint, or a cast
-   *  creator job, `cast:<draft>/<job>`, which the run route would take for a run id). Pass the job's runId: unlike
-   *  the queue number (j<N>, restarted every server start) it names that one job for good. */
-  cancelQueued: (runId: string) => post<{ cancelled: unknown; jobId: string; runId: string }>(`/queue/${encodeURIComponent(runId)}/cancel`),
+  /** Cancel ONE job through the queue's own route — for work that is not a run, whose id the run route would not know.
+   *  A cast creator job goes by its run id (`cast:<draft>/<job>`), which names it for good. A voice mint shares its own
+   *  with every other mint of that character, and queue numbers (j<N>) start over with the server: it takes both. */
+  cancelQueued: (job: string, runId?: string) =>
+    post<{ cancelled: unknown; jobId: string; runId: string }>(`/queue/${encodeURIComponent(job)}/cancel`, runId === undefined ? undefined : { runId }),
   dismissError: (id: string) => post<{ dismissed: boolean }>(`/runs/${id}/dismiss-error`),
   replan: (id: string) => post<{ queued: unknown }>(`/runs/${id}/plan`),
   reviseForContentPolicy: (id: string) => post<{ revisionId: string }>(`/runs/${id}/revise-content-policy`),
@@ -158,8 +162,8 @@ export const api = {
   castDrafts: (status?: CastDraftStatus) => get<{ drafts: CastDraftRow[] }>(`/cast/drafts${status ? `?status=${status}` : ''}`),
   createCastDraft: (body: CreateCastDraftBody) => post<{ draft: CastDraft }>('/cast/drafts', body),
   castDraft: (id: string) => get<{ draft: CastDraft }>(draftPath(id)),
-  patchCastDraft: (id: string, body: PatchCastDraftBody) =>
-    req<{ draft: CastDraft }>(draftPath(id), { method: 'PATCH', body: JSON.stringify(body) }),
+  patchCastDraft: (id: string, body: PatchCastDraftBody, how?: Outlives) =>
+    req<{ draft: CastDraft }>(draftPath(id), { method: 'PATCH', body: JSON.stringify(body), ...how }),
   /** Hard delete. `images` is the count the person confirmed: a stale page is a 409, nothing deleted. */
   deleteCastDraft: (id: string, images: number) => del<CastDeleteResult>(draftPath(id, `?images=${images}`)),
   /** Prices a batch; spends nothing and writes nothing. */
@@ -175,7 +179,8 @@ export const api = {
   castProfile: (id: string) => get<CastProfileView>(draftPath(id, '/profile')),
   /** One LLM call (no image spend); the same clientToken again never calls it twice. */
   draftCastProfile: (id: string, clientToken: string) => post<CastProfileDraftResult>(draftPath(id, '/profile'), { clientToken }),
-  saveCastProfile: (id: string, markdown: string) => put<{ draft: CastDraft }>(draftPath(id, '/profile'), { markdown }),
+  /** Replaces the whole text. `expect` is the revision of the one it was based on: a 409, when the draft holds another. */
+  saveCastProfile: (id: string, body: CastProfileBody, how?: Outlives) => put<CastProfileSaved>(draftPath(id, '/profile'), body, how),
   /** The save. `expect` is everything the person reviewed: anything that moved since is a 409. */
   commitCastDraft: (id: string, expect: CastCommitExpect) => post<CastCommitResult>(draftPath(id, '/commit'), { expect }),
   discardCastDraft: (id: string) => post<{ draft: CastDraft }>(draftPath(id, '/discard')),

@@ -4,10 +4,7 @@
 import type { CastBatchBody, CastEstimate, CastOrderResult } from '../../../../../shared/api-types';
 import { api } from '../../../api/client';
 import { newClientToken } from '../../../lib/client-token';
-import { inDoubt, isUnpriced, sendOrder, type Clicked } from './orders';
-
-/** The price the button showed when it was clicked (`unknown` = it said "rate not on file"). */
-export interface ShownPrice { usd: number | null; unknown: boolean }
+import { inDoubt, isUnpriced, sendOrder, type Clicked, type ShownPrice } from './orders';
 
 export type QuotedOrder =
   | { priceChanged: false; estimate: CastEstimate; result: CastOrderResult }
@@ -25,13 +22,14 @@ const isShownPrice = (shown: ShownPrice, estimate: CastEstimate): boolean => {
 export async function placeQuotedOrder({ draftId, body, shown, onSend }: {
   draftId: string;
   body: CastBatchBody;
+  /** The price the button showed when it was clicked. */
   shown: ShownPrice;
   /** Called with the order as it leaves. An error before that is only about the price: nothing can have been bought. */
   onSend?: (click: Clicked) => void;
 }): Promise<QuotedOrder> {
   const estimate = await api.estimateCastBatch(draftId, body);
   if (!isShownPrice(shown, estimate)) return { priceChanged: true, estimate };
-  const click = { body, quote: estimate.quote, token: inDoubt(draftId, estimate.quote).same ?? newClientToken() };
+  const click = { body, shown, quote: estimate.quote, token: inDoubt(draftId, estimate.quote).same ?? newClientToken() };
   onSend?.(click);
   return { priceChanged: false, estimate, result: await sendOrder(draftId, click) };
 }
