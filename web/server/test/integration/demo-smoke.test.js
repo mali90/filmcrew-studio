@@ -230,7 +230,11 @@ test('the demo counts the LLM calls its own children make, from zero at every bo
     assert.ok(!JSON.stringify(runs).includes('llm-calls'), 'the folder of prompts is not listed as a run');
   } finally {
     // the demo's workspace outlives this test; a draft left in it must not hide why the test failed
-    if (draft) await call('DELETE', `/api/cast/drafts/${draft.id}?images=0`).catch(() => {});
+    if (draft) {
+      const url = `/api/cast/drafts/${draft.id}`;
+      await call('GET', url).then(({ draft: latest }) =>
+        call('DELETE', `${url}?images=0&done=0&updatedAt=${encodeURIComponent(latest.updatedAt)}`)).catch(() => {});
+    }
     child.kill('SIGTERM');
     await new Promise((r) => child.on('exit', r));
   }

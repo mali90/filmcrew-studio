@@ -2,7 +2,8 @@
 // here FROM the health check, the button becomes "Save & re-check" — it writes only this step's
 // named .env keys (the caption says which) and returns to the doctor, which re-runs on arrival.
 import type { Dispatch } from 'react';
-import { useMutation } from '@tanstack/react-query';
+import { useQueryClient, useMutation } from '@tanstack/react-query';
+import { refreshImageModels } from '../../api/refreshImageModels';
 import { api, ApiClientError } from '../../api/client';
 import { Button } from '../ui/Button';
 import { useToast } from '../ui/Toast';
@@ -15,10 +16,14 @@ export function FixFooter({ state, dispatch, canContinue, scope }: {
   scope: 'llm' | 'fal' | 'backend';
 }) {
   const { toast } = useToast();
+  const qc = useQueryClient();
   const updates = fixUpdates(state, scope);
   const save = useMutation({
     mutationFn: () => api.envWrite(updates),
-    onSuccess: () => dispatch({ type: 'returnToDoctor' }), // StepDoctor re-runs on mount
+    onSuccess: async () => {
+      if (updates.FAL_KEY || updates.SEGMIND_API_KEY) await refreshImageModels(qc);
+      dispatch({ type: 'returnToDoctor' });
+    }, // StepDoctor re-runs on mount
     onError: (e) => toast({ kind: 'error', text: e instanceof ApiClientError ? `${e.message} — ${e.hint}` : 'Saving failed.' }),
   });
 

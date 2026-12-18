@@ -30,6 +30,24 @@ beforeEach(() => { restoreStorage = installStorage(); });
 afterEach(() => restoreStorage());
 
 describe('PaidButton — the first-paid confirm, modal', () => {
+  it('Tab stays on the payment question and Escape returns to the exact offer without paying', async () => {
+    const user = userEvent.setup();
+    const onPaidClick = vi.fn();
+    render(<><PaidButton costUsd={0.2108} onPaidClick={onPaidClick}>Generate 4 looks</PaidButton><button>Options</button></>);
+    const offer = screen.getByRole('button', { name: /generate 4 looks/i });
+    await user.click(offer);
+    const cancel = screen.getByRole('button', { name: 'Cancel' });
+    expect(cancel).toHaveFocus();
+    await user.tab();
+    expect(screen.getByRole('button', { name: 'Continue' })).toHaveFocus();
+    await user.tab();
+    expect(cancel).toHaveFocus();
+    await user.keyboard('{Escape}');
+    expect(offer).toHaveFocus();
+    expect(onPaidClick).not.toHaveBeenCalled();
+    expect(localStorage.getItem(KEY)).toBeNull();
+  });
+
   it('asks once, in the generalised words, and Cancel spends nothing', async () => {
     const onPaidClick = vi.fn();
     render(<PaidButton costUsd={0.2108} onPaidClick={onPaidClick}>Generate 4 looks</PaidButton>);

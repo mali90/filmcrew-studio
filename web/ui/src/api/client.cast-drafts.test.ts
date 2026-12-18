@@ -13,7 +13,7 @@
 import { describe, expect, it } from 'vitest';
 import type { CastBatchBody, CastCommitExpect } from '../../../shared/api-types';
 import { http, HttpResponse, server } from '../test/msw';
-import { CAST_DRAFT_ID, castQuote, makeCastBatch } from '../test/fixtures';
+import { CAST_AT, CAST_DRAFT_ID, castQuote, makeCastBatch, makeCastDraft, makeCastProfile } from '../test/fixtures';
 import { api, ApiClientError } from './client';
 
 type Seen = { method: string; path: string; search: string; contentType: string | null; body: string };
@@ -50,7 +50,7 @@ const CASES: { name: string; call: () => Promise<unknown>; want: { method: strin
     call: () => api.patchCastDraft(D, { brief: { description: 'A night baker' }, style: 'anime' }),
     want: { method: 'PATCH', path: `/api/cast/drafts/${D}`, body: { brief: { description: 'A night baker' }, style: 'anime' } },
   },
-  { name: 'deleteCastDraft', call: () => api.deleteCastDraft(D, 11), want: { method: 'DELETE', path: `/api/cast/drafts/${D}`, search: '?images=11' } },
+  { name: 'deleteCastDraft', call: () => api.deleteCastDraft(D, 11, 9, CAST_AT), want: { method: 'DELETE', path: `/api/cast/drafts/${D}`, search: `?images=11&done=9&updatedAt=${encodeURIComponent(CAST_AT)}` } },
   { name: 'estimateCastBatch', call: () => api.estimateCastBatch(D, LOOKS), want: { method: 'POST', path: `/api/cast/drafts/${D}/estimate`, body: LOOKS } },
   {
     name: 'orderCastBatch',
@@ -67,8 +67,8 @@ const CASES: { name: string; call: () => Promise<unknown>; want: { method: strin
   { name: 'castProfile', call: () => api.castProfile(D), want: { method: 'GET', path: `/api/cast/drafts/${D}/profile` } },
   {
     name: 'draftCastProfile',
-    call: () => api.draftCastProfile(D, 'tok-abcdefgh'),
-    want: { method: 'POST', path: `/api/cast/drafts/${D}/profile`, body: { clientToken: 'tok-abcdefgh' } },
+    call: () => api.draftCastProfile(D, 'tok-abcdefgh', { updatedAt: 'revision', textRev: null }),
+    want: { method: 'POST', path: `/api/cast/drafts/${D}/profile`, body: { clientToken: 'tok-abcdefgh', expect: { updatedAt: 'revision', textRev: null } } },
   },
   {
     name: 'saveCastProfile',
@@ -82,7 +82,7 @@ const CASES: { name: string; call: () => Promise<unknown>; want: { method: strin
 describe('api — the cast-draft routes', () => {
   for (const { name, call, want } of CASES) {
     it(`${name} sends ${want.method} ${want.path.replace(D, ':id')}${want.search ?? ''}`, async () => {
-      const seen = capture();
+      const seen = capture(name === 'castProfile' ? makeCastProfile() : { draft: makeCastDraft() });
       await call();
       expect(seen).toHaveLength(1);
       const [req] = seen;
@@ -105,6 +105,32 @@ describe('api — the cast-draft routes', () => {
     server.use(http.all('/api/app/*', ({ request }) => { seen.push({ method: request.method, path: new URL(request.url).pathname, search: '', contentType: null, body: '' }); return HttpResponse.json({}); }));
     await api.discardCastDraft('../../app/quit?');
     expect(seen.map((r) => r.path)).toEqual([`/api/cast/drafts/${encodeURIComponent('../../app/quit?')}/discard`]);
+  });
+
+  it.each(['{"dra', 'null', '{}', '{"draft":{}}'])('a broken 200 draft read (%s) cannot settle an unanswered purchase', async (body) => {
+    server.use(http.get('/api/cast/drafts/:id', () => new HttpResponse(body, { status: 200 })));
+    await expect(api.castDraft(D)).rejects.toThrow(/draft/i);
+  });
+
+  it.each([
+    ['truncated JSON', '{"text'],
+    ['null', 'null'],
+    ['empty', '{}'],
+    ['missing text', JSON.stringify({ ...makeCastProfile(), text: undefined })],
+    ['missing source', JSON.stringify({ ...makeCastProfile(), source: undefined })],
+    ['missing edit revision', JSON.stringify({ ...makeCastProfile(), textRev: undefined })],
+    ['missing save revision', JSON.stringify({ ...makeCastProfile(), rev: undefined })],
+    ['edited text without a revision', JSON.stringify({ ...makeCastProfile(), source: 'profile/edited.md' })],
+    ['invalid revision', JSON.stringify({ ...makeCastProfile(), rev: 'cut-off' })],
+  ])('a broken 200 profile read (%s) is a recoverable error', async (_case, body) => {
+    server.use(http.get('/api/cast/drafts/:id/profile', () => new HttpResponse(body, { status: 200 })));
+    await expect(api.castProfile(D)).rejects.toThrow(/profile/i);
+  });
+
+  it('a recorded commit can be resumed from its revision even when the original file is unavailable', async () => {
+    const recorded = { ...makeCastProfile(), source: 'recorded', text: null, chars: 0, textRev: null };
+    capture(recorded);
+    await expect(api.castProfile(D)).resolves.toEqual(recorded);
   });
 
   it('a repeated click answered 200 {duplicate:true} is a result, not an error', async () => {

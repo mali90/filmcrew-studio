@@ -30,7 +30,8 @@ export function ProfileStep({ draft, brief, onBrief, autosave, first, nameIssue,
 
   const isOpen = !draft || draft.status === 'open';
   const pending = !!draft && isProfilePending(draft.profile);
-  const why = unnamed ? 'Give them a name first.' : issue ? 'Fix the name first.' : autosave?.refusal ? NOT_SAVED : null;
+  const why = unnamed ? 'Give them a name first.' : issue ? 'Fix the name first.' : autosave?.refusal ? NOT_SAVED
+    : profile && !profile.text.known ? 'Read the profile first.' : null;
   const problem = profile?.draft.problem;
   const label = problem?.token ? 'Retry' : draft?.profile.drafts.length ? 'Draft again' : 'Draft the profile';
   return (

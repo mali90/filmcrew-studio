@@ -41,7 +41,25 @@ export function jobTarget(runId: string): JobTarget {
     if (!DRAFT_ID_RE.test(draftId)) return { kind: 'draft', href: null, label: 'Character draft' };
     return { kind: 'draft', href: `/cast/drafts/${draftId}`, label: 'Character draft', draftId };
   }
-  // the key is the only thing that tells two voice mints apart
-  if (runId.startsWith('voice-')) return { kind: 'voice', href: null, label: runId };
+  // Keep the unique mint id for cancellation only. Older servers sent just voice-<name>.
+  if (runId.startsWith('voice-')) return { kind: 'voice', href: null, label: runId.split(':', 1)[0]! };
   return { kind: 'run', href: `/runs/${runId}`, label: runId };
+}
+
+/** The last four characters of a draft id plus its batch or profile job, for the queue.
+ *  Two drafts can share that suffix, so expand the code when it would be ambiguous. */
+export function castJobCodes(runIds: string[]): Map<string, string> {
+  const codes = new Map<string, string>();
+  const first = new Map<string, string>();
+  for (const id of runIds) {
+    const { draftId } = jobTarget(id);
+    if (!draftId) continue;
+    const full = id.slice('cast:'.length);
+    const short = full.slice(draftId.length - 4);
+    const previous = first.get(short);
+    if (previous) codes.set(previous, previous.slice('cast:'.length));
+    else first.set(short, id);
+    codes.set(id, previous ? full : short);
+  }
+  return codes;
 }

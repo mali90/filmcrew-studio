@@ -7,6 +7,7 @@ import { useEffect, useRef, useSyncExternalStore } from 'react';
 import { useQueryClient, type QueryClient, type QueryKey } from '@tanstack/react-query';
 import type { GlobalEvent, QueueItem } from '../../../shared/api-types';
 import { isStreamed } from '../api/useDraftEvents';
+import { refreshCastQuery } from '../api/draft-query';
 
 export interface GlobalLive {
   active: QueueItem[];
@@ -31,6 +32,9 @@ function staleAfter(event: GlobalEvent): QueryKey[] {
   const page = id ? [['cast-draft', id]] : [];
   const text = id ? [['cast-draft-profile', id]] : []; // its profile's, a read of its own (api/draft-events.ts)
   switch (event.type) {
+    // A reconnect supplies only the queue. Saves and deletions while disconnected
+    // are never replayed, so an open Cast page must read both halves again.
+    case 'snapshot': return [['cast-characters'], ['cast-drafts']];
     case 'run-status': return [['runs']];
     case 'cast-status': {
       // saved, it goes from "In progress" into the cast: with the old roster it would be in neither
@@ -60,7 +64,7 @@ function retain() {
     try { event = JSON.parse(msg.data); } catch { return; }
     fold(event);
     // Once per cache, not once per subscriber: each time is another read, and a list of drafts reads them all.
-    for (const qc of new Set(clients)) for (const queryKey of staleAfter(event)) void qc.invalidateQueries({ queryKey });
+    for (const qc of new Set(clients)) for (const queryKey of staleAfter(event)) void refreshCastQuery(qc, queryKey);
     for (const l of eventListeners) l(event);
   };
 }

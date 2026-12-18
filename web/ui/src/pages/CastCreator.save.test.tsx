@@ -67,6 +67,27 @@ beforeEach(() => { restoreStorage = installStorage(PAID_CONFIRMED); });
 afterEach(() => restoreStorage());
 
 describe('CastCreator — saving the character', () => {
+  it('a truncated profile response on Save offers a fresh read and never commits the missing text', async () => {
+    const seen = recordRequests();
+    const draft = readyToSave();
+    let broken = true;
+    server.use(
+      http.get('/api/cast/drafts/:id', () => HttpResponse.json({ draft })),
+      http.get('/api/cast/drafts/:id/profile', () => broken ? new HttpResponse('{"text":', { status: 200 }) : HttpResponse.json(makeCastProfile())),
+    );
+    localStorage.setItem(`kva-cast-step:${D}`, 'save');
+    renderCreator(`/cast/drafts/${D}`);
+    await focusedOnStep('save');
+    const retry = await screen.findByRole('button', { name: 'Read it again' }, { timeout: 4000 });
+    expect(save()).toBeDisabled();
+    expect(commits(seen)).toEqual([]);
+    broken = false;
+    await userEvent.click(retry);
+    await waitFor(() => expect(save()).toBeEnabled());
+    expect(commits(seen)).toEqual([]);
+    expect(requestsTo(seen, 'GET', `${DRAFT}/profile`)).toHaveLength(3);
+  });
+
   it('sends back exactly what was reviewed, once, then opens the character with a welcome and no toast', async () => {
     const seen = recordRequests();
     await open();

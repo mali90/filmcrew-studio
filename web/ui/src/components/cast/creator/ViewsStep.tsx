@@ -6,11 +6,11 @@ import { useId, useState } from 'react';
 import { useQuery } from '@tanstack/react-query';
 import { ChevronLeft, ChevronRight } from 'lucide-react';
 import clsx from 'clsx';
-import type { CastBatch, CastDraft, CastViewId } from '../../../../../shared/api-types';
+import type { CastBatch, CastDraft } from '../../../../../shared/api-types';
 import { VIEWS } from '../../../../../shared/cast-styles';
 import { api } from '../../../api/client';
 import { MAX_REFS } from '../../../lib/cast-limits';
-import { buildSlots, openForBatch, takeWord, type Slot } from '../../../lib/cast-slots';
+import { buildSlots, openForBatch, placesLeft, slotId, takeWord, type Slot } from '../../../lib/cast-slots';
 import { isPendingBatch, plural } from '../../../lib/cast-tiles';
 import { PILL_CLASS } from '../../run/JobCards';
 import { PaidButton } from '../../run/review/PaidButton';
@@ -28,7 +28,7 @@ import type { ViewSet } from './useViewSet';
 export function ViewsStep({ draft, brief, go, locks, autosave, set }: StepProps) {
   const modelsQ = useQuery({ queryKey: ['cast-image-models'], queryFn: api.castImageModels });
   const actions = useBatchActions(draft?.id);
-  const [picked, setPicked] = useState<CastViewId | null>(null);
+  const [picked, setPicked] = useState<string | null>(null);
   const [placed, setPlaced] = useState<string | null>(null);
   const kept = useKeptFocus<HTMLDivElement>(rootItself);
   const hero = draft?.selection.hero;
@@ -36,7 +36,8 @@ export function ViewsStep({ draft, brief, go, locks, autosave, set }: StepProps)
 
   const isOpen = draft.status === 'open';
   const slots = buildSlots(draft, set.added);
-  const slot = slots.find((s) => s.view === picked);
+  const slot = slots.find((s) => slotId(s) === picked);
+  const full = placesLeft(draft) === 0;
   const open = openForBatch(slots);
   const views = plural(open.length, 'view');
   const label = open.every((s) => s.stale) ? `Redraw ${views} from the new look` : `Generate ${views}`;
@@ -63,8 +64,8 @@ export function ViewsStep({ draft, brief, go, locks, autosave, set }: StepProps)
         <p className="tnum shrink-0 text-caption text-ink-muted">{1 + draft.selection.views.length} of {MAX_REFS}</p>
       </div>
 
-      <SlotGrid slots={slots} selected={slot?.view ?? null} onSelect={setPicked} onAdd={isOpen ? set.add : undefined} actions={actions}>
-        {slot && <PickedSlot key={slot.view} slot={slot} set={isOpen ? set : null} order={order} onChangeLook={() => go('look')} lookLock={locks.look} />}
+      <SlotGrid slots={slots} full={full} selected={slot ? slotId(slot) : null} onSelect={setPicked} onAdd={isOpen ? set.add : undefined} actions={actions}>
+        {slot && <PickedSlot key={slotId(slot)} full={full} slot={slot} set={isOpen ? set : null} order={order} onChangeLook={() => go('look')} lookLock={locks.look} />}
       </SlotGrid>
       <p className="max-w-[640px] text-caption text-ink-muted">Kling uses the first four per character — Front as the face. Seedance can carry more.</p>
 
@@ -119,8 +120,9 @@ function UnderWay({ batch, draft, actions }: { batch: CastBatch; draft: CastDraf
 
 /** What can be done about the picked slot. A redraw is always drawn from the chosen look, never from the view
  *  it replaces: each step away from the look would drift a little further from the face. */
-function PickedSlot({ slot, set, order, onChangeLook, lookLock }: {
+function PickedSlot({ slot, full, set, order, onChangeLook, lookLock }: {
   slot: Slot;
+  full: boolean;
   /** Null where the set takes no more changes. */
   set: ViewSet | null;
   order: { terms: DraftTerms | null; hero: string; onPlaced: (batchId: string) => void };
@@ -130,6 +132,7 @@ function PickedSlot({ slot, set, order, onChangeLook, lookLock }: {
 }) {
   const id = useId();
   const { view, label, locked, takes, current, chosen, stale, coming, request, removable } = slot;
+  const customText = slot.separate ? slot.hint : request?.text;
   const at = takes.findIndex((i) => i.id === chosen?.id);
   const step = (by: -1 | 1, name: string, Icon: typeof ChevronLeft) => {
     const there = !!takes[at + by];
@@ -144,23 +147,25 @@ function PickedSlot({ slot, set, order, onChangeLook, lookLock }: {
       <div className="flex flex-wrap items-center gap-x-3 gap-y-2">
         <p id={`${id}-name`} className="tnum min-w-0 text-label text-ink">{[label, locked ? 'your chosen look' : takeWord(slot)].filter(Boolean).join(' · ')}</p>
         {set && chosen && !locked && takes.length > 1 && <div className="flex">{step(-1, 'Previous take', ChevronLeft)}{step(1, 'Next take', ChevronRight)}</div>}
-        {view === 'custom' && request?.text && <p className="min-w-0 truncate text-caption text-ink-muted" title={request.text}>“{request.text}”</p>}
+        {view === 'custom' && customText && <p className="min-w-0 truncate text-caption text-ink-muted" title={customText}>“{customText}”</p>}
         {set && (
           <div className="ml-auto flex items-center gap-2">
             {locked && lookLock && <p id={`${id}-lock`} className="text-caption text-ink-muted">{lookLock}</p>}
             {locked && <Button variant="ghost" size="sm" disabled={!!lookLock} aria-describedby={lookLock ? `${id}-lock` : undefined} onClick={onChangeLook}>Change look</Button>}
-            {!locked && !chosen && takes.length > 0 && <Button variant="ghost" size="sm" onClick={() => set.keep(view)}>Put it in the set</Button>}
-            {removable && <Button variant="destructive" size="sm" onClick={() => set.remove(view)}>Remove from set</Button>}
+            {!locked && !chosen && !full && takes.length > 0 && <Button variant="ghost" size="sm" onClick={() => set.keep(view)}>Put it in the set</Button>}
+            {removable && <Button variant="destructive" size="sm" onClick={() => slot.separate ? set.removeImage(slot.separate) : set.remove(view)}>Remove from set</Button>}
           </div>
         )}
       </div>
       {!locked && !chosen && takes.length > 0 && <p className="text-caption text-ink-muted">{plural(takes.length, 'take')} kept in this draft, not in the set.</p>}
       {chosen && stale && current && <p className="text-caption text-ink-muted">Take {takes.indexOf(current) + 1} is from your chosen look.</p>}
-      {!locked && terms && (
+      {!locked && !slot.separate && terms && (
         <DraftOrder
           terms={terms}
           body={request && { kind: 'views', heroId: order.hero, views: [request] }}
-          blocked={coming ? 'This view is being drawn already.' : request ? null : 'What this view shows is not on file — remove it, and add it again.'}
+          blocked={coming ? 'This view is being drawn already.'
+            : full && !chosen ? `All ${MAX_REFS} reference places are taken. Remove one first.`
+              : request ? null : 'What this view shows is not on file — remove it, and add it again.'}
           shapes={[slot.shape]}
           noun="view"
           label={takes.length || slot.troubles.length ? 'Redraw' : 'Generate this view'}

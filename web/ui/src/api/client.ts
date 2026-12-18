@@ -2,7 +2,7 @@
 // server's {error, hint} body — surfaces verbatim in the UI's error states.
 import type {
   ApproveBody, CastBatchBody, CastCancelResult, CastCommitExpect, CastCommitResult, CastDeleteResult, CastDraft, CastDraftRow,
-  CastDraftStatus, CastEstimate, CastImageModelsResponse, CastOrderBody, CastOrderResult, CastProfileBody, CastProfileDraftResult, CastProfileSaved, CastProfileView, CastSelectionBody,
+  CastDraftStatus, CastEstimate, CastImageModelsResponse, CastOrderBody, CastOrderResult, CastProfileBody, CastProfileDraftResult, CastProfileExpect, CastProfileSaved, CastProfileView, CastSelectionBody,
   CharactersResponse, CliStatus, CreateRunBody, DoctorReport, EnvironmentsResponse, Estimate, EstimateParams,
   CreateCastDraftBody, InstallCliEvent, ModelsResponse, PatchCastDraftBody, PromptView, PromptsResponse, ReferencesList, RerenderJobBody, RerenderJobResult,
   RunDetail, RunSummary, SetPromptBody, SetupStatus, UpscaleProvider, VoicesList,
@@ -161,11 +161,20 @@ export const api = {
   castImageModels: () => get<CastImageModelsResponse>('/cast/image-models'),
   castDrafts: (status?: CastDraftStatus) => get<{ drafts: CastDraftRow[] }>(`/cast/drafts${status ? `?status=${status}` : ''}`),
   createCastDraft: (body: CreateCastDraftBody) => post<{ draft: CastDraft }>('/cast/drafts', body),
-  castDraft: (id: string) => get<{ draft: CastDraft }>(draftPath(id)),
+  castDraft: async (id: string) => {
+    const result = await get<{ draft: CastDraft }>(draftPath(id));
+    // An unreadable success is no answer at all. In particular, never count it as
+    // evidence that an outstanding paid request did not reach the draft.
+    const draft = result?.draft;
+    if (draft?.id !== id || !draft.updatedAt || !draft.brief || !Array.isArray(draft.batches) || !Array.isArray(draft.images)) {
+      throw new Error('The draft response was incomplete. Try reading it again.');
+    }
+    return result;
+  },
   patchCastDraft: (id: string, body: PatchCastDraftBody, how?: Outlives) =>
     req<{ draft: CastDraft }>(draftPath(id), { method: 'PATCH', body: JSON.stringify(body), ...how }),
   /** Hard delete. `images` is the count the person confirmed: a stale page is a 409, nothing deleted. */
-  deleteCastDraft: (id: string, images: number) => del<CastDeleteResult>(draftPath(id, `?images=${images}`)),
+  deleteCastDraft: (id: string, images: number, done: number, updatedAt: string) => del<CastDeleteResult>(draftPath(id, `?images=${images}&done=${done}&updatedAt=${encodeURIComponent(updatedAt)}`)),
   /** Prices a batch; spends nothing and writes nothing. */
   estimateCastBatch: (id: string, body: CastBatchBody) => post<CastEstimate>(draftPath(id, '/estimate'), body),
   /** PAID. The estimate's body plus the quote it returned and one clientToken per click. A plan that
@@ -176,9 +185,24 @@ export const api = {
   /** "Check again": GETs only at the provider — never a new submission. */
   retrieveCastBatch: (id: string, bid: string) => post<CastOrderResult>(draftPath(id, `/batches/${bid}/retrieve`)),
   setCastSelection: (id: string, body: CastSelectionBody) => put<{ draft: CastDraft }>(draftPath(id, '/selection'), body),
-  castProfile: (id: string) => get<CastProfileView>(draftPath(id, '/profile')),
+  castProfile: async (id: string) => {
+    const profile = await get<CastProfileView>(draftPath(id, '/profile'));
+    // A truncated 200 is a failed read. Both revisions are needed before editing or
+    // saving. A commit being resumed can still have its recorded hash without a file.
+    const revision = (v: unknown) => typeof v === 'string' && /^[a-f0-9]{64}$/.test(v);
+    if (!profile || typeof profile.state !== 'string' || !profile.state
+      || !(profile.file === null || typeof profile.file === 'string')
+      || typeof profile.source !== 'string' || !profile.source
+      || !(typeof profile.text === 'string' || profile.source === 'recorded' && profile.text === null)
+      || profile.chars !== (profile.text?.length ?? 0) || typeof profile.capped !== 'boolean'
+      || !revision(profile.rev)
+      || !(revision(profile.textRev) || profile.textRev === null && ['template', 'recorded'].includes(profile.source))) {
+      throw new Error('The profile response was incomplete. Try reading it again.');
+    }
+    return profile;
+  },
   /** One LLM call (no image spend); the same clientToken again never calls it twice. */
-  draftCastProfile: (id: string, clientToken: string) => post<CastProfileDraftResult>(draftPath(id, '/profile'), { clientToken }),
+  draftCastProfile: (id: string, clientToken: string, expect: CastProfileExpect) => post<CastProfileDraftResult>(draftPath(id, '/profile'), { clientToken, expect }),
   /** Replaces the whole text. `expect` is the revision of the one it was based on: a 409, when the draft holds another. */
   saveCastProfile: (id: string, body: CastProfileBody, how?: Outlives) => put<CastProfileSaved>(draftPath(id, '/profile'), body, how),
   /** The save. `expect` is everything the person reviewed: anything that moved since is a 409. */

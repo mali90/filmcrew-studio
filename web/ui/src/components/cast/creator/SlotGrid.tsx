@@ -7,7 +7,7 @@ import clsx from 'clsx';
 import type { CastViewId } from '../../../../../shared/api-types';
 import { EXTRA_VIEWS, VIEWS } from '../../../../../shared/cast-styles';
 import { LIMITS, MAX_REFS } from '../../../lib/cast-limits';
-import type { Slot } from '../../../lib/cast-slots';
+import { slotId, type Slot } from '../../../lib/cast-slots';
 import { Button } from '../../ui/Button';
 import { FIELD, lengthNote } from './GrowingText';
 import { useKeptFocus } from './useKeptFocus';
@@ -16,10 +16,11 @@ import { ViewSlot, type ViewSlotProps } from './ViewSlot';
 /** The slot that is picked, else the face: neither button does anything but select. */
 const pickedOrFirst = (root: HTMLElement) => root.querySelector<HTMLElement>('[aria-pressed="true"]') ?? root.querySelector<HTMLElement>('[aria-pressed]');
 
-export function SlotGrid({ slots, selected, onSelect, onAdd, actions, children }: {
+export function SlotGrid({ slots, full = false, selected, onSelect, onAdd, actions, children }: {
   slots: Slot[];
-  selected: CastViewId | null;
-  onSelect: (view: CastViewId | null) => void;
+  full?: boolean;
+  selected: string | null;
+  onSelect: (view: string | null) => void;
   /** Left out where the set takes no more changes. */
   onAdd?: (view: CastViewId, text?: string) => void;
   actions: ViewSlotProps['actions'];
@@ -28,7 +29,7 @@ export function SlotGrid({ slots, selected, onSelect, onAdd, actions, children }
 }) {
   const kept = useKeptFocus<HTMLDivElement>(pickedOrFirst);
   const root = kept.ref;
-  const buttonOf = (view: CastViewId) => root.current?.querySelector<HTMLElement>(`[data-view="${view}"]`);
+  const buttonOf = (view: string) => root.current?.querySelector<HTMLElement>(`[data-view="${view}"]`);
 
   const landing = useRef<CastViewId | null>(null); // a slot that was just added, and is not on the page yet
   useEffect(() => {
@@ -48,12 +49,12 @@ export function SlotGrid({ slots, selected, onSelect, onAdd, actions, children }
     <div {...kept} onKeyDown={putDown} className="space-y-3">
       <ul role="list" aria-label="Reference views" className="grid grid-cols-2 gap-3 xl:grid-cols-4">
         {slots.map((slot) => (
-          <ViewSlot key={slot.view} slot={slot} selected={slot.view === selected} onSelect={() => onSelect(slot.view === selected ? null : slot.view)} actions={actions} />
+          <ViewSlot key={slotId(slot)} slot={slot} selected={slotId(slot) === selected} onSelect={() => onSelect(slotId(slot) === selected ? null : slotId(slot))} actions={actions} />
         ))}
         {onAdd && (
           <AddView
             offered={EXTRA_VIEWS.filter((view) => !slots.some((s) => s.view === view))}
-            full={slots.length >= MAX_REFS}
+            full={full || slots.length >= MAX_REFS}
             onAdd={(view, text) => { landing.current = view; onAdd(view, text); }}
           />
         )}

@@ -5,6 +5,8 @@ import { useRef, type KeyboardEvent } from 'react';
 
 export interface GridRadioOptions {
   count: number;
+  /** An option's position in its own grid, when several grids share one radio group. */
+  indexInGrid?: readonly number[];
   /** The selected option, or -1: then the first one that can be picked is the tab stop. */
   selected: number;
   onSelect: (index: number) => void;
@@ -23,7 +25,7 @@ function columnsShown(item: HTMLElement | null | undefined, group: HTMLElement, 
   return cols;
 }
 
-export function useGridRadio<T extends HTMLElement = HTMLButtonElement>(cols: number, { count, selected, onSelect, isDisabled = () => false }: GridRadioOptions) {
+export function useGridRadio<T extends HTMLElement = HTMLButtonElement>(cols: number, { count, indexInGrid, selected, onSelect, isDisabled = () => false }: GridRadioOptions) {
   const group = useRef<HTMLDivElement>(null);
   const items = useRef<(T | null)[]>([]);
   const all = Array.from({ length: count }, (_, i) => i);
@@ -44,8 +46,18 @@ export function useGridRadio<T extends HTMLElement = HTMLButtonElement>(cols: nu
     if (key === 'End') return all.filter((i) => !isDisabled(i)).pop();
     const step = key === 'ArrowRight' || key === 'ArrowDown' ? 1 : -1;
     if (key === 'ArrowRight' || key === 'ArrowLeft') return next(all, from, step);
+    // Each batch starts a fresh row, even if the last row of the preceding batch was short.
+    // Read the visible column on the keypress so this also works for wrapping history thumbnails.
+    const current = items.current[from]?.getBoundingClientRect();
+    if (current?.width) {
+      return next(all.filter((i) => {
+        const box = items.current[i]?.getBoundingClientRect();
+        return box && Math.abs(box.left - current.left) < 1;
+      }), from, step);
+    }
     const width = columnsShown(items.current[from], group.current!, cols);
-    return next(all.filter((i) => i % width === from % width), from, step);
+    const column = (i: number) => (indexInGrid?.[i] ?? i) % width;
+    return next(all.filter((i) => column(i) === column(from)), from, step);
   };
 
   return {

@@ -15,7 +15,7 @@ import userEvent from '@testing-library/user-event';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import type { CastDraft } from '../../../shared/api-types';
 import { http, HttpResponse, server } from '../test/msw';
-import { CAST_DRAFT_ID as D, makeCastBatch, makeCastDraft, makeCastImage } from '../test/fixtures';
+import { CAST_AT, CAST_DRAFT_ID as D, makeCastBatch, makeCastDraft, makeCastImage } from '../test/fixtures';
 import { changesIn, recordRequests, refusal, requestsTo } from '../test/cast';
 import { PAID_CONFIRMED, installStorage } from '../test/storage';
 import { arrivedAt, focusedOnStep, railButton, renderCreator } from '../test/creator';
@@ -66,7 +66,7 @@ describe('CastCreator — discarding the draft', () => {
     const box = await dialog();
     await userEvent.click(within(box).getByRole('button', { name: 'Discard draft' }));
     await arrivedAt('/cast');
-    expect(sent(seen)).toEqual(['?images=2']);
+    expect(sent(seen)).toEqual([`?images=2&done=2&updatedAt=${encodeURIComponent(CAST_AT)}`]);
     expect(requestsTo(seen, 'DELETE', DRAFT)[0]!.body).toBe('');
     expect(localStorage.getItem(LAST)).toBeNull();
   });
@@ -82,7 +82,7 @@ describe('CastCreator — discarding the draft', () => {
     const box = await dialog();
     expect(box).toHaveTextContent(/\b2 generated images\b/);
     await userEvent.click(within(box).getByRole('button', { name: 'Discard draft' }));
-    await waitFor(() => expect(sent(seen)).toEqual(['?images=3']));
+    await waitFor(() => expect(sent(seen)).toEqual([`?images=3&done=2&updatedAt=${encodeURIComponent(CAST_AT)}`]));
   });
 
   it('while a batch is in flight it cannot be discarded — said, with what to do', async () => {
@@ -108,10 +108,10 @@ describe('CastCreator — discarding the draft', () => {
     await waitFor(() => expect(box).toHaveTextContent('this draft has 3 images, not 2 — nothing was deleted'));
     await waitFor(() => expect(box).toHaveTextContent(/3 generated images/));
     await new Promise((r) => setTimeout(r, 200));
-    expect(sent(seen), 'never re-sent on its own').toEqual(['?images=2']);
+    expect(sent(seen), 'never re-sent on its own').toEqual([`?images=2&done=2&updatedAt=${encodeURIComponent(CAST_AT)}`]);
 
     await userEvent.click(within(box).getByRole('button', { name: 'Discard draft' }));
     await arrivedAt('/cast');
-    expect(sent(seen)).toEqual(['?images=2', '?images=3']);
+    expect(sent(seen)).toEqual([`?images=2&done=2&updatedAt=${encodeURIComponent(CAST_AT)}`, `?images=3&done=3&updatedAt=${encodeURIComponent(CAST_AT)}`]);
   });
 });

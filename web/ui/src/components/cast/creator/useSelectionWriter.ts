@@ -39,7 +39,10 @@ export function useSelectionWriter(draftId: string): WriteSelection {
           // A 409 is also how a busy draft answers, and a closed one: only a set that has moved is worth another try.
           // (Not read through the cache: an event on the draft's stream calls off a read that is waited for there.)
           const isConflict = e instanceof ApiClientError && e.status === 409;
-          const now = isConflict && tries < TRIES ? await api.castDraft(draftId).then((r) => r.draft, () => null) : null;
+          const answer = isConflict && tries < TRIES ? await api.castDraft(draftId).catch(() => null) : null;
+          // Even a no-op needs the fresh selection in the cache before the next step opens.
+          // draftQuery keeps a newer snapshot that arrived while the GET was in flight.
+          const now = answer && qc.setQueryData<{ draft: CastDraft }>(queryKey, answer)?.draft;
           if (!now || isSameSet(now.selection, draft.selection)) throw e;
           draft = now;
           next = change(now);

@@ -3,7 +3,7 @@
 // what left the browser; the notice is how the person learns that their "Continue" bought nothing.
 //
 // SPEC (A3, finding 2; ux-spec §5.5):
-//   · Continue buys what the question was asked about: the same quote (on a draft), the same brief, model, count and
+//   · Continue buys what the question was asked about: the same revision and quote (on a draft), the same brief, model, count and
 //     price (on /cast/new), and once
 //   · anything else — another order at the same total, a price being read again — orders nothing, creates nothing,
 //     and says so; the question stays unanswered, and the next click buys what the button shows then
@@ -20,6 +20,8 @@ import { http, HttpResponse, server } from '../../../test/msw';
 import { installStorage } from '../../../test/storage';
 import { textWith } from '../../../test/text';
 import { PaidOrder } from './PaidOrder';
+import { OrderNotice } from './OrderNotice';
+import { noticeOf } from './useCastOrder';
 
 const PATH = `/cast/drafts/${D}`;
 const DRAFT = `/api${PATH}`;
@@ -41,7 +43,7 @@ describe('the first-paid question on a draft', () => {
     server.use(http.get('/api/cast/drafts/:id', () => HttpResponse.json({ draft: state.draft })));
     localStorage.setItem(`kva-cast-step:${D}`, 'look');
     const seen = recordRequests();
-    renderCreator(PATH);
+    const { client } = renderCreator(PATH);
     await focusedOnStep('look');
     await userEvent.click(await pricedButton(/^generate 4 more looks\b/i, '≈ $0.21'));
     /** Another tab saves something, and this page has read it: the draft, and a price for it (asked for, at least). */
@@ -52,7 +54,7 @@ describe('the first-paid question on a draft', () => {
       await waitFor(() => expect(estimatesIn(seen).length).toBeGreaterThan(before));
       await sleep(50);
     };
-    return { state, seen, elsewhere };
+    return { state, seen, elsewhere, client };
   }
   const orders = (seen: SeenRequest[]) => ordersIn(seen).map((r) => (r.json as CastOrderBody).quote);
 
@@ -84,9 +86,23 @@ describe('the first-paid question on a draft', () => {
     expect(orders(seen), 'not when the price arrives, either').toEqual([]);
   });
 
-  it('the draft changed, but not this order: the question was about it, and it is bought once', async () => {
-    const { state, seen, elsewhere } = await open();
+  it('a different revision with the same quote needs its own confirmation', async () => {
+    const { seen, elsewhere } = await open();
     await elsewhere({ name: 'Beatrix' });
+    await answer('Continue');
+    await sleep(300);
+    expect(orders(seen)).toEqual([]);
+    expect(notice()).toBeInTheDocument();
+    expect(localStorage.getItem('kva-paid-confirmed')).toBeNull();
+    await userEvent.click(await pricedButton(/^generate 4 more looks\b/i, '≈ $0.21'));
+    await answer('Continue');
+    await waitFor(() => expect(orders(seen)).toHaveLength(1));
+  });
+
+  it('the same revision and quote read again: the order is still bought once', async () => {
+    const { state, seen, client } = await open();
+    await act(() => client.invalidateQueries({ queryKey: ['cast-draft-estimate', D] }));
+    expect(estimatesIn(seen).length).toBeGreaterThan(1);
     await answer('Continue');
     await waitFor(() => expect(orders(seen)).toEqual([quoteOf(state.draft)]));
     await sleep(600);
@@ -99,13 +115,15 @@ describe('the first-paid question on /cast/new', () => {
   const FLARE = 'gpt-image-2.6-flare@fal';
   /** The page with the question up. `reread`: the list of models is read again behind it, and says this. */
   async function open() {
+    let draftModel = CAST_IMAGE_MODELS.default;
     server.use(
       http.post('/api/cast/drafts', async ({ request }) => {
         const { model, description } = (await request.json()) as CreateCastDraftBody;
+        draftModel = model ?? draftModel;
         return HttpResponse.json({ draft: makeCastDraft({ images: [], batches: [], model, brief: { name: '', description, look: '', style: '3d-animated' } }) }, { status: 201 });
       }),
     );
-    armBatches();
+    armBatches({ estimate: (_n, body) => HttpResponse.json(makeCastEstimate(body, { model: draftModel })) });
     const seen = recordRequests();
     const { client } = renderCreator('/cast/new');
     await stepHeading('describe');
@@ -154,6 +172,19 @@ describe('the first-paid question on /cast/new', () => {
   });
 });
 
+it('the formula describes the main button before the warning and differently priced Retry', () => {
+  const lost = noticeOf(new Error('connection closed'), { body: LOOKS, quote: 'a'.repeat(64), expectUpdatedAt: makeCastDraft().updatedAt, token: 'older-order', shown: { usd: 0.2108, unknown: false } });
+  render(
+    <PaidOrder label="Generate 1 look" identity="new-order" costUsd={0.0527} costUnknown={false} ordering={false} onPaidClick={() => {}} items={[{ shape: 'square', count: 1, perUsd: 0.0527 }]} modelLabel="A model" providerLabel="a provider">
+      <OrderNotice notice={lost} onRetry={() => {}} />
+    </PaidOrder>,
+  );
+  const labels = screen.getAllByText(textWith(/Generate 1 look|1 look × ≈|Retry 4 looks/));
+  expect.soft(labels.map((el) => el.textContent)).toEqual([expect.stringContaining('Generate 1 look'), expect.stringContaining('1 look × ≈'), expect.stringContaining('Retry 4 looks')]);
+  expect(screen.getByRole('alert')).toHaveTextContent('may have been accepted. Retry sends the same order');
+  expect(screen.getByRole('button', { name: /^retry 4 looks/i }).nextElementSibling).toHaveTextContent('excludes your prompt’s token costs');
+});
+
 it('a button that went off behind the question sells nothing, though what it would buy is still the same', async () => {
   const onPaidClick = vi.fn();
   const order = (blocked: string | null) => (
@@ -171,4 +202,31 @@ it('a button that went off behind the question sells nothing, though what it wou
   await userEvent.click(screen.getByRole('button', { name: /^generate/i }));
   await answer('Continue');
   expect(onPaidClick).toHaveBeenCalledTimes(1);
+});
+
+it.each(['Escape', 'Cancel', 'Continue'] as const)('keeps the keyboard at the order when %s closes the question during repricing', async (action) => {
+  const onPaidClick = vi.fn();
+  const order = (ready: boolean) => (
+    <>
+      <button>Unrelated</button>
+      <PaidOrder label="Generate" identity={ready ? 'order' : undefined} costUsd={ready ? 0.21 : null} costUnknown={false} ordering={false} onPaidClick={onPaidClick} items={[]} modelLabel="A model" providerLabel="a provider" />
+      <button>After order</button>
+    </>
+  );
+  const { rerender } = render(order(true));
+  const generate = screen.getByRole('button', { name: /^generate/i });
+  await userEvent.click(generate);
+  rerender(order(false));
+  if (action === 'Escape') await userEvent.keyboard('{Escape}');
+  else await answer(action);
+  expect(generate).toBeDisabled();
+  expect(generate.parentElement).toHaveFocus();
+  if (action === 'Cancel') {
+    await userEvent.tab();
+    expect(screen.getByRole('button', { name: 'After order' })).toHaveFocus();
+  }
+  rerender(order(true));
+  expect(action === 'Cancel' ? screen.getByRole('button', { name: 'After order' }) : generate).toHaveFocus();
+  expect(onPaidClick).not.toHaveBeenCalled();
+  expect(localStorage.getItem('kva-paid-confirmed')).toBeNull();
 });

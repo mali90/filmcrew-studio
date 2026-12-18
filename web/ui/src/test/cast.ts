@@ -37,7 +37,7 @@ export const requestsTo = (seen: SeenRequest[], method: string, path: string) =>
 
 /** An order's batch body, without the quote and the token. */
 export const orderedBody = (r: SeenRequest): CastBatchBody => {
-  const { quote: _quote, clientToken: _token, ...body } = r.json as CastOrderBody;
+  const { quote: _quote, clientToken: _token, expectUpdatedAt: _revision, ...body } = r.json as CastOrderBody;
   return body as CastBatchBody;
 };
 /** True when an order carries the quote of exactly the body it sends (castQuote, as the estimate answers). */

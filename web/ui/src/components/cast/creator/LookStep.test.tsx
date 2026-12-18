@@ -234,7 +234,58 @@ describe('Look — every order', () => {
     expect(pageText()).not.toContain('$0.00');
   });
 
-  it('a custom model goes by the endpoint this draft runs on, whatever the settings name by now — only Options, where it would be picked anew, names theirs', async () => {
+  for (const older of ['read', 'stream snapshot'] as const) {
+    it(`a late ${older} cannot show a different endpoint from the one that is about to be bought`, async () => {
+      const first = fourLooks();
+      const queryKey = ['cast-draft', D];
+      const custom = { provider: 'fal', family: 'gpt-image', t2i: 'studio/catalog', edit: null };
+      const saved = { ...first, model: 'custom@fal', custom: { ...custom, t2i: 'studio/saved' }, updatedAt: '2026-12-12T12:00:00.000Z' };
+      const seen = recordRequests();
+      let current = first;
+      server.use(
+        http.get('/api/cast/image-models', () => HttpResponse.json({
+          ...CAST_IMAGE_MODELS,
+          custom: { ...custom, ready: true, error: null, models: [{ id: saved.model, provider: 'fal', providerLabel: 'fal.ai', prices: null, available: true }] },
+        })),
+        http.patch('/api/cast/drafts/:id', () => {
+          current = saved;
+          return HttpResponse.json({ draft: current });
+        }),
+      );
+      armBatches({ estimate: (_n, body) => HttpResponse.json(makeCastEstimate(body, {
+        model: current.model, updatedAt: current.updatedAt,
+        ...(current.custom ? { unknownPrice: true, estUsd: null, perImage: [null], quote: 'b'.repeat(64) } : {}),
+      })) });
+      const { client } = await openLook(first);
+      await pricedButton(/^generate 4 more looks/i, '≈ $0.21');
+      const { open, opened } = gate();
+      const began = gate();
+      server.use(http.get('/api/cast/drafts/:id', async () => {
+        const draft = current;
+        began.open();
+        await opened;
+        return HttpResponse.json({ draft });
+      }));
+      const stale = older === 'read' ? client.invalidateQueries({ queryKey }) : null;
+      if (stale) await began.opened;
+      await userEvent.click(screen.getByRole('button', { name: 'Options' }));
+      await userEvent.click(screen.getByRole('radio', { name: /custom model/i }));
+      const button = await pricedButton(/^generate 4 more looks/i, 'rate not on file');
+      expect(rail()).toHaveTextContent('Custom model (studio/saved)');
+      await act(async () => {
+        open();
+        if (stale) await stale;
+        else MockEventSource.emit(`${DRAFT}/events`, { type: 'snapshot', draft: first });
+      });
+      await sleep(50);
+      expect(rail()).toHaveTextContent('Custom model (studio/saved)');
+      expect(pageText()).not.toContain('studio/catalog');
+      await userEvent.click(button);
+      await waitFor(() => expect(ordersIn(seen).map((r) => (r.json as CastOrderBody).quote)).toEqual(['b'.repeat(64)]));
+    });
+  }
+
+  it('a custom model uses the saved endpoint everywhere, including Options, until the person switches away', async () => {
     const custom = (t2i: string) => ({ family: 'gpt-image', t2i, edit: null });
     server.use(http.get('/api/cast/image-models', () => HttpResponse.json({
       ...CAST_IMAGE_MODELS, custom: { ...custom('new-model'), ready: true, error: null, models: [{ id: 'custom@fal', provider: 'fal', providerLabel: 'fal.ai', prices: null, available: true }] },
@@ -242,14 +293,35 @@ describe('Look — every order', () => {
     armBatches({ estimate: (_n, body) => HttpResponse.json(makeCastEstimate(body, { model: 'custom@fal', estUsd: null, unknownPrice: true, perImage: [null] })) });
     const made = { provenance: { ...makeCastImage().provenance, model: 'custom@fal', estUsd: null, target: 'old-model' } };
     const refused = makeCastImage({ id: 'i002', status: 'refused', error: { kind: 'refused', message: 'content_policy_violation: violence' }, ...made });
-    await openLook(draftOf([makeCastImage(made), refused], [{ state: 'partial', model: 'custom@fal' }], { model: 'custom@fal', custom: { provider: 'fal', ...custom('old-model') } }));
+    const { state } = await openLook(draftOf([makeCastImage(made), refused], [{ state: 'partial', model: 'custom@fal' }], { model: 'custom@fal', custom: { provider: 'fal', ...custom('old-model') } }));
     await pricedButton(/^generate 4 more looks\b/i, 'rate not on file');
     expect(screen.getByText(textWith("there's no per-image rate on file for Custom model (old-model) on fal.ai"))).toBeInTheDocument();
     expect(rail()).toHaveTextContent('Custom model (old-model) on fal.ai');
     expect(screen.getByText(textWith('Custom model (old-model) on fal.ai refused this image — reason: violence.'))).toBeInTheDocument();
     expect(pageText()).not.toContain('new-model');
     await userEvent.click(screen.getByRole('button', { name: 'Options' }));
+    expect(screen.getByRole('radio', { name: /custom model/i })).toHaveTextContent('Custom model (old-model)');
+    server.use(http.patch('/api/cast/drafts/:id', () => {
+      state.draft = { ...state.draft, model: 'nano-banana-3@fal', custom: null, updatedAt: '2026-12-12T11:00:00.000Z' };
+      return HttpResponse.json({ draft: state.draft });
+    }));
+    priceAt(() => state.draft.updatedAt);
+    armBatches({ estimate: (_n, body) => HttpResponse.json(makeCastEstimate(body, { model: state.draft.model })) });
+    await userEvent.click(screen.getByRole('radio', { name: /nano banana 3/i }));
+    await waitFor(() => expect(state.draft.model).toBe('nano-banana-3@fal'));
     expect(screen.getByRole('radio', { name: /custom model/i })).toHaveTextContent('Custom model (new-model)');
+  });
+
+  it('a custom edit names its own endpoint beside the price, and new looks name the text endpoint', async () => {
+    const model = 'custom@fal';
+    const custom = { provider: 'fal', family: 'gpt-image', t2i: 'studio/create', edit: 'other/stylize' };
+    armBatches({ estimate: (_n, body) => HttpResponse.json(makeCastEstimate(body, { model, estUsd: null, unknownPrice: true, perImage: [null] })) });
+    await openLook(fourLooks({ model, custom }));
+    await userEvent.click(look(1));
+    const looks = await pricedButton(/^generate 4 more looks/i, 'rate not on file');
+    const more = await pricedButton(/^4 more like this/i, 'rate not on file');
+    expect(looks.parentElement!.nextElementSibling).toHaveTextContent('Custom model (studio/create) on fal.ai');
+    expect(more.parentElement!.nextElementSibling).toHaveTextContent('Custom model (other/stylize) on fal.ai');
   });
 
   it('4 more like this is of the look on screen, whichever was looked at before', async () => {
@@ -264,6 +336,7 @@ describe('Look — every order', () => {
     expect(screen.getByText('Look 3 · batch 1')).toBeInTheDocument();
     const more = await pricedButton(/^4 more like this\b/i, '≈ $0.21');
     expect(more, 'it spends money, so it looks like a button').toHaveClass('border', 'bg-surface-2');
+    expect(more.parentElement!.nextElementSibling).toHaveTextContent('token costs for your prompt and reference image');
     await userEvent.click(more);
     await waitFor(() => expect(ordersIn(seen)).toHaveLength(1));
     boughtOnce(seen, { kind: 'more', imageId: 'i003', count: 4 });
@@ -276,6 +349,7 @@ describe('Look — every order', () => {
     await userEvent.click(look(1));
     await userEvent.click(await pricedButton(/^4 more like this\b/i, '≈ $0.21'));
     expect(await screen.findByRole('button', { name: /^retry 4 more like this\b/i })).toHaveTextContent('≈ $0.21');
+    expect(screen.getByRole('button', { name: /^retry 4 more like this/i }).nextElementSibling).toHaveTextContent('token costs for your prompt and reference image');
     await userEvent.click(look(3));
     await pricedButton(/^4 more like this\b/i, '≈ $0.21');
     expect(screen.getByText('Look 3 · batch 1')).toBeInTheDocument();
@@ -313,6 +387,7 @@ describe('Look — every order', () => {
     await userEvent.type(box, ' Give her round glasses ');
     expect(apply, 'no price for words still being typed').toBeDisabled();
     await pricedButton(/^apply change\b/i, '≈ $0.05');
+    expect(apply.parentElement!.nextElementSibling).toHaveTextContent('token costs for your prompt and reference image');
     const edits = estimatesIn(seen).filter((r) => (r.json as { kind: string }).kind === 'edit');
     expect(edits.map((r) => r.json), 'one quote, not one per letter').toEqual([{ kind: 'edit', imageId: 'i002', instruction: 'Give her round glasses' }]);
     await userEvent.type(box, 'and a hat');
@@ -387,7 +462,8 @@ describe('Look — every order', () => {
     await pricedButton(/^generate 1 more look\b/i, '≈ $0.05');
     await userEvent.click(screen.getByRole('button', { name: 'Options' }));
     await userEvent.click(screen.getByRole('radio', { name: /nano banana 3/i }));
-    await waitFor(() => expect(requestsTo(seen, 'PATCH', DRAFT).map((r) => r.json)).toEqual([{ model: 'nano-banana-3@fal' }]));
+    await waitFor(() => expect(requestsTo(seen, 'PATCH', DRAFT).map((r) => r.json))
+      .toEqual([{ model: 'nano-banana-3@fal', expect: { model: makeCastDraft().model } }]));
   });
 });
 
@@ -431,7 +507,7 @@ describe('Look — a batch under way', () => {
     server.use(http.post('/api/cast/drafts/:id/batches/:bid/cancel', async () => { await opened; return HttpResponse.json({ cancelled: true, state: 'cancelled' }); }));
     const { state } = await openLook(queued());
     const batch = screen.getByRole('group', { name: 'Batch 2 · 2 looks · ≈ $0.11' });
-    expect(batch).toHaveTextContent('Not sent yet — cancelling costs nothing.');
+    expect(batch).toHaveTextContent('No charge if cancelled before sending. Images already sent may still bill.');
     expect(screen.getByText('Keeps going if you leave — this draft waits on the Cast page.')).toBeInTheDocument();
     const cancel = within(batch).getByRole('button', { name: 'Cancel batch 2' });
     cancel.focus();
@@ -570,6 +646,83 @@ describe('Look — using one', () => {
     const slots = within(screen.getByRole('list', { name: 'Reference views' }));
     for (const name of ['Three-quarter', 'Profile', 'Full body']) expect(slots.getByRole('button', { name: `${name} view, done, take 1 of 1` })).toBeInTheDocument();
     expect(screen.queryByRole('button', { name: /^(generate|redraw)/i })).not.toBeInTheDocument();
+  });
+
+  it('another tab chose a different hero before the PUT arrived: the newer choice wins', async () => {
+    const seen = recordRequests();
+    const { state } = await openLook(chosen());
+    await userEvent.click(look(2));
+    state.draft = { ...chosen(), selection: { ...chosen().selection, hero: 'i003' } };
+    await userEvent.click(railButton(/use this look/i));
+    expect(await screen.findByText(textWith("Couldn't use this look — the chosen look changed"))).toBeInTheDocument();
+    expect(screen.getByRole('heading', { name: 'Pick a look' })).toBeInTheDocument();
+    expect(requestsTo(seen, 'PUT', `${DRAFT}/selection`)).toHaveLength(1);
+    expect(state.draft.selection.hero).toBe('i003');
+    expect(ordersIn(seen)).toHaveLength(0);
+  });
+
+  it('another tab chose the same hero and removed a default view: go to Views without putting it back', async () => {
+    const seen = recordRequests();
+    const initial = { ...chosen(), selection: { hero: null, views: [], descriptions: {} } };
+    const { state } = await openLook(initial);
+    await userEvent.click(look(1));
+    state.draft = { ...initial, selection: { ...initial.selection, hero: 'i001' } };
+    // A second, ordinary refetch cannot be needed to unlock Views after the conflict read.
+    let reads = 0;
+    server.use(http.get('/api/cast/drafts/:id', () => ++reads === 1 ? HttpResponse.json({ draft: state.draft }) : HttpResponse.error()));
+    await userEvent.click(railButton(/use this look/i));
+    await focusedOnStep('views');
+    expect(requestsTo(seen, 'PUT', `${DRAFT}/selection`)).toHaveLength(1);
+    expect(state.draft.selection.views).toEqual([]);
+    expect(screen.getByRole('button', { name: /Profile view, empty, 1 take kept/i })).toBeInTheDocument();
+    expect(ordersIn(seen)).toHaveLength(0);
+  });
+
+  it('a newer hero snapshot wins over a delayed conflict read that would have allowed the same choice', async () => {
+    const seen = recordRequests();
+    const { state, client } = await openLook(chosen());
+    const { open, opened } = gate();
+    const older = { ...chosen(), updatedAt: '2026-12-12T12:00:00.000Z', selection: { ...chosen().selection, hero: 'i002' } };
+    let reads = 0;
+    server.use(http.get('/api/cast/drafts/:id', async () => {
+      if (++reads !== 1) return HttpResponse.json({ draft: state.draft });
+      await opened;
+      return HttpResponse.json({ draft: older });
+    }));
+    await userEvent.click(look(2));
+    state.draft = older;
+    await userEvent.click(railButton(/use this look/i));
+    await waitFor(() => expect(reads).toBe(1));
+    state.draft = { ...chosen(), updatedAt: '2026-12-12T12:00:01.000Z', selection: { ...chosen().selection, hero: 'i003' } };
+    act(() => { MockEventSource.emit(`${DRAFT}/events`, { type: 'snapshot', draft: state.draft }); });
+    expect(client.getQueryData(['cast-draft', D])).toMatchObject({ draft: { selection: { hero: 'i003' } } });
+    open();
+    expect(await screen.findByText(textWith("Couldn't use this look — the chosen look changed"))).toBeInTheDocument();
+    expect(screen.getByRole('heading', { name: 'Pick a look' })).toBeInTheDocument();
+    expect(requestsTo(seen, 'PUT', `${DRAFT}/selection`)).toHaveLength(1);
+    expect(ordersIn(seen)).toHaveLength(0);
+  });
+
+  it('a hero choice queued behind a view edit cannot override a new hero seen by that writer', async () => {
+    const seen = recordRequests();
+    const { state } = await openLook(chosen());
+    const { open, opened } = gate();
+    server.use(http.put('/api/cast/drafts/:id/selection', async () => { await opened; }));
+    await userEvent.click(stepButton('Views'));
+    await focusedOnStep('views');
+    await userEvent.click(screen.getByRole('button', { name: /^Profile view, done/ }));
+    await userEvent.click(screen.getByRole('button', { name: 'Remove from set' }));
+    await waitFor(() => expect(requestsTo(seen, 'PUT', `${DRAFT}/selection`)).toHaveLength(1));
+    await userEvent.click(stepButton('Look'));
+    await focusedOnStep('look');
+    await userEvent.click(look(2));
+    await userEvent.click(railButton(/use this look/i));
+    state.draft = { ...chosen(), selection: { ...chosen().selection, hero: 'i003' } };
+    open();
+    expect(await screen.findByText(textWith("Couldn't use this look — the chosen look changed"))).toBeInTheDocument();
+    expect(state.draft.selection).toMatchObject({ hero: 'i003', views: [] });
+    expect(requestsTo(seen, 'PUT', `${DRAFT}/selection`).map((r) => (r.json as { hero: string }).hero)).toEqual(['i001', 'i003']);
+    expect(ordersIn(seen)).toHaveLength(0);
   });
 
   it('the look that is chosen already needs no saving', async () => {

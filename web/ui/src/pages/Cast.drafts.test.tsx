@@ -17,7 +17,7 @@ import { describe, expect, it } from 'vitest';
 import { MemoryRouter, Route, Routes } from 'react-router-dom';
 import type { CastDraftRow } from '../../../shared/api-types';
 import { http, HttpResponse, server } from '../test/msw';
-import { CAST_DRAFT_ID as D, makeCastDraftRow } from '../test/fixtures';
+import { CAST_AT, CAST_DRAFT_ID as D, makeCastDraftRow } from '../test/fixtures';
 import { recordRequests, requestsTo } from '../test/cast';
 import { textWith } from '../test/text';
 import { ToastProvider } from '../components/ui/Toast';
@@ -112,7 +112,7 @@ describe('Cast — drafts in progress', () => {
     expect(dialog, 'two of the eleven never became a picture').toHaveTextContent(/\b9 generated images\b/);
     expect(dialog).toHaveTextContent('≈ $0.58');
     await userEvent.click(within(dialog).getByRole('button', { name: 'Discard draft' }));
-    await waitFor(() => expect(requestsTo(seen, 'DELETE', `/api/cast/drafts/${D}`).map((r) => r.search)).toEqual(['?images=11']));
+    await waitFor(() => expect(requestsTo(seen, 'DELETE', `/api/cast/drafts/${D}`).map((r) => r.search)).toEqual([`?images=11&done=9&updatedAt=${encodeURIComponent(CAST_AT)}`]));
     await waitFor(() => expect(screen.queryByRole('link', { name: 'Continue Bea (draft)' })).not.toBeInTheDocument());
     expect(screen.queryByText(textWith('In progress'))).not.toBeInTheDocument();
   });

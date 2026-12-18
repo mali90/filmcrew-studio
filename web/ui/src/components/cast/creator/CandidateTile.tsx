@@ -114,7 +114,11 @@ export function CandidateTile({ tile, radio, terms, onCheck, checking }: Candida
         <span className="min-w-0 truncate">{tile.name}{tile.style && ` · ${tile.style}`}</span>
         {tile.cost && <span id={costId} className="shrink-0">{tile.cost}</span>}
       </p>
-      {tile.retry && terms && <DraftOrder terms={terms} body={tile.retry} label="Try again" variant="secondary" size="sm" />}
+      {tile.retry && terms && (
+        <DraftOrder terms={terms} body={tile.retry} label={<>Try again<span className="sr-only"> with current settings</span></>} variant="secondary" size="sm">
+          <p className="text-caption text-ink-muted">Uses the current brief, style and model.</p>
+        </DraftOrder>
+      )}
     </div>
   );
 }

@@ -9,6 +9,7 @@ import { useQuery, useQueryClient } from '@tanstack/react-query';
 import { ArrowLeft, UserX } from 'lucide-react';
 import type { CastDraft } from '../../../shared/api-types';
 import { api, ApiClientError } from '../api/client';
+import { draftQuery } from '../api/draft-query';
 import { useDraftEvents } from '../api/useDraftEvents';
 import { CharacterRail, ForwardButton, RailFooter, UNNAMED, type ForwardAction } from '../components/cast/creator/CharacterRail';
 import { TEXT_LINK } from '../components/cast/creator/common';
@@ -102,7 +103,7 @@ function NewCreator({ first }: { first: FirstBatch }) {
  *  once that draft has answered: it may have been discarded elsewhere. */
 function LastDraftLink() {
   const [id] = useState(readLastDraft);
-  const q = useQuery({ queryKey: ['cast-draft', id], queryFn: () => api.castDraft(id!), enabled: !!id, retry: retryUnanswered });
+  const q = useQuery({ ...draftQuery(id ?? ''), enabled: !!id, retry: retryUnanswered });
   if (!id || !q.isSuccess || !isUnfinished(q.data.draft)) return null;
   return <Link to={`/cast/drafts/${id}`} className={TEXT_LINK}>Pick up your last draft</Link>;
 }
@@ -111,7 +112,7 @@ function LastDraftLink() {
 interface Opened { first: FirstBatch; landing: { notice: CastOrderNotice | null; profile?: ProfileProblem | null } | null }
 
 function DraftCreator({ id, ...rest }: { id: string } & Opened) {
-  const q = useQuery({ queryKey: ['cast-draft', id], queryFn: () => api.castDraft(id), retry: retryUnanswered });
+  const q = useQuery({ ...draftQuery(id), retry: retryUnanswered });
   useDraftEvents(id);
   const gone = q.error instanceof ApiClientError && (q.error.status === 404 || q.error.status === 400);
 
@@ -203,7 +204,7 @@ function OpenDraft({ draft, first, landing }: { draft: CastDraft } & Opened) {
       <DiscardDraftDialog
         open={discarding}
         onClose={closeDiscard}
-        draft={{ id: draft.id, name: draft.brief.name, images: draft.images.length, done: draft.images.filter((i) => i.status === 'done').length, totals: draft.totals, pending }}
+        draft={{ id: draft.id, updatedAt: draft.updatedAt, name: draft.brief.name, images: draft.images.length, done: draft.images.filter((i) => i.status === 'done').length, totals: draft.totals, pending }}
         onDiscarded={() => navigate('/cast')}
       />
     </>
@@ -250,7 +251,7 @@ function CreatorFrame({ step, go: goTo, keptAs, onDiscard, beside, ...stepProps 
   const stuck = draft && stuckReport(draft, step);
   const Body = STEP_BODY[step];
   return (
-    <div>
+    <div className="cast-creator">
       <Button variant="ghost" icon={<ArrowLeft size={14} aria-hidden />} onClick={() => navigate('/cast')}>Cast</Button>
       <div className="mb-4 mt-2 flex flex-wrap items-baseline justify-between gap-x-4 gap-y-1">
         <h1 className="min-w-0 truncate text-display text-ink">{brief.name.trim() || UNNAMED}</h1>

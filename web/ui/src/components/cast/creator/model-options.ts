@@ -1,8 +1,8 @@
 // The image models as the picker offers them, worked out from GET /api/cast/image-models: what each one
 // costs where, why one cannot be picked, and which one steps in when the chosen one cannot run here.
 // Every price and the Recommended flag are the server's; only the "Lowest price" claim is computed.
-import type { CastImageModelsResponse } from '../../../../../shared/api-types';
-import { imageModelLabel } from '../../../../../shared/image-models';
+import type { CastDraft, CastImageModelsResponse } from '../../../../../shared/api-types';
+import { IMAGE_PROVIDERS, IMAGE_PROVIDER_LABELS, imageModelLabel } from '../../../../../shared/image-models';
 import { usdFine } from '../../../lib/format';
 
 /** One model on one provider. */
@@ -22,8 +22,8 @@ export interface ModelOption {
 
 const noKey = (providerLabel: string) => `No ${providerLabel} key — add one in Settings.`;
 
-/** Every model the server lists — the person's own endpoint too, when their settings name one. */
-export function modelOptions({ models, custom }: CastImageModelsResponse): ModelOption[] {
+/** Only the active choice uses the draft's saved endpoint. New picks use the current settings. */
+export function modelOptions({ models, custom, keys }: CastImageModelsResponse, active?: Pick<CastDraft, 'model' | 'custom'> | null): ModelOption[] {
   const listed = models.map(({ id, model, provider, label, providerLabel, prices, recommended, billedCost, available }) => (
     { id, model, provider, label, providerLabel, prices, recommended, billedCost, available, reason: available ? null : noKey(providerLabel) }));
   const own = (custom?.models ?? []).map((m) => ({
@@ -32,7 +32,18 @@ export function modelOptions({ models, custom }: CastImageModelsResponse): Model
     available: custom!.ready && m.available,
     reason: !custom!.ready ? custom!.error ?? 'Its settings are incomplete.' : m.available ? null : noKey(m.providerLabel),
   }));
-  return [...listed, ...own];
+  if (!active?.custom) return [...listed, ...own];
+  const saved = active.custom;
+  const provider = IMAGE_PROVIDERS.find((p) => p === saved.provider && active.model === `custom@${p}`);
+  if (!provider) return [...listed, ...own];
+  const providerLabel = IMAGE_PROVIDER_LABELS[provider];
+  const held: ModelOption = {
+    id: active.model, model: 'custom', provider, label: 'Custom model', providerLabel, prices: null,
+    recommended: false, billedCost: false, available: keys[provider], reason: keys[provider] ? null : noKey(providerLabel),
+  };
+  try { held.label = imageModelLabel(active.model, saved); }
+  catch { held.available = false; held.reason = 'The saved custom model is incomplete.'; }
+  return [...listed, ...own.filter((m) => m.id !== held.id), held];
 }
 
 /**
@@ -54,8 +65,7 @@ export function lowestPriceId(options: ModelOption[]): string | null {
  * same model at the other provider first, else the server's default, else whatever can run. Null when the
  * wanted one runs, or nothing does. (Somebody's own endpoint is one provider's: it is never tried at the other.)
  */
-export function replacementFor(response: CastImageModelsResponse, wantedId: string): { to: ModelOption; said: string } | null {
-  const options = modelOptions(response);
+export function replacementFor(response: CastImageModelsResponse, wantedId: string, options = modelOptions(response)): { to: ModelOption; said: string } | null {
   const wanted = options.find((o) => o.id === wantedId);
   if (wanted?.available) return null;
   const usable = options.filter((o) => o.available);

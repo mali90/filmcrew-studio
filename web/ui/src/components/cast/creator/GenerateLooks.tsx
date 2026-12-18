@@ -2,7 +2,7 @@
 // the total they come to, and the one button that orders it. The same on both steps that offer it and on
 // both sides of the first click — on /cast/new that click also creates the draft (first-batch.ts), on a
 // draft the price is the server's quote for what the draft already holds.
-import { useState, type ReactNode } from 'react';
+import { useEffect, useState, type ReactNode } from 'react';
 import { Link } from 'react-router-dom';
 import { useQuery, type UseQueryResult } from '@tanstack/react-query';
 import type { CastDraft, CastImageModelsResponse } from '../../../../../shared/api-types';
@@ -31,10 +31,11 @@ export const isBlank = (brief: CreatorBrief) => !brief.description.trim() && !br
 /** The model the next batch runs on, and why it could not run right now. */
 function modelInUse(models: CastImageModelsResponse, brief: CreatorBrief, draft: CastDraft | null) {
   const model = brief.model ?? models.default;
-  const option = modelOptions(models).find((o) => o.id === model);
+  const options = modelOptions(models, draft?.model === model ? draft : null);
+  const option = options.find((o) => o.id === model);
   const names = draftModelNames(model, draft, models.custom);
   const maker: OrderMaker = { modelLabel: names.model, providerLabel: names.provider ?? 'its provider', reportsBilled: option?.billedCost };
-  return { model, option, maker, blocked: option?.available ? null : option?.reason ?? 'Pick an image model in Options.' };
+  return { model, options, option, maker, blocked: option?.available ? null : option?.reason ?? 'Pick an image model in Options.' };
 }
 
 /** What any order on this draft is priced against; null while the models are not read. */
@@ -43,7 +44,8 @@ export function draftTerms(draft: CastDraft, brief: CreatorBrief, autosave: Draf
   const { maker, blocked } = modelInUse(models, brief, draft);
   // what is kept back is not in the quote either, so a price would never come
   const held = !autosave.held ? null : brief.description.trim() ? FIX_NAME : DESCRIBE_FIRST;
-  return { ...maker, blocked: held ?? blocked, draftId: draft.id, saved: autosave.saved, updatedAt: autosave.updatedAt, batches: draft.batches };
+  const editLabel = draft.custom?.edit ? `Custom model (${draft.custom.edit})` : undefined;
+  return { ...maker, editLabel, blocked: held ?? blocked, draftId: draft.id, saved: autosave.saved && draft.updatedAt === autosave.updatedAt, updatedAt: draft.updatedAt, batches: draft.batches };
 }
 
 /** Why no button here has a price: the list of image models did not come. Nothing while it is on its way. */
@@ -67,14 +69,28 @@ export function GenerateLooks({ label, onPlaced, className, footer, ...props }: 
   footer?: ReactNode;
 }) {
   const { draft, brief, onBrief, first, autosave, nameIssue } = props;
-  const modelsQ = useQuery({ queryKey: ['cast-image-models'], queryFn: api.castImageModels });
+  const modelsQ = useQuery({ queryKey: ['cast-image-models'], queryFn: api.castImageModels, refetchOnMount: !draft });
   const [count, setCount] = useState(readLooksCount);
   const models = modelsQ.data;
+  const inUse = models && modelInUse(models, brief, draft);
+  // A cached catalog (or an earlier read still in flight) may predate a key
+  // added in another tab. Verify a missing provider before changing a saved
+  // model. Wait for a successful response even if cached data remains visible.
+  const check = draft && draft.model === brief.model && inUse?.blocked ? draft.model : undefined;
+  const { refetch } = modelsQ;
+  const [checked, setChecked] = useState<string>();
+  useEffect(() => {
+    if (!check) { setChecked(undefined); return; }
+    let here = true;
+    void refetch().then(() => { if (here) setChecked(check); });
+    return () => { here = false; };
+  }, [check, refetch]);
+  const canReplace = (!draft || checked === brief.model) && modelsQ.isSuccess && modelsQ.fetchStatus === 'idle';
 
   let bar: ReactNode;
   if (draft && draft.status !== 'open') {
     bar = <p className="text-caption text-ink-muted">{CLOSED}</p>;
-  } else if (!models) {
+  } else if (!models || !inUse) {
     bar = (
       <>
         <PaidButton variant="primary" size="lg" costUsd={null} onPaidClick={() => {}}>{label(count)}</PaidButton>
@@ -84,6 +100,7 @@ export function GenerateLooks({ label, onPlaced, className, footer, ...props }: 
   } else if (!models.keys.fal && !models.keys.segmind) {
     return (
       <div className="max-w-[640px] rounded-r2 bg-surface-2 px-3 py-2.5 text-dense text-ink-secondary">
+        <ModelsUnread query={modelsQ} />
         <p>Generating needs a fal.ai or Segmind key. Add one in Settings → Keys — your description is kept. Or create a blank character and add images yourself.</p>
         <p className="mt-2 flex flex-wrap gap-x-4 gap-y-1">
           <Link to="/settings" className={TEXT_LINK}>Open Settings</Link>
@@ -92,12 +109,17 @@ export function GenerateLooks({ label, onPlaced, className, footer, ...props }: 
       </div>
     );
   } else {
-    const { model, option, maker, blocked: unavailable } = modelInUse(models, brief, draft);
+    const { model, options, option, maker, blocked: unavailable } = inUse;
     // On a draft the server asks for the description itself; before one, either field will do (first-batch.ts).
     const undescribed = draft ? !brief.description.trim() : isBlank(brief);
     const blocked = undescribed ? DESCRIBE_FIRST : nameIssue(brief.name) ? FIX_NAME : null;
     const perUsd = option?.prices?.square ?? null; // a look is square
     const shown = { usd: perUsd == null ? null : perUsd * count, unknown: perUsd == null };
+    // The id of a custom model stays the same when Settings points it at another endpoint. Only the
+    // settings behind the selected model are part of the question, not the rest of the catalog.
+    const own = option?.model === 'custom' ? models.custom : null;
+    const custom = own && { family: own.family, t2i: own.t2i, edit: own.edit };
+    const firstOrder = { brief, model, custom, count, shown };
     bar = (
       <>
         {draft && autosave ? (
@@ -108,11 +130,11 @@ export function GenerateLooks({ label, onPlaced, className, footer, ...props }: 
             {...maker}
             label={label(count)}
             blocked={blocked ?? unavailable}
-            identity={JSON.stringify([brief, model, count, shown])}
+            identity={JSON.stringify(firstOrder)}
             costUsd={shown.usd}
             costUnknown={shown.unknown}
             ordering={first.ordering}
-            onPaidClick={() => void first.order({ brief, model, count, shown })}
+            onPaidClick={() => void first.order(firstOrder)}
             items={[{ shape: 'square', count, perUsd }]}
           >
             <OrderNotice notice={first.error ? { kind: 'rejected', message: first.error } : null} />
@@ -122,6 +144,8 @@ export function GenerateLooks({ label, onPlaced, className, footer, ...props }: 
         <fieldset disabled={first.ordering} className="min-w-0">
           <CreatorOptions
             models={models}
+            options={options}
+            canReplace={canReplace}
             model={model}
             onModel={(id) => onBrief({ ...brief, model: id })}
             count={count}
@@ -131,7 +155,7 @@ export function GenerateLooks({ label, onPlaced, className, footer, ...props }: 
       </>
     );
   }
-  return <div className={className}>{bar}{footer}</div>;
+  return <div className={className}>{bar}{models && <ModelsUnread query={modelsQ} />}{footer}</div>;
 }
 
 /** On a draft: priced by the server's quote, and only for what the draft already holds. */

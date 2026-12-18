@@ -6,6 +6,7 @@
 import { useEffect, useRef, useState } from 'react';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import clsx from 'clsx';
+import { refreshImageModels } from '../../api/refreshImageModels';
 import { api, ApiClientError } from '../../api/client';
 import { Button } from '../ui/Button';
 import { KeyField, type KeyCheck } from '../ui/KeyField';
@@ -124,7 +125,8 @@ export function KeysCard() {
 
   const save = useMutation({
     mutationFn: (updates: Record<string, string>) => api.envWrite(updates),
-    onSuccess: () => {
+    onSuccess: async (_, updates) => {
+      if (updates.FAL_KEY || updates.SEGMIND_API_KEY) await refreshImageModels(qc);
       toast({ kind: 'success', text: 'Keys saved. Children read .env fresh — no restart needed.' });
       setFalKey('');
       setSegmindKey('');

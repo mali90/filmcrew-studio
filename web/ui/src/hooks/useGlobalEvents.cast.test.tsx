@@ -18,7 +18,7 @@ import { describe, expect, it, onTestFinished, vi } from 'vitest';
 import { MemoryRouter, useLocation } from 'react-router-dom';
 import type { CastDraftEvent, GlobalEvent } from '../../../shared/api-types';
 import App from '../App';
-import { recordRequests, requestsTo } from '../test/cast';
+import { gate, recordRequests, requestsTo } from '../test/cast';
 import { MockEventSource } from '../test/mock-event-source';
 import { CAST_DRAFT_ID as D, makeCastDraftRow, makeCastProfile } from '../test/fixtures';
 import { http, HttpResponse, server } from '../test/msw';
@@ -71,6 +71,64 @@ describe('useGlobalEvents — cast creator drafts and jobs', () => {
     emit({ type: 'cast-status', draftId: D, status: 'committed', active: 0, updatedAt: '2026-12-12T10:05:00.000Z' });
     await waitFor(() => expect(screen.queryByRole('link', { name: 'Continue Bea (draft)' })).not.toBeInTheDocument());
     await waitFor(() => expect(document.querySelector('a[href="/cast/bea"]')).toBeInTheDocument());
+  });
+
+  it('a reconnect snapshot catches up on a missed save and a missed deletion, once per cache', async () => {
+    let away = false;
+    server.use(
+      http.get('/api/cast/drafts', () => HttpResponse.json({
+        drafts: away ? [] : [makeCastDraftRow(), makeCastDraftRow({ id: D.slice(0, -4) + 'ac03', name: 'Ivy' })],
+      })),
+      http.get('/api/cast/characters', () => HttpResponse.json({
+        characters: away ? [{ slug: 'bea', name: 'Bea', description: '', refs: [], voice: null }] : [], unassigned: { references: [], voices: [] },
+      })),
+    );
+    const { emit, invalidated } = await openApp('/cast');
+    const snapshot = { type: 'snapshot' as const, queue: { active: [], queued: [] } };
+    emit(snapshot);
+    await screen.findByRole('link', { name: 'Continue Bea (draft)' });
+    await screen.findByRole('link', { name: 'Continue Ivy (draft)' });
+    const before = invalidated().length;
+    const seen = recordRequests();
+    away = true;
+    emit(snapshot); // no replay of the two cast-status events while disconnected
+    await waitFor(() => expect(document.querySelector('a[href="/cast/bea"]')).toBeInTheDocument());
+    await waitFor(() => expect(screen.queryByRole('link', { name: /Continue .* \(draft\)/ })).not.toBeInTheDocument());
+    for (const key of ['cast-drafts', 'cast-characters']) {
+      expect(invalidated().slice(before).filter((k) => k === JSON.stringify([key]))).toHaveLength(1);
+    }
+    expect(requestsTo(seen, 'GET', '/api/cast/drafts')).toHaveLength(1);
+    expect(requestsTo(seen, 'GET', '/api/cast/characters')).toHaveLength(1);
+    expect(MockEventSource.openCount('/api/events')).toBe(1);
+  });
+
+  it.each(['snapshot', 'cast-status'])('a %s during the first Cast reads replaces both out-of-date responses', async (kind) => {
+    const first = gate();
+    let lists = 0;
+    let rosters = 0;
+    server.use(
+      http.get('/api/cast/drafts', async () => {
+        const drafts = ++lists === 1 ? [makeCastDraftRow()] : [];
+        if (lists === 1) await first.opened;
+        return HttpResponse.json({ drafts });
+      }),
+      http.get('/api/cast/characters', async () => {
+        const characters = ++rosters === 1 ? [] : [{ slug: 'bea', name: 'Bea', description: '', refs: [], voice: null }];
+        if (rosters === 1) await first.opened;
+        return HttpResponse.json({ characters, unassigned: { references: [], voices: [] } });
+      }),
+    );
+    const { emit } = await openApp('/cast');
+    try {
+      await waitFor(() => expect([lists, rosters]).toEqual([1, 1]));
+      emit(kind === 'snapshot'
+        ? { type: 'snapshot', queue: { active: [], queued: [] } }
+        : { type: 'cast-status', draftId: D, status: 'committed', active: 0, updatedAt: '2026-12-12T10:05:00.000Z' });
+    } finally { first.open(); }
+    await waitFor(() => expect([lists, rosters]).toEqual([2, 2]));
+    await waitFor(() => expect(document.querySelector('a[href="/cast/bea"]')).toBeInTheDocument());
+    expect(screen.queryByRole('link', { name: 'Continue Bea (draft)' })).not.toBeInTheDocument();
+    expect([lists, rosters], 'each query was superseded once').toEqual([2, 2]);
   });
 
   for (const [kind, said] of [

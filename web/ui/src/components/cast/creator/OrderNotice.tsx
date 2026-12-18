@@ -3,6 +3,7 @@
 import type { CastBatchBody } from '../../../../../shared/api-types';
 import { plural } from '../../../lib/cast-tiles';
 import { PaidButton } from '../../run/review/PaidButton';
+import { inputCostNote } from './CostFormula';
 import type { CastOrderNotice } from './useCastOrder';
 
 /** What a repeat of an order buys, in words: the button beside it may be for another one by now. */
@@ -26,12 +27,15 @@ export function OrderNotice({ notice, onRetry, retrying = false }: {
   return (
     <div role="alert" className={kind === 'rejected' ? 'text-status-failed' : 'text-status-warn'}>
       <p className="max-w-[640px] text-caption">
-        {kind === 'rejected' && "Couldn't start generating — "}{message}{hint && ` — ${hint}`}
+        {kind === 'rejected' && "Couldn't start generating — "}{message}{hint && (kind === 'unconfirmed' ? ` ${hint}` : ` — ${hint}`)}
       </p>
       {click && onRetry && (
-        <PaidButton size="sm" className="mt-2" identity={click.token} costUsd={click.shown.usd} costUnknown={click.shown.unknown} loading={retrying} onPaidClick={onRetry}>
-          {retryWords(click.body)}
-        </PaidButton>
+        <>
+          <PaidButton size="sm" className="mt-2" identity={click.token} costUsd={click.shown.usd} costUnknown={click.shown.unknown} loading={retrying} onPaidClick={onRetry}>
+            {retryWords(click.body)}
+          </PaidButton>
+          {!click.shown.unknown && <p className="mt-1.5 text-caption text-ink-muted">{inputCostNote(click.body.kind)}</p>}
+        </>
       )}
     </div>
   );

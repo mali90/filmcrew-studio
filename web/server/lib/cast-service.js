@@ -357,7 +357,7 @@ export function validateBatchBody(body, { order = false } = {}) {
       throw bad(`${what} takes no ${k} — a batch always runs on the draft's own model, so the price shown is the price paid`, 'change the draft\'s model first (PATCH /api/cast/drafts/:id {"model": …}) — nothing was written or sent');
     }
   }
-  for (const k of ['clientToken', 'quote']) {
+  for (const k of ['clientToken', 'quote', 'expectUpdatedAt']) {
     if (!order && Object.hasOwn(body, k)) {
       throw bad(`an estimate takes no ${k} — a quote is not an order`, `send the same body without it to POST …/estimate, or with it to POST …/batches`);
     }
@@ -374,7 +374,7 @@ export function validateBatchBody(body, { order = false } = {}) {
     views: { heroId: 'string!', views: 'array!' },
     retrieve: { imageIds: 'array' },
   };
-  checkFields(body, { kind: 'string!', ...shapes[kind], ...(order ? { clientToken: 'string!', quote: 'string!' } : {}) }, `${what} (${kind})`);
+  checkFields(body, { kind: 'string!', ...shapes[kind], ...(order ? { clientToken: 'string!', quote: 'string!', expectUpdatedAt: 'string' } : {}) }, `${what} (${kind})`);
   if (order && !CLIENT_TOKEN_RE.test(body.clientToken)) {
     throw bad('clientToken must be 8–64 letters, digits, "-" or "_"', 'one fresh token per click: the same token again is the same order, never a second one');
   }
@@ -1664,11 +1664,17 @@ export function createCastService({
     enqueueBatch(id, body) {
       const dir = dirOf(id);
       validateBatchBody(body, { order: true });
-      const { clientToken, quote, ...order } = body;
+      const { clientToken, quote, expectUpdatedAt, ...order } = body;
       return orderSection(id, dir, async (draft) => {
         // One token, one order — however often it is sent, and however long after.
         const dup = (draft.batches ?? []).find((b) => b?.clientToken === clientToken);
         if (dup) return { duplicate: true, batch: dup, estUsd: dup.estUsd ?? null };
+        // A rename can leave the quote identical. Check the revision the person confirmed
+        // under the same lock as the order, but only after honoring a replay of a lost answer.
+        if (expectUpdatedAt !== undefined && expectUpdatedAt !== draft.updatedAt) {
+          throw conflict('the draft changed after this order was priced. Nothing was sent and nothing was written.',
+            'read the draft again and check the new estimate');
+        }
         return placeOrder(dir, draft, order, { clientToken, quote });
       });
     },
@@ -1846,15 +1852,38 @@ export function createCastService({
       return { draft: await viewOf(draftDir, draft) };
     },
 
-    /** Change the brief, the art style or the model of an OPEN draft. Free. */
+    /**
+     * Change the brief, the art style or the model of an OPEN draft. Free. For every field it edits
+     * the page names the value it started from (expect) and, if an answer was lost, the one it may
+     * already have written (pending). Check them together under the writer lock, before writing any
+     * of the fields. Older callers that omit expect can still make an unconditional edit.
+     */
     async patch(id, body) {
       dirOf(id);
-      checkFields(body, { brief: 'object', style: 'string|null', model: 'string' }, 'a draft edit');
-      if (body.brief !== undefined) checkFields(body.brief, { name: 'string', description: 'string', look: 'string' }, 'brief');
+      const fields = { brief: 'object', style: 'string|null', model: 'string' };
+      const text = { name: 'string', description: 'string', look: 'string' };
+      checkFields(body, { ...fields, expect: 'object', pending: 'object' }, 'a draft edit');
+      if (body.brief !== undefined) checkFields(body.brief, text, 'brief');
       const brief = body.brief ?? {};
       if (!Object.keys(brief).length && body.style === undefined && body.model === undefined) {
         throw bad('nothing to change', 'send brief {name, description, look}, style or model');
       }
+      if (body.pending && !body.expect) throw bad('pending needs the values this edit started from (expect)');
+      const flatten = ({ brief, style, model }) => ({ ...brief, style, model });
+      const changes = flatten(body);
+      const guard = (key) => {
+        if (!body[key]) return {};
+        const part = checkFields(body[key], fields, key);
+        if (part.brief !== undefined) checkFields(part.brief, text, `${key}.brief`);
+        const values = flatten(part);
+        for (const field of [...Object.keys(text), 'style', 'model']) {
+          if (values[field] !== undefined && changes[field] === undefined) throw bad(`${key}: this edit does not change ${field}`);
+          if (key === 'expect' && values[field] === undefined && changes[field] !== undefined) throw bad(`expect: give the previous ${field}`);
+        }
+        return values;
+      };
+      const expect = guard('expect');
+      const pending = guard('pending');
       // Everything that needs no draft is checked before the mutex and the lock.
       const name = brief.name === undefined ? undefined : brief.name.trim();
       if (name && !SAFE_NAME.test(name)) throw bad('that name cannot be a character name', 'letters/numbers/spaces, up to 64 characters — e.g. "keeper"');
@@ -1868,10 +1897,24 @@ export function createCastService({
         throw bad(`the look is ${look.length} characters — the limit is ${LIMITS.look}`, 'keep it to what a camera would see');
       }
       if (typeof body.style === 'string') as400(() => styleById(body.style), `one of: ${STYLE_PRESETS.map((s) => s.id).join(', ')}`);
-      const model = body.model === undefined ? null : chooseModel(body.model);
+      const modelId = body.model === undefined ? null : as400(() => normalizeImageModel(body.model)).id;
 
       return mutate(id, async (draft) => {
         assertOpen(draft, 'edited');
+        if (body.expect) {
+          const stored = { ...draft.brief, model: draft.model };
+          // The server trims words before saving them. A replay of those words is already done,
+          // even if the original PATCH ended with an extra space.
+          const value = (v) => typeof v === 'string' ? v.trim() : v;
+          const changed = Object.keys(changes).filter((f) => changes[f] !== undefined && value(changes[f]) !== stored[f]);
+          for (const field of changed) {
+            if (stored[field] !== value(expect[field]) && stored[field] !== value(pending[field])) {
+              throw conflict(`the ${field} changed since this page showed it — nothing was written`,
+                'read the current draft and check the change before editing it again');
+            }
+          }
+          if (!changed.length) return; // no new revision or quotes for a save that had landed
+        }
         // A profile draft in flight was written from the name, description and style as they were: an
         // edit now would have that paid answer land on a character it no longer describes (and, over
         // the person's own edit, set that edit aside for it). The model is no input of it.
@@ -1893,7 +1936,10 @@ export function createCastService({
           if (body.style === null && draft.kind === 'scratch') throw bad('a character drawn from words needs an art style', `one of: ${STYLE_PRESETS.map((s) => s.id).join(', ')}`);
           next.brief.style = body.style;
         }
-        if (model) {
+        // In particular, a replay of a custom pick must keep the snapshot it already saved. The
+        // endpoint in Settings may have changed or gone since, even as another field still needs saving.
+        if (modelId && (!body.expect || modelId !== draft.model)) {
+          const model = chooseModel(modelId);
           next.model = model.model;
           next.custom = model.custom;
         }
@@ -1961,7 +2007,7 @@ export function createCastService({
     },
 
     /**
-     * POST …/profile {clientToken} — draft the profile with the person's LLM (202): one LLM call, no
+     * POST …/profile {clientToken, expect?} — draft the profile with the person's LLM (202): one LLM call, no
      * image spend. The same clientToken again is the same request (200 {duplicate:true}): never a
      * second LLM call, however long after.
      * Every refusal that would make the answer unusable runs first, in ONE section (mutex + lock), so
@@ -1972,7 +2018,13 @@ export function createCastService({
      */
     enqueueProfile(id, body) {
       const dir = dirOf(id);
-      checkFields(body ?? {}, { clientToken: 'string!' }, 'a profile draft');
+      checkFields(body ?? {}, { clientToken: 'string!', expect: 'object' }, 'a profile draft');
+      if (body.expect) {
+        checkFields(body.expect, { updatedAt: 'string!', textRev: 'string|null!' }, 'the reviewed brief and profile');
+        if (!body.expect.updatedAt || (body.expect.textRev !== null && !/^[0-9a-f]{64}$/.test(body.expect.textRev))) {
+          throw bad('send the reviewed updatedAt and profile textRev (null for the template)', 'nothing was queued');
+        }
+      }
       const token = body.clientToken;
       if (!CLIENT_TOKEN_RE.test(token)) {
         throw bad('clientToken must be 8–64 letters, digits, "-" or "_"', 'one fresh token per click: the same token again is the same profile draft, never a second LLM call');
@@ -2000,6 +2052,11 @@ export function createCastService({
               'rename the character first, then draft the profile');
           }
           await profileFolder(dir); // the child writes into it: never through a link out of the draft
+          // Check after clientToken replay, while holding the same writer lock as the job.
+          // A local edit to the profile file can leave the draft revision unchanged.
+          if (body.expect && (draft.updatedAt !== body.expect.updatedAt || textRev(await shownProfile(dir, draft)) !== body.expect.textRev)) {
+            throw conflict(`the brief or profile changed since you reviewed it — ${notCalled}`, 'read both again before drafting a new profile');
+          }
           const n = (Number(draft.seq?.profile) || 0) + 1;
           const jobId = `cast:${draft.id}/p${n}`;
           const next = {
@@ -2450,9 +2507,9 @@ export function createCastService({
      * is renamed to a tombstone INSIDE the lock and only then removed: a removal that fails half way
      * never leaves something that reads as a draft with missing images.
      * @param {string} id
-     * @param {{images:unknown}} o  the ?images=<n> query value, as received
+     * @param {{images:unknown, done:unknown, updatedAt:unknown}} o Counts and revision the person confirmed
      */
-    remove(id, { images } = {}) {
+    remove(id, { images, done, updatedAt } = {}) {
       const dir = dirOf(id);
       if (typeof images !== 'string' || !/^\d{1,4}$/.test(images)) {
         throw bad('say how many images you are deleting: ?images=<n>', 'the count the draft shows — a stale page must not delete images it never listed');
@@ -2469,6 +2526,22 @@ export function createCastService({
           assertIdle(draft, 'delete it');
           const count = (draft.images ?? []).length;
           if (count !== n) throw conflict(`this draft has ${count} image${count === 1 ? '' : 's'}, not ${n} — nothing was deleted`, 'reload it, check what will go, and confirm again');
+          // Retrieval fills an existing slot. Its paid picture was not in an earlier confirmation,
+          // even when the number of slots has not changed.
+          if (typeof done !== 'string' || !/^\d{1,4}$/.test(done)) {
+            throw bad('confirm the finished pictures too, with ?images=<n>&done=<m>', 'check the draft again before deleting it');
+          }
+          const finished = draft.images.filter((x) => x.status === 'done').length;
+          if (finished !== Number(done)) {
+            throw conflict(`this draft now has ${finished} finished picture${finished === 1 ? '' : 's'} — nothing was deleted`, 'check what will go and confirm again');
+          }
+          // Another tab can edit a profile or finish a paid redraft without ever adding an image.
+          if (typeof updatedAt !== 'string' || !updatedAt) {
+            throw bad('confirm the draft revision with updatedAt', 'check the draft again before deleting it');
+          }
+          if (draft.updatedAt !== updatedAt) {
+            throw conflict('this draft changed since you reviewed it — nothing was deleted', 'check the draft and confirm again');
+          }
           await fs.promises.rename(dir, tomb);
         });
         forgetFacts(id);

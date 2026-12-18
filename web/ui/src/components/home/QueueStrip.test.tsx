@@ -49,6 +49,44 @@ describe('QueueStrip — what a job is called', () => {
     expect(seen).toEqual([]);
   });
 
+  it('identifies two uncached drafts and two batches of one named draft before cancelling', async () => {
+    const seen = recordRequests();
+    server.use(http.post('/api/queue/:id/cancel', () => HttpResponse.json({ cancelled: 'queued' })));
+    const jobs = [
+      [D, 'b001', 'Bea'], [D, 'b002', 'Bea'],
+      ['20261212-120000-0001', 'b001', 'draft'], ['20261212-120000-0002', 'b001', 'draft'],
+    ] as const;
+    strip({ queued: jobs.map(([id, batch], i) => ({ ...job(`cast:${id}/${batch}`, 'cast', 'cast-looks'), id: `j${i + 1}` })) },
+      [[['cast-draft', D], { draft: makeCastDraft() }]]);
+    const rows = screen.getAllByRole('listitem');
+    const actions = jobs.map(([id, batch, name], i) => {
+      const row = within(rows[i]!);
+      const short = `${id.slice(-4)}/${batch}`;
+      expect(row.getByText(short)).toBeVisible();
+      expect(row.getByRole('link', { name })).toHaveAccessibleDescription(short);
+      const cancel = row.getByRole('button', { name: /^Cancel queued/ });
+      expect(cancel).toHaveAccessibleDescription(`${name} ${short}`);
+      return cancel;
+    });
+    expect(seen).toEqual([]);
+    await userEvent.click(actions[1]!);
+    await waitFor(() => expect(seen.map((r) => decodeURIComponent(r.path))).toEqual([`/api/queue/cast:${D}/b002/cancel`]));
+  });
+
+  it('disambiguates drafts sharing the same short id and batch number', () => {
+    const other = '20261212-110000-abcd';
+    strip({ active: [LOOKS], queued: [{ ...job(`cast:${other}/b001`, 'cast', 'cast-looks'), id: 'j2' }] });
+    const [first, second] = screen.getAllByRole('link', { name: 'draft' });
+    expect(first).toHaveAccessibleDescription(`${D}/b001`);
+    expect(second).toHaveAccessibleDescription(`${other}/b001`);
+  });
+
+  it('also distinguishes the profile job next to a batch', () => {
+    strip({ active: [LOOKS, { ...job(`cast:${D}/p1`, 'plan', 'cast-profile'), id: 'j2' }] });
+    expect(screen.getByText('abcd/b001')).toBeVisible();
+    expect(screen.getByText('abcd/p1')).toBeVisible();
+  });
+
   it('a run goes by its id, to its run page', () => {
     strip({ active: [job('web-20260704100000-ab12', 'spend', 'render')] });
     expect(screen.getByRole('link', { name: 'web-20260704100000-ab12' })).toHaveAttribute('href', '/runs/web-20260704100000-ab12');
@@ -57,11 +95,11 @@ describe('QueueStrip — what a job is called', () => {
 
 describe('QueueStrip — cancel', () => {
   // Only a run id belongs in the run route: it answers anything else with a 404, and the job goes on.
-  // Two mints of one character have one run id, and queue numbers start over with the server: a mint takes both.
+  // Queue numbers start over with the server. Send the unique mint id as well.
   for (const [what, how, item, path, body] of [
     ['a run', 'its run', job('web-queued-1', 'spend', 'render'), '/api/runs/web-queued-1/cancel', undefined],
     ['a cast job', 'the queue, by its run id', LOOKS, `/api/queue/cast:${D}/b001/cancel`, undefined],
-    ['a voice mint', 'the queue, by its number and its run id', { ...job('voice-keeper', 'spend', 'mint-voice'), id: 'j7' }, '/api/queue/j7/cancel', { runId: 'voice-keeper' }],
+    ['a voice mint', 'the queue, by its number and its run id', { ...job('voice-keeper:9c51c13e-d8d3-42b0-a66e-27687c6fcd75', 'spend', 'mint-voice'), id: 'j7' }, '/api/queue/j7/cancel', { runId: 'voice-keeper:9c51c13e-d8d3-42b0-a66e-27687c6fcd75' }],
   ] as const) {
     it(`${what} is cancelled through ${how}`, async () => {
       const seen = recordRequests(/^\/api\//);
@@ -70,6 +108,11 @@ describe('QueueStrip — cancel', () => {
         http.post('/api/queue/:id/cancel', () => HttpResponse.json({ cancelled: 'queued' })),
       );
       strip({ queued: [item] });
+      if (item.kind === 'mint-voice') {
+        expect(screen.getByText('voice-keeper')).toBeInTheDocument();
+        expect(screen.getByRole('button', { name: /for voice-keeper$/ })).toBeInTheDocument();
+        expect(document.body.innerHTML).not.toContain('9c51c13e');
+      }
       await userEvent.click(screen.getByRole('button', { name: /^cancel queued/i }));
       await waitFor(() => expect(seen).toHaveLength(1));
       expect(`${seen[0]!.method} ${decodeURIComponent(seen[0]!.path)}`).toBe(`POST ${path}`);

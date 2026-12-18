@@ -128,6 +128,36 @@ test('a paid body is validated strictly — unknown fields, wrong types, a model
 // must send that quote back. Whatever moved in between — the draft's model switched in another tab, a
 // different count or view list, the brief, a price row — the order is a 409 BEFORE the request file,
 // before draft.json, before the queue: nothing is written and nothing reaches a provider.
+test('a confirmed order names its revision even when the quote did not move, and replay still finds the original batch', async () => {
+  const { id } = await S.newDraft({ name: 'Before', model: SUNBURST_FAL });
+  const path = `/api/cast/drafts/${id}`;
+  const body = { kind: 'looks', count: 1 };
+  const price = async () => (await api.post(`${path}/estimate`, body)).json();
+  const first = await price();
+  assert.equal((await api.patch(path, { brief: { name: 'After' } })).statusCode, 200);
+  const next = await price();
+  assert.equal(first.quote, next.quote, 'a rename does not change the work order');
+  assert.notEqual(first.updatedAt, next.updatedAt);
+  const order = { ...body, quote: first.quote, clientToken: token(), expectUpdatedAt: first.updatedAt };
+  await nothingChanges(id, async () => {
+    const stale = await api.post(batches(id), order);
+    assert.equal(stale.statusCode, 409, stale.body);
+    assert.match(stale.json().error, /changed|revision/i);
+    assert.equal((await api.post(batches(id), { ...order, expectUpdatedAt: 42 })).statusCode, 400);
+    assert.equal((await api.post(`${path}/estimate`, { ...body, expectUpdatedAt: first.updatedAt })).statusCode, 400);
+  }, 'a stale or invalid revision');
+  const count = S.imagePosts();
+  const fresh = { ...order, expectUpdatedAt: next.updatedAt };
+  const bought = await api.post(batches(id), fresh);
+  assert.equal(bought.statusCode, 202, bought.body);
+  await S.waitBatch(id, bought.json().batch.id);
+  const replay = await api.post(batches(id), fresh);
+  assert.equal(replay.statusCode, 200, replay.body);
+  assert.equal(replay.json().duplicate, true);
+  assert.equal(replay.json().batch.id, bought.json().batch.id);
+  assert.equal(S.imagePosts() - count, 1);
+});
+
 test('an order is bound to its quote: a model switched in another tab, a changed count, view list, brief or price row → 409, ZERO POSTs, draft.json byte-identical, no request file; the matching quote buys exactly N', async () => {
   const d = await S.newDraft({ name: 'Quoted', model: SUNBURST_FAL });
   await S.seedImages(d.id, 1);
@@ -861,6 +891,18 @@ test('#14 cancel QUEUED → no submit, no charge, and a late child for it buys n
   assert.equal(rowR.estUsd, 0);
   assert.equal(rowR.submits, 0);
   assert.equal((await api.post(`${batches(d.id)}/${A}/retrieve`)).statusCode, 400, 'nothing left to check');
+  // Another tab may still be showing the confirmation from before Check again.
+  const remove = `/api/cast/drafts/${d.id}?images=${va.images.length}`;
+  const done = (v) => v.images.filter((i) => i.status === 'done').length;
+  assert.equal(va.images.length, vr.images.length);
+  assert.ok(done(vr) > done(va));
+  const stale = await api.del(`${remove}&done=${done(va)}`);
+  assert.equal(stale.statusCode, 409, stale.body);
+  assert.equal((await api.del(remove)).statusCode, 400, 'confirm both counts');
+  assert.equal((await api.del(`${remove}&done=bad`)).statusCode, 400);
+  assert.deepEqual((await S.view(d.id)).images, vr.images);
+  assert.equal((await api.del(`${remove}&done=${done(vr)}&updatedAt=${encodeURIComponent(vr.updatedAt)}`)).statusCode, 200);
+
 });
 
 test('#14 an ambiguous submit (fal 5xx) is never re-sent: one POST per image, "may have billed", and "Check again" is a 400 that sends NOTHING and records no batch', async () => {

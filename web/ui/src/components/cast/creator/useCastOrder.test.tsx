@@ -30,6 +30,7 @@
 import { act, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
+import { MemoryRouter } from 'react-router-dom';
 import { describe, expect, it, onTestFinished, vi } from 'vitest';
 import type { CastBatch, CastBatchBody, CastOrderBody } from '../../../../../shared/api-types';
 import { http, HttpResponse, server } from '../../../test/msw';
@@ -38,6 +39,7 @@ import { CHANGED, TOKEN, accepted, armBatches, estimatesIn, gate, orderedBody, o
 import { installStorage } from '../../../test/storage';
 import { pageText } from '../../../test/text';
 import { Button } from '../../ui/Button';
+import { useFirstBatch } from './first-batch';
 import { useCastOrder } from './useCastOrder';
 
 const LOOKS: CastBatchBody = { kind: 'looks', count: 4 };
@@ -45,14 +47,14 @@ const tokenOf = (r: { json: unknown }) => (r.json as CastOrderBody).clientToken;
 const BUSY = 'a cast command is already working on this draft';
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 
-function Harness({ body = LOOKS, enabled = true, updatedAt = CAST_AT, batches }: { body?: CastBatchBody | null; enabled?: boolean; updatedAt?: string; batches?: CastBatch[] }) {
-  const o = useCastOrder({ draftId: D, body, enabled, updatedAt, batches });
+function Harness({ draftId = D, body = LOOKS, enabled = true, updatedAt = CAST_AT, batches }: { draftId?: string; body?: CastBatchBody | null; enabled?: boolean; updatedAt?: string; batches?: CastBatch[] }) {
+  const o = useCastOrder({ draftId, body, enabled, updatedAt, batches });
   return (
     <div>
       <Button costUsd={o.costUsd} costUnknown={o.costUnknown} loading={o.ordering} onClick={() => { void o.order(); }}>Generate 4 looks</Button>
       <button type="button" onClick={() => { void o.order(); void o.order(); }}>two in one tick</button>
       <button type="button" onClick={() => { void o.retry(); }}>Retry</button>
-      {o.notice && <p data-testid="notice" data-kind={o.notice.kind}>{o.notice.message} {o.notice.hint}</p>}
+      {o.notice && <p data-testid="notice" data-kind={o.notice.kind} data-retry={JSON.stringify(o.notice.click)}>{o.notice.message} {o.notice.hint}</p>}
       {o.refusal && <p data-testid="refusal">{o.refusal}</p>}
     </div>
   );
@@ -102,12 +104,55 @@ describe('useCastOrder — before and at the click', () => {
     await waitFor(() => expect(ordersIn(seen)).toHaveLength(1));
     const [order] = ordersIn(seen);
     expect(order!.path).toBe(`/api/cast/drafts/${D}/batches`);
-    expect(order!.json).toEqual({ ...LOOKS, quote: 'b'.repeat(64), clientToken: expect.stringMatching(TOKEN) });
+    expect(order!.json).toEqual({ ...LOOKS, quote: 'b'.repeat(64), expectUpdatedAt: 't2', clientToken: expect.stringMatching(TOKEN) });
     await waitFor(() => {
       const keys = invalidate.mock.calls.map((c) => JSON.stringify(c[0]?.queryKey));
       expect(keys).toContain(JSON.stringify(['cast-draft', D]));
       expect(keys).toContain(JSON.stringify(['cast-drafts']));
     });
+  });
+
+  it('Retry sends the original confirmed revision when the draft has changed under the same quote', async () => {
+    const seen = recordRequests();
+    let revision = '2026-12-18T15:00:00.000Z';
+    armBatches({
+      estimate: (_n, body) => HttpResponse.json(makeCastEstimate(body, { updatedAt: revision })),
+      order: (n, body) => (n === 1 ? HttpResponse.error() : accepted(body)),
+    });
+    const page = mount({ draftId: D.slice(0, -4) + 'f206', updatedAt: revision });
+    await priced('≈ $0.21');
+    await userEvent.click(buy());
+    await notice();
+    revision = '2026-12-18T15:00:01.000Z';
+    page.rerender({ draftId: D.slice(0, -4) + 'f206', updatedAt: revision });
+    await priced('≈ $0.21');
+    await userEvent.click(screen.getByRole('button', { name: 'Retry' }));
+    await waitFor(() => expect(ordersIn(seen)).toHaveLength(2));
+    const [first, retry] = ordersIn(seen);
+    expect(first!.json).toMatchObject({ expectUpdatedAt: '2026-12-18T15:00:00.000Z' });
+    expect(retry!.json).toEqual(first!.json);
+  });
+
+  it('a repeat purchase after reopening a draft sends the original confirmed revision when the draft has changed under the same quote', async () => {
+    const seen = recordRequests();
+    let revision = '2026-12-18T15:00:00.000Z';
+    armBatches({
+      estimate: (_n, body) => HttpResponse.json(makeCastEstimate(body, { updatedAt: revision })),
+      order: (n, body) => (n === 1 ? HttpResponse.error() : accepted(body)),
+    });
+    const page = mount({ draftId: D.slice(0, -4) + 'f207', updatedAt: revision });
+    await priced('≈ $0.21');
+    await userEvent.click(buy());
+    await notice();
+    revision = '2026-12-18T15:00:01.000Z';
+    page.unmount();
+    mount({ draftId: D.slice(0, -4) + 'f207', updatedAt: revision });
+    await priced('≈ $0.21');
+    await userEvent.click(buy());
+    await waitFor(() => expect(ordersIn(seen)).toHaveLength(2));
+    const [first, retry] = ordersIn(seen);
+    expect(first!.json).toMatchObject({ expectUpdatedAt: '2026-12-18T15:00:00.000Z' });
+    expect(retry!.json).toEqual(first!.json);
   });
 
   it('two clicks are two orders with two tokens', async () => {
@@ -190,6 +235,126 @@ describe('useCastOrder — before and at the click', () => {
   });
 });
 
+describe('orders in flight outlive their buttons and the 500 ms double-click window', () => {
+  const waiting = (id: string) => `kva-cast-unanswered:${id}`;
+  const earlier = (id: string) => JSON.stringify({ 'older-order': castQuote(id, { kind: 'looks', count: 2 }) });
+  /** A different step mounted a new button for the same order. Call the hook directly too, past the button. */
+  const pressAgain = async (id: string, seen: SeenRequest[]) => {
+    await act(() => sleep(550));
+    mount({ draftId: id });
+    await waitFor(() => expect(estimatesIn(seen)).toHaveLength(2));
+    await act(() => sleep(50));
+    const disabled = buy().hasAttribute('disabled');
+    fireEvent.click(screen.getByRole('button', { name: 'two in one tick' }));
+    await act(() => sleep(100));
+    return disabled;
+  };
+
+  it('a remount cannot pass an earlier draft read, even if another POST would lose its answer', async () => {
+    const id = D.slice(0, -4) + 'f201';
+    onTestFinished(installStorage({ [waiting(id)]: earlier(id) }));
+    const seen = recordRequests();
+    const check = gate();
+    const { order, bought } = shop({ lost: () => true });
+    armBatches({ order });
+    let reads = 0;
+    server.use(http.get('/api/cast/drafts/:id', async () => {
+      reads += 1;
+      if (reads === 1) await check.opened;
+      return HttpResponse.json({ draft: makeCastDraft({ id, batches: [] }) });
+    }));
+    const first = mount({ draftId: id });
+    await priced('≈ $0.21');
+    await userEvent.click(buy());
+    await waitFor(() => expect(reads).toBe(1));
+    first.unmount();
+    const disabled = await pressAgain(id, seen);
+    check.open();
+    await waitFor(() => expect(bought.length).toBeGreaterThan(0));
+    await priced('≈ $0.21');
+    expect(bought).toHaveLength(1);
+    expect(ordersIn(seen)).toHaveLength(1);
+    expect(reads).toBe(1);
+    expect(disabled).toBe(true);
+  });
+
+  it.each(['same', 'different'])('another tab sent a %s quote during the read: no fresh purchase', async (what) => {
+    const id = D.slice(0, -4) + (what === 'same' ? 'f202' : 'f203');
+    onTestFinished(installStorage({ [waiting(id)]: earlier(id) }));
+    const seen = recordRequests();
+    const remote = 'other-tab-key';
+    const quote = castQuote(id, what === 'same' ? LOOKS : { kind: 'more', count: 4, imageId: 'i001' });
+    const { order, bought } = shop();
+    order(1, { ...LOOKS, quote, clientToken: remote });
+    armBatches({ order });
+    let reads = 0;
+    server.use(http.get('/api/cast/drafts/:id', () => {
+      reads += 1;
+      localStorage.setItem(waiting(id), JSON.stringify({ [remote]: quote }));
+      return HttpResponse.json({ draft: makeCastDraft({ id, batches: reads === 1 ? [] : bought }) });
+    }));
+    mount({ draftId: id });
+    await priced('≈ $0.21');
+    await userEvent.click(buy());
+    await priced('≈ $0.21');
+    expect(bought).toHaveLength(1);
+    if (what === 'same') expect(ordersIn(seen).map(tokenOf)).toEqual([remote]);
+    else expect(ordersIn(seen)).toHaveLength(0);
+    expect(await notice()).toHaveAttribute('data-kind', 'already-placed');
+  });
+
+  it('a pending Retry keeps a remounted order from sending again', async () => {
+    const id = D.slice(0, -4) + 'f204';
+    onTestFinished(installStorage());
+    const seen = recordRequests();
+    const answer = gate();
+    armBatches({ order: async (n, body) => {
+      if (n === 1) return HttpResponse.error();
+      if (n === 2) await answer.opened;
+      return accepted(body);
+    } });
+    const first = mount({ draftId: id });
+    await priced('≈ $0.21');
+    await userEvent.click(buy());
+    await notice();
+    await priced('≈ $0.21');
+    await userEvent.click(screen.getByRole('button', { name: 'Retry' }));
+    await waitFor(() => expect(ordersIn(seen)).toHaveLength(2));
+    first.unmount();
+    const disabled = await pressAgain(id, seen);
+    answer.open();
+    await priced('≈ $0.21');
+    expect(ordersIn(seen)).toHaveLength(2);
+    expect(ordersIn(seen)[1]!.json).toEqual(ordersIn(seen)[0]!.json);
+    expect(disabled).toBe(true);
+  });
+
+  it('a slow first quote keeps a draft button from buying before the first order arrives', async () => {
+    const id = D.slice(0, -4) + 'f205';
+    const draft = makeCastDraft({ id, batches: [], images: [] });
+    const quote = gate();
+    const seen = recordRequests();
+    server.use(http.post('/api/cast/drafts', () => HttpResponse.json({ draft }, { status: 201 })));
+    armBatches({ estimate: async (n, body) => {
+      if (n === 1) await quote.opened;
+      return HttpResponse.json(makeCastEstimate(body, {}, id));
+    } });
+    function Start() {
+      const first = useFirstBatch(undefined);
+      return <button type="button" onClick={() => void first.order({ brief: { ...draft.brief, model: null }, model: draft.model, count: 4, shown: { usd: 0.2108, unknown: false } })}>First order</button>;
+    }
+    render(<QueryClientProvider client={new QueryClient()}><MemoryRouter><Start /></MemoryRouter></QueryClientProvider>);
+    await userEvent.click(screen.getByRole('button', { name: 'First order' }));
+    await waitFor(() => expect(estimatesIn(seen)).toHaveLength(1));
+    const disabled = await pressAgain(id, seen);
+    quote.open();
+    await waitFor(() => expect(ordersIn(seen).length).toBeGreaterThan(0));
+    await priced('≈ $0.21');
+    expect(ordersIn(seen)).toHaveLength(1);
+    expect(disabled).toBe(true);
+  });
+});
+
 describe('useCastOrder — a click on something else while an earlier order is in doubt', () => {
   const TWO: CastBatchBody = { kind: 'looks', count: 2 };
   const KEPT = `kva-cast-unanswered:${D}`;
@@ -253,7 +418,7 @@ describe('useCastOrder — a click on something else while an earlier order is i
     const kept = localStorage.getItem(KEPT);
     await userEvent.click(buy());
     await waitFor(() => expect(screen.getByTestId('notice')).toHaveAttribute('data-kind', 'rejected'));
-    expect(screen.getByTestId('notice')).toHaveTextContent(/an earlier order was never answered, and it could not be checked .* so nothing was bought/);
+    expect(screen.getByTestId('notice')).toHaveTextContent('No new order was sent. An earlier order may already have gone through.');
     await act(async () => { await sleep(700); });
     expect(ordersIn(seen), 'ZERO more').toHaveLength(1);
     expect(localStorage.getItem(KEPT)).toBe(kept);
@@ -286,6 +451,106 @@ describe('useCastOrder — a click on something else while an earlier order is i
     expect(screen.getByTestId('notice')).toHaveTextContent('its views are on the Views step');
     expect(ordersIn(seen)).toHaveLength(1);
     expect(bought).toHaveLength(1);
+  });
+
+  it.each(['landed', 'missing', 'unreadable'] as const)('Retry checks another unanswered order first (%s), even after its own key was settled', async (other) => {
+    onTestFinished(installStorage());
+    const id = D.slice(0, -4) + ({ landed: 'f101', missing: 'f102', unreadable: 'f103' })[other];
+    const seen = recordRequests();
+    const { bought, order } = shop({ lost: (n) => n === 2 });
+    armBatches({ order: (n, body) => (n === 1 || (n === 2 && other === 'missing') ? HttpResponse.error() : order(n, body)) });
+    let reads = 0;
+    server.use(http.get('/api/cast/drafts/:id', () => {
+      reads += 1;
+      return reads === 2 && other === 'unreadable' ? HttpResponse.error() : HttpResponse.json({ draft: makeCastDraft({ id, batches: bought }) });
+    }));
+    render(<QueryClientProvider client={new QueryClient()}>
+      <section aria-label="Looks"><Harness draftId={id} /></section>
+      <section aria-label="Variations"><Harness draftId={id} body={{ kind: 'more', imageId: 'i001', count: 4 }} /></section>
+    </QueryClientProvider>);
+    const looks = within(screen.getByRole('region', { name: 'Looks' }));
+    const more = within(screen.getByRole('region', { name: 'Variations' }));
+    for (const pane of [looks, more]) {
+      const button = pane.getByRole('button', { name: /generate/i });
+      await waitFor(() => expect(button).toBeEnabled());
+      await userEvent.click(button);
+      expect(await pane.findByTestId('notice')).toHaveAttribute('data-kind', 'unconfirmed');
+    }
+    expect(reads).toBe(1);
+    await waitFor(() => expect(looks.getByRole('button', { name: /generate/i })).toBeEnabled());
+    await userEvent.click(looks.getByRole('button', { name: 'Retry' }));
+    await waitFor(() => expect(reads).toBe(2));
+    if (other === 'missing') {
+      await waitFor(() => expect(ordersIn(seen)).toHaveLength(3));
+      expect(ordersIn(seen)[2]!.json).toEqual(ordersIn(seen)[0]!.json);
+      expect(bought).toHaveLength(1);
+    } else {
+      expect(await looks.findByTestId('notice')).toHaveAttribute('data-kind', other === 'landed' ? 'already-placed' : 'rejected');
+      expect(ordersIn(seen)).toHaveLength(2);
+      expect(bought).toHaveLength(1); // the variations landed, whether or not the draft was readable
+      if (other === 'unreadable') {
+        expect(localStorage.getItem(`kva-cast-unanswered:${id}`)).toContain(tokenOf(ordersIn(seen)[1]!));
+        await waitFor(() => expect(looks.getByRole('button', { name: /generate/i })).toBeEnabled());
+        await userEvent.click(looks.getByRole('button', { name: 'Retry' }));
+        expect(await looks.findByTestId('notice')).toHaveAttribute('data-kind', 'already-placed');
+        expect(ordersIn(seen)).toHaveLength(2);
+      }
+    }
+  });
+
+  it('a blocked same-quote click keeps the original Retry while another token cannot be checked', async () => {
+    const id = D.slice(0, -4) + 'f305';
+    const key = `kva-cast-unanswered:${id}`;
+    onTestFinished(installStorage());
+    const seen = recordRequests();
+    let revision = CAST_AT;
+    armBatches({
+      estimate: (_n, body) => HttpResponse.json(makeCastEstimate(body, { updatedAt: revision }, id)),
+      order: (n, body) => n === 1 ? HttpResponse.error() : accepted(body),
+    });
+    let reads = 0;
+    server.use(http.get('/api/cast/drafts/:id', () => ++reads === 1 ? HttpResponse.error() : HttpResponse.json({ draft: makeCastDraft({ id, batches: [] }) })));
+    const page = mount({ draftId: id });
+    await priced('≈ $0.21');
+    await userEvent.click(buy());
+    const original = (await notice()).getAttribute('data-retry');
+    expect(original).toContain(tokenOf(ordersIn(seen)[0]!));
+    const open = JSON.stringify({ ...JSON.parse(localStorage.getItem(key)!), 'other-token': castQuote(id, TWO) });
+    localStorage.setItem(key, open);
+    revision = '2026-12-18T15:00:01.000Z';
+    page.rerender({ draftId: id, updatedAt: revision });
+    await priced('≈ $0.21');
+    await userEvent.click(buy());
+    const blocked = await notice();
+    expect(ordersIn(seen)).toHaveLength(1);
+    expect(localStorage.getItem(key)).toBe(open);
+    expect(blocked).toHaveAttribute('data-retry', original!);
+    expect(blocked).toHaveTextContent('No new order was sent. An earlier order may already have gone through.');
+    page.rerender({ draftId: id, updatedAt: revision, body: TWO });
+    await priced('≈ $0.11');
+    await userEvent.click(screen.getByRole('button', { name: 'Retry' }));
+    await waitFor(() => expect(ordersIn(seen)).toHaveLength(2));
+    expect(ordersIn(seen)[1]!.json).toEqual(ordersIn(seen)[0]!.json);
+    expect(reads).toBe(2);
+  });
+
+  it('a normal click matching one stored quote still checks every other key', async () => {
+    const id = D.slice(0, -4) + 'f104';
+    const earlier = 'another-unanswered';
+    onTestFinished(installStorage({ [`kva-cast-unanswered:${id}`]: JSON.stringify({ 'same-order': castQuote(id, LOOKS), [earlier]: castQuote(id, TWO) }) }));
+    const seen = recordRequests();
+    armBatches();
+    server.use(http.get('/api/cast/drafts/:id', () => HttpResponse.json({ draft: makeCastDraft({ id, batches: [makeCastBatch({ clientToken: earlier })] }) })));
+    mount({ draftId: id });
+    await priced('≈ $0.21');
+    await userEvent.click(buy());
+    expect(await notice()).toHaveAttribute('data-kind', 'already-placed');
+    expect(ordersIn(seen)).toHaveLength(0);
+    expect(requestsTo(seen, 'GET', `/api/cast/drafts/${id}`)).toHaveLength(1);
+    await priced('≈ $0.21');
+    await userEvent.click(buy());
+    await waitFor(() => expect(ordersIn(seen)).toHaveLength(1));
+    expect(tokenOf(ordersIn(seen)[0]!)).toBe('same-order');
   });
 
   it('two fast clicks while it looks are one order', async () => {
@@ -473,11 +738,12 @@ describe('useCastOrder — what comes back', () => {
     await userEvent.click(buy());
     await notice();
     const [first] = ordersIn(seen);
-    expect(JSON.parse(localStorage.getItem(`kva-cast-unanswered:${D}`)!)).toEqual({ [tokenOf(first!)]: (first!.json as CastOrderBody).quote });
+    expect(JSON.parse(localStorage.getItem(`kva-cast-unanswered:${D}`)!)).toEqual({ [tokenOf(first!)]: { quote: (first!.json as CastOrderBody).quote, expectUpdatedAt: CAST_AT } });
 
     vi.resetModules(); // a reload: every module starts over, and only the browser's storage is left
     const { placeQuotedOrder } = await import('./placeQuotedOrder');
-    await placeQuotedOrder({ draftId: D, body: LOOKS, shown: { usd: 0.2108, unknown: false } });
+    const draft = makeCastDraft();
+    await placeQuotedOrder({ draft, body: LOOKS, order: { model: draft.model, shown: { usd: 0.2108, unknown: false } } });
     expect(tokenOf(ordersIn(seen)[1]!)).toBe(tokenOf(first!));
     expect(localStorage.getItem(`kva-cast-unanswered:${D}`), 'answered, so it is not kept').toBeNull();
   });
@@ -544,10 +810,68 @@ describe('useCastOrder — what comes back', () => {
     await waitFor(() => expect(screen.queryByTestId('notice')).not.toBeInTheDocument());
   });
 
+  it.each([
+    ['Retry', 409, 'f301'],
+    ['Generate', 400, 'f302'],
+  ] as const)('%s after a lost answer gets HTTP %i, and the draft cannot be read: keep the original click and its uncertainty', async (action, status, suffix) => {
+    const id = D.slice(0, -4) + suffix;
+    onTestFinished(installStorage());
+    const seen = recordRequests();
+    const { order, bought } = shop({ lost: (n) => n === 1 });
+    armBatches({ order: (n, body) => (n === 2 ? refusal(status, BUSY) : order(n, body)) });
+    server.use(http.get('/api/cast/drafts/:id', () => HttpResponse.error()));
+    const page = mount({ draftId: id });
+    await priced('≈ $0.21');
+    await userEvent.click(buy());
+    expect(await notice()).toHaveAttribute('data-kind', 'unconfirmed');
+    await priced('≈ $0.21');
+    const retry = () => screen.getByRole('button', { name: 'Retry' });
+    await userEvent.click(action === 'Retry' ? retry() : buy());
+    await waitFor(() => expect(ordersIn(seen)).toHaveLength(2));
+    await priced('≈ $0.21');
+    expect(await notice()).toHaveAttribute('data-kind', 'unconfirmed');
+    expect(await notice()).toHaveTextContent(/may have been accepted/i);
+    expect(await notice()).not.toHaveTextContent('nothing was bought');
+    expect(requestsTo(seen, 'GET', `/api/cast/drafts/${id}`)).toHaveLength(1);
+    const first = ordersIn(seen)[0]!;
+    expect(localStorage.getItem(`kva-cast-unanswered:${id}`)).toContain(tokenOf(first));
+    // Retry must not borrow the button's new order.
+    page.rerender({ draftId: id, body: { kind: 'looks', count: 2 } });
+    await priced('≈ $0.11');
+    await userEvent.click(retry());
+    await waitFor(() => expect(ordersIn(seen)).toHaveLength(3));
+    expect(ordersIn(seen).map((r) => r.json)).toEqual([first.json, first.json, first.json]);
+    expect(bought).toHaveLength(1);
+    await waitFor(() => expect(localStorage.getItem(`kva-cast-unanswered:${id}`)).toBeNull());
+  });
+
+  it.each([true, false])('a fresh draft settles a refused repeat (original had landed: %s)', async (landed) => {
+    const id = D.slice(0, -4) + (landed ? 'f303' : 'f304');
+    onTestFinished(installStorage());
+    const seen = recordRequests();
+    const { order, bought } = shop({ lost: () => true });
+    armBatches({ order: (n, body) => (n === 1 ? landed ? order(n, body) : HttpResponse.error() : refusal(409, BUSY)) });
+    server.use(http.get('/api/cast/drafts/:id', () => HttpResponse.json({ draft: makeCastDraft({ id, batches: bought }) })));
+    const page = mount({ draftId: id });
+    await priced('≈ $0.21');
+    await userEvent.click(buy());
+    expect(await notice()).toHaveAttribute('data-kind', 'unconfirmed');
+    await priced('≈ $0.21');
+    await userEvent.click(screen.getByRole('button', { name: 'Retry' }));
+    await waitFor(() => expect(ordersIn(seen)).toHaveLength(2));
+    await priced('≈ $0.21');
+    expect(await notice()).toHaveAttribute('data-kind', landed ? 'already-placed' : 'rejected');
+    expect(page.client.getQueryData(['cast-draft', id])).toEqual({ draft: makeCastDraft({ id, batches: bought }) });
+    expect(bought).toHaveLength(landed ? 1 : 0);
+    expect(localStorage.getItem(`kva-cast-unanswered:${id}`)).toBeNull();
+    expect(estimatesIn(seen), 'a 409 refreshes the other offers too').toHaveLength(2);
+  });
+
   it('a repeat refused at the door settles nothing: the next click is still the same order', async () => {
     const seen = recordRequests();
     // The server takes the draft's lock before it looks for the token, so a busy draft's 409 does not
-    // say whether the first send arrived.
+    // say whether the first send arrived. The follow-up read is turned away too.
+    server.use(http.get('/api/cast/drafts/:id', () => refusal(409, BUSY)));
     armBatches({ order: (n, body) => (n === 1 ? HttpResponse.error() : n === 2 ? refusal(409, BUSY) : accepted(body)) });
     mount();
     await priced('≈ $0.21');

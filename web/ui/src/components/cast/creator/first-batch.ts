@@ -7,23 +7,24 @@
 import { useEffect, useRef, useState } from 'react';
 import { useNavigate } from 'react-router-dom';
 import { useQueryClient } from '@tanstack/react-query';
-import type { CreateCastDraftBody } from '../../../../../shared/api-types';
+import type { CastDraft, CreateCastDraftBody } from '../../../../../shared/api-types';
 import { api } from '../../../api/client';
 import { newClientToken } from '../../../lib/client-token';
 import { messageOf, wordsOf } from './common';
 import { clearBrief, writeLastDraft, writeStep, type CreatorBrief, type LooksCount } from './creator-storage';
-import { hasLanded, holdOrders, type Clicked, type ShownPrice } from './orders';
-import { placeQuotedOrder } from './placeQuotedOrder';
+import { hasLanded, holdOrders, type Clicked } from './orders';
+import { placeQuotedOrder, type FirstOffer } from './placeQuotedOrder';
 import { noticeOf, type CastOrderNotice } from './useCastOrder';
 import { requestProfile, UNTOUCHED, type ProfileProblem } from './useProfileDraft';
 
-export interface FirstOrder { brief: CreatorBrief; model: string; count: LooksCount; shown: ShownPrice }
+export interface FirstOrder extends FirstOffer { brief: CreatorBrief; count: LooksCount }
 
 /** The draft a click created, and what to tell the person when its looks were not (surely) bought — or its
  *  profile not (surely) asked for. */
 export interface FirstBatchOutcome { draftId: string; notice: CastOrderNotice | null; profile?: ProfileProblem | null }
 
 const PRICE_MOVED: CastOrderNotice = { kind: 'price-changed', message: 'The price changed since it was shown — nothing was bought. This is the new one.' };
+const ORDER_MOVED: CastOrderNotice = { kind: 'price-changed', message: 'The order changed since it was shown — nothing was bought. Check the draft, model and price before ordering.' };
 const notPriced = (e: unknown): CastOrderNotice => (
   { kind: 'rejected', message: 'the price could not be confirmed, so nothing was bought', hint: messageOf(e) });
 
@@ -39,41 +40,45 @@ const opening = new Set<string>();
 export const isOpening = (draftId: string): boolean => opening.has(draftId);
 
 /** Free: a few local files. The brief is the draft's from here on, so the next new character starts blank. */
-async function createDraft(brief: CreatorBrief, model: string | null): Promise<string> {
+async function createDraft(brief: CreatorBrief, model: string | null): Promise<CastDraft> {
   const { draft } = await api.createCastDraft(draftOf(brief, model));
   opening.add(draft.id);
   writeLastDraft(draft.id);
-  clearBrief();
-  return draft.id;
+  clearBrief(brief);
+  return draft;
 }
 
 async function buy(order: FirstOrder): Promise<FirstBatchOutcome> {
   const clickedAt = Date.now();
-  const draftId = await createDraft(order.brief, order.model);
+  const draft = await createDraft(order.brief, order.model);
+  const draftId = draft.id;
   // Wherever this ends, the draft's own paid button takes the place of the one that was clicked: for the next
   // batch, or (nothing was bought) with a new price on it. The second half of a double click must not press it.
-  holdOrders(draftId, clickedAt);
+  const release = holdOrders(draftId, clickedAt);
 
   let notice: CastOrderNotice | null = null;
   let sent: Clicked | undefined;
   try {
-    const { priceChanged } = await placeQuotedOrder({ draftId, body: { kind: 'looks', count: order.count }, shown: order.shown, onSend: (click) => { sent = click; } });
-    if (priceChanged) notice = PRICE_MOVED;
+    if (!release) notice = ORDER_MOVED;
+    else {
+      const { changed } = await placeQuotedOrder({ draft, order, body: { kind: 'looks', count: order.count }, onSend: (click) => { sent = click; } });
+      if (changed) notice = changed === 'price' ? PRICE_MOVED : ORDER_MOVED;
+    }
   } catch (e) {
     notice = sent ? noticeOf(e, sent) : notPriced(e);
     // An order without an answer may have landed all the same. Looking is free, and settles most of them.
     const { click } = notice;
-    if (click && await api.castDraft(draftId).then(({ draft }) => hasLanded(draft.batches, click.token), () => false)) notice = null;
-  }
+    if (click && await api.castDraft(draftId).then(({ draft }) => hasLanded(draft.batches, click.token)).catch(() => false)) notice = null;
+  } finally { release?.(); }
   writeStep(draftId, notice ? 'describe' : 'look');
   return { draftId, notice };
 }
 
 async function startProfile(brief: CreatorBrief, ask: boolean): Promise<FirstBatchOutcome> {
-  const draftId = await createDraft(brief, brief.model);
+  const { id: draftId, updatedAt } = await createDraft(brief, brief.model);
   writeStep(draftId, 'profile');
   if (!ask) return { draftId, notice: null };
-  const answer = await requestProfile(draftId, newClientToken());
+  const answer = await requestProfile(draftId, { token: newClientToken(), expect: { updatedAt, textRev: null } });
   return { draftId, notice: null, profile: 'problem' in answer ? { ...answer, name: brief.name.trim(), about: UNTOUCHED } : null };
 }
 
@@ -136,7 +141,7 @@ export function useFirstBatch(openDraft: string | undefined): FirstBatch & { out
     }
   };
   return {
-    order: (first) => begin([draftOf(first.brief, first.model), first.count], () => buy(first)),
+    order: (first) => begin([draftOf(first.brief, first.model), first.custom, first.count, first.shown], () => buy(first)),
     profile: (brief, ask) => begin([draftOf(brief, brief.model), ask], () => startProfile(brief, ask)),
     ordering,
     error,

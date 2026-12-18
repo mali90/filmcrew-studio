@@ -91,6 +91,51 @@ describe('Views — every order', () => {
     expect((ordersIn(seen)[0]!.json as CastOrderBody).clientToken).toMatch(TOKEN);
   });
 
+  it('shows an additional selected Front, counts it and removes just that picture for free', async () => {
+    const seen = recordRequests();
+    const held = [...THREE, view('i006', 'expression'), view('i007', 'back')];
+    const ids = held.map((i) => i.id);
+    const front = view('i008', 'front');
+    await openViews(draftOf([...held, front], [front.id, ...ids]));
+    expect(button('Full')).toBeDisabled();
+    const extra = slot(/^additional front/i);
+    expect(extra.querySelector('img')).toHaveAttribute('src', front.url);
+    await userEvent.click(extra);
+    await userEvent.click(button('Remove from set'));
+    await waitFor(() => expect(puts(seen)).toEqual([ids]));
+    expect(await screen.findByRole('button', { name: 'Add a view' })).toBeEnabled();
+    expect(slot(/^front view/i).querySelector('img')).toHaveAttribute('src', LOOKS[1]!.url);
+    expect(ordersIn(seen)).toEqual([]);
+  });
+
+  it('offers no eighth picture at either paid button, but a redraw of a selected view still fits', async () => {
+    const seen = recordRequests();
+    const held = [view('i006', 'front'), THREE[0]!, THREE[2]!, view('i007', 'expression'), view('i008', 'back'), view('i009', 'custom')];
+    await openViews(draftOf(held, held.map((i) => i.id)));
+    await userEvent.click(slot(/^profile/i));
+    expect(screen.queryByRole('button', { name: /^generate \d/i })).not.toBeInTheDocument();
+    expect(button(/^generate this view/i)).toBeDisabled();
+    expect(button(/^generate this view/i)).toHaveAccessibleDescription(/remove one first/i);
+    expect(estimatesIn(seen)).toHaveLength(0);
+    await userEvent.click(slot(/^three-quarter/i));
+    expect(await pricedButton(/^redraw/i, '≈ $0.05')).toBeEnabled();
+    expect(ordersIn(seen)).toEqual([]);
+  });
+
+  it('a different custom image arriving does not erase the local request or its words', async () => {
+    const key = `kva-cast-slots:${D}`;
+    const words = [{ view: 'custom', text: 'jumping' }];
+    localStorage.setItem(key, JSON.stringify(words));
+    const prompt = (viewPrompt as (o: object) => string)({ brief: { description: 'A baker' }, style: STYLE_PRESETS[0]!.id, view: 'custom', text: 'waving' });
+    const seen = recordRequests();
+    armBatches();
+    await openViews(draftOf([...THREE, view('i006', 'custom', { prompt })], [...IN, 'i006']));
+    expect(JSON.parse(localStorage.getItem(key)!)).toEqual(words);
+    expect(slot(/^additional custom/i).querySelector('img')).toHaveAttribute('src', view('i006', 'custom').url);
+    await userEvent.click(await pricedButton(/^generate 1 view/i, '≈ $0.05'));
+    await waitFor(() => expect(ordered(seen)).toEqual([{ kind: 'views', heroId: HERO, views: words }]));
+  });
+
   it('only what is missing is asked for', async () => {
     const seen = recordRequests();
     armBatches();
@@ -300,6 +345,44 @@ describe('Views — the set', () => {
     expect(puts(seen)).toEqual([['i006', 'i004', 'i005']]);
   });
 
+  it('a replacement that stops two queued moves gets one alert and stays in the set', async () => {
+    const seen = recordRequests();
+    const takes = [...THREE, view('i006', 'three-quarter'), view('i007', 'three-quarter')];
+    const { state } = await openViews(draftOf(takes, ['i007', 'i004', 'i005']));
+    await userEvent.click(slot(/^three-quarter/i));
+    const { open, opened } = gate();
+    server.use(http.put('/api/cast/drafts/:id/selection', async () => { await opened; }));
+    pressTwice(button('Previous take'));
+    await waitFor(() => expect(puts(seen)).toHaveLength(1));
+    state.draft = draftOf([...takes, view('i008', 'three-quarter')], ['i008', 'i004', 'i005']);
+    open();
+    await screen.findByRole('button', { name: 'Three-quarter view, done, take 4 of 4' });
+    expect(puts(seen)).toHaveLength(1);
+    expect(screen.getAllByText(textWith("Couldn't change the set — that view changed meanwhile."))).toHaveLength(1);
+    expect(state.draft.selection.views[0]).toBe('i008');
+  });
+
+  it('a third press while the second PUT is in flight continues from its destination', async () => {
+    const seen = recordRequests();
+    const draft = draftOf([...THREE, view('i006', 'three-quarter'), view('i007', 'three-quarter'), view('i008', 'three-quarter')], ['i008', 'i004', 'i005']);
+    const { state } = await openViews(draft);
+    const { open, opened } = gate();
+    let writes = 0;
+    server.use(http.put('/api/cast/drafts/:id/selection', async () => {
+      if (++writes === 2) await opened;
+      // Let the usual handler check the set and update it.
+    }));
+    await userEvent.click(slot(/^three-quarter/i));
+    pressTwice(button('Previous take'));
+    await screen.findByText(textWith('take 3 of 4'));
+    await waitFor(() => expect(writes).toBe(2));
+    await userEvent.click(button('Previous take'));
+    open();
+    await waitFor(() => expect(state.draft.selection.views).toEqual(IN));
+    expect(puts(seen).map((v) => v[0])).toEqual(['i007', 'i006', 'i003']);
+    expect(ordersIn(seen)).toHaveLength(0);
+  });
+
   it('another take is one PUT with that one in its place — and two presses are two takes back', async () => {
     const seen = recordRequests();
     const draft = draftOf([...THREE, view('i006', 'three-quarter'), view('i007', 'three-quarter')], ['i007', 'i004', 'i005']);
@@ -432,6 +515,54 @@ describe('Views — the set', () => {
     expect(screen.queryByRole('button', { name: /^generate/i }), 'and is not for sale').not.toBeInTheDocument();
   });
 
+  it('a pending custom view of another look never substitutes its words into a new purchase', async () => {
+    const seen = recordRequests();
+    armBatches();
+    localStorage.setItem(`kva-cast-slots:${D}`, JSON.stringify([{ view: 'custom', text: 'jumping' }]));
+    const prompt = (viewPrompt as (o: object) => string)({ brief: { description: 'A baker' }, style: STYLE_PRESETS[0]!.id, view: 'custom', text: 'waving' });
+    const busy = view('i006', 'custom', { batchId: 'b003', parentId: OLD, ...drawing, prompt });
+    await openViews(draftOf([...THREE, busy], IN, [{}, { id: 'b003', parentId: OLD, state: 'running' }]));
+    await userEvent.click(await pricedButton(/^(generate|redraw) 1 view\b/i, '≈ $0.05'));
+    await waitFor(() => expect(ordersIn(seen)).toHaveLength(1));
+    expect(ordered(seen)).toEqual([{ kind: 'views', heroId: HERO, views: [{ view: 'custom', text: 'jumping' }] }]);
+  });
+
+  it.each(['storage', 'snapshot'] as const)('a Back slot removed in another tab stays recoverable without being bought here on %s', async (via) => {
+    const seen = recordRequests();
+    armBatches();
+    const key = `kva-cast-slots:${D}`;
+    localStorage.setItem(key, JSON.stringify([{ view: 'back' }]));
+    const abandoned = view('i006', 'back', { parentId: OLD, status: 'abandoned', url: null, error: { kind: 'transient', message: 'timed out' } });
+    const draft = draftOf([abandoned], [], [{ parentId: OLD, state: 'failed' }]);
+    await openViews(draft);
+    await waitFor(() => expect(button(/^generate 4 views/i)).toBeEnabled());
+    localStorage.setItem(key, '[]');
+    if (via === 'storage') act(() => { window.dispatchEvent(new StorageEvent('storage', { key, newValue: '[]' })); });
+    else act(() => { MockEventSource.emit(`${DRAFT}/events`, { type: 'snapshot', draft: { ...draft, brief: { ...draft.brief, name: 'Charlotte' } } }); });
+    await sleep(100);
+    expect(button('Check again')).toBeEnabled();
+    await userEvent.click(button(/^generate \d+ views/i));
+    await waitFor(() => expect(ordersIn(seen)).toHaveLength(1));
+    expect(ordered(seen)).toEqual([{ kind: 'views', heroId: HERO, views: [{ view: 'three-quarter' }, { view: 'profile' }, { view: 'full-body' }] }]);
+  });
+
+  it('a different tab adding a view never adds it to a purchase here, even when this tab adds its own view', async () => {
+    const seen = recordRequests();
+    armBatches();
+    await openViews(draftOf(THREE, IN));
+    const key = `kva-cast-slots:${D}`;
+    const newValue = JSON.stringify([{ view: 'back' }]);
+    localStorage.setItem(key, newValue);
+    act(() => { window.dispatchEvent(new StorageEvent('storage', { key, newValue })); });
+    await userEvent.click(button('Add a view'));
+    await userEvent.click(button('Expression'));
+    await waitFor(() => expect(button(/^generate \d+ views?/i)).toBeEnabled());
+    await userEvent.click(button(/^generate \d+ views?/i));
+    await waitFor(() => expect(ordersIn(seen)).toHaveLength(1));
+    expect(ordered(seen)).toEqual([{ kind: 'views', heroId: HERO, views: [{ view: 'expression' }] }]);
+    expect(JSON.parse(localStorage.getItem(key)!)).toEqual([{ view: 'back' }, { view: 'expression' }]);
+  });
+
   it('the front is changed on the Look step, and has nothing to buy or remove', async () => {
     await openViews(draftOf(THREE, IN));
     await userEvent.click(slot(/^front/i));
@@ -528,6 +659,49 @@ describe('Views — the set the draft comes with', () => {
     expect(screen.queryByText(textWith("Couldn't change the set"))).not.toBeInTheDocument();
   });
 
+  it.each([
+    ['Remove from set', ['i006', 'i004', 'i005']],
+    ['Previous take', ['i006', 'i004', 'i005']],
+    ['Put it in the set', ['i004', 'i005']],
+  ] as const)('%s waits for another write: the take that arrived in the queue is never changed unseen', async (press, selected) => {
+    const seen = recordRequests();
+    const takes = [...THREE, view('i006', 'three-quarter')];
+    const { state } = await openViews(draftOf(takes, [...selected]));
+    // The first write gets a conflict, then succeeds with the new three-quarter take still in the set.
+    const { open, opened } = gate();
+    server.use(http.put('/api/cast/drafts/:id/selection', async () => { await opened; server.use(selectionRoute(state)); return refusal(409, SET_MOVED); }));
+    await userEvent.click(slot(/^profile/i));
+    await userEvent.click(button('Remove from set'));
+    await waitFor(() => expect(put(seen)).toHaveLength(1));
+    await userEvent.click(slot(/^three-quarter/i));
+    await userEvent.click(button(press));
+    state.draft = draftOf([...takes, view('i007', 'three-quarter')], ['i007', 'i004', 'i005']);
+    open();
+    expect(await screen.findByText("Couldn't change the set — that view changed meanwhile. What it holds now is on screen.")).toBeInTheDocument();
+    expect(await screen.findByRole('button', { name: 'Three-quarter view, done, take 3 of 3' })).toBeInTheDocument();
+    expect(puts(seen)).toEqual([selected.filter((v) => v !== 'i004'), ['i007', 'i005']]);
+    expect(state.draft.selection.views).toEqual(['i007', 'i005']);
+  });
+
+  it('Put it in the set queues the exact take offered, even when a newer one is kept beside it', async () => {
+    const seen = recordRequests();
+    const takes = [...THREE, view('i006', 'three-quarter')];
+    const { state } = await openViews(draftOf(takes, ['i004', 'i005']));
+    const { open, opened } = gate();
+    server.use(http.put('/api/cast/drafts/:id/selection', async () => { await opened; server.use(selectionRoute(state)); return refusal(409, SET_MOVED); }));
+    await userEvent.click(slot(/^profile/i));
+    await userEvent.click(button('Remove from set'));
+    await waitFor(() => expect(put(seen)).toHaveLength(1));
+    await userEvent.click(slot(/^three-quarter/i));
+    await userEvent.click(button('Put it in the set'));
+    // The other tab has removed Full body and set another Three-quarter aside.
+    state.draft = draftOf([...takes, view('i007', 'three-quarter')], ['i004']);
+    open();
+    await waitFor(() => expect(puts(seen)).toHaveLength(3));
+    expect(puts(seen)).toEqual([['i005'], [], ['i006']]);
+    expect(await screen.findByRole('button', { name: 'Three-quarter view, done, take 2 of 3' })).toBeInTheDocument();
+  });
+
   it('a set that moves every time is given up after three tries, and that is said', async () => {
     const seen = recordRequests();
     const { state } = await openViews(draftOf(THREE, IN));
@@ -583,7 +757,7 @@ describe('Views — under way', () => {
       state.draft = draftOf(THREE.map((i) => ({ ...i, status: 'not-sent' as const, url: null, provenance: { ...makeCastImage().provenance, submits: 0, requestId: null } })), [], [{ state: 'cancelled' }]);
       return HttpResponse.json({ cancelled: true, state: 'cancelled' });
     }));
-    expect(screen.getByText('Not sent yet — cancelling costs nothing.')).toBeInTheDocument();
+    expect(screen.getByText('No charge if cancelled before sending. Images already sent may still bill.')).toBeInTheDocument();
     expect(screen.getByText('Views keep generating while you write.')).toBeInTheDocument();
     await userEvent.click(button('Cancel drawing three-quarter, profile, full body'));
     await pricedButton(/^generate 3 views\b/i, '≈ $0.15');
@@ -616,6 +790,22 @@ describe('Views — under way', () => {
       await userEvent.click(stepButton(step));
       expect(screen.getAllByText(stuck), step).toHaveLength(1);
     }
+  });
+
+  it('an abandoned extra from the old look stays recoverable and never joins the paid batch on its own', async () => {
+    const seen = recordRequests();
+    const abandoned = view('i003', 'back', { parentId: OLD, status: 'abandoned', url: null, error: { kind: 'transient', message: 'timed out' } });
+    armBatches();
+    server.use(http.post('/api/cast/drafts/:id/batches/:bid/retrieve', () => refusal(409, 'another command holds this draft')));
+    await openViews(draftOf([abandoned], [], [{ parentId: OLD, state: 'failed' }]));
+    await userEvent.click(button('Check again'));
+    await waitFor(() => expect(changesIn(seen).map((r) => r.path)).toEqual([`${DRAFT}/batches/b002/retrieve`]));
+    expect(ordersIn(seen)).toHaveLength(0);
+    await waitFor(() => expect(button(/^generate \d+ views/i)).toBeEnabled());
+    await userEvent.click(button(/^generate \d+ views/i));
+    await waitFor(() => expect(ordersIn(seen)).toHaveLength(1));
+    expect(ordered(seen)).toEqual([{ kind: 'views', heroId: HERO, views: [{ view: 'three-quarter' }, { view: 'profile' }, { view: 'full-body' }] }]);
+    expect(estimatesIn(seen).every((r) => !JSON.stringify(r.json).includes('"back"'))).toBe(true);
   });
 
   it('Check again asks once, for its own batch, and orders nothing; what it brings is in the set', async () => {

@@ -31,7 +31,7 @@ const spawnCli = (script, args, { env, cwd } = {}) => (holdMints && script.endsW
   ? spawn(process.execPath, ['-e', 'setTimeout(() => {}, 60000)'], { cwd, env, stdio: ['ignore', 'pipe', 'pipe'] })
   : spawn(process.execPath, [script, ...args], { cwd, env, stdio: ['ignore', 'pipe', 'pipe'] }));
 
-const app = await buildApp({
+const createApp = () => buildApp({
   root: HOST_ROOT,
   runsDir: dirs.runs,
   outDir: dirs.out,
@@ -45,6 +45,7 @@ const app = await buildApp({
   spawnCli,
 });
 
+const app = await createApp();
 test.after(async () => { await app.close(); fs.rmSync(tmpRoot, { recursive: true, force: true }); });
 
 const get = (url) => app.inject({ method: 'GET', url });
@@ -266,7 +267,7 @@ test('voice staging: a selected clip is SAVED with the character before any mint
     assert.equal(cancel.statusCode, 200, cancel.body);
     assert.ok(['queued', 'active'].includes(cancel.json().cancelled), `the manager's own answer: ${cancel.body}`);
     assert.equal(cancel.json().jobId, qid);
-    assert.equal(cancel.json().runId, 'voice-Stager');
+    assert.match(cancel.json().runId, /^voice-Stager:/);
     await waitUntil(() => !queued().some((j) => j.id === qid), 'the mint to leave the queue');
     assert.equal((await post(`/api/queue/${qid}/cancel`, {})).statusCode, 404, 'a second cancel finds nothing to cancel');
   } finally { holdMints = false; }
@@ -315,13 +316,13 @@ test('a character holds at most 7 reference images (Kling per-job cap) — uploa
 
 // ── leg A2: the generic queue cancel, and the cast studio's side of a character ──
 /** Queue a (held) mint for `name` from an uploaded clip — the multipart form of POST /api/cast/voices. */
-async function mintVoice(name) {
+async function mintVoice(name, target = app) {
   const boundary = '----kvamint';
   const body = Buffer.concat([
     Buffer.from(`--${boundary}\r\ncontent-disposition: form-data; name="name"\r\n\r\n${name}\r\n`),
     Buffer.from(`--${boundary}\r\ncontent-disposition: form-data; name="clip"; filename="take.mp3"\r\ncontent-type: audio/mpeg\r\n\r\nFAKE-MP3\r\n--${boundary}--\r\n`),
   ]);
-  return app.inject({ method: 'POST', url: '/api/cast/voices', payload: body, headers: { 'content-type': `multipart/form-data; boundary=${boundary}` } });
+  return target.inject({ method: 'POST', url: '/api/cast/voices', payload: body, headers: { 'content-type': `multipart/form-data; boundary=${boundary}` } });
 }
 const queued = () => {
   const q = app.ctx.mgr.snapshot();
@@ -345,10 +346,11 @@ test('POST /api/queue/:queueId/cancel cancels a voice mint by its queue id or it
     assert.ok(!queued().some((j) => j.id === second.json().queued.id), 'gone from the queue');
 
     // a QUEUED mint, by its exact run id
-    const byRun = await post(`/api/queue/${encodeURIComponent('voice-Gamma')}/cancel`, {});
+    const gamma = queued().find((j) => j.id === third.json().queued.id).runId;
+    const byRun = await post(`/api/queue/${encodeURIComponent(gamma)}/cancel`, {});
     assert.equal(byRun.statusCode, 200, byRun.body);
     assert.ok(byRun.json().cancelled);
-    assert.ok(!queued().some((j) => j.runId === 'voice-Gamma'));
+    assert.ok(!queued().some((j) => j.runId === gamma));
 
     // the RUNNING mint, by queue id: its child is stopped
     const active = await post(`/api/queue/${first.json().queued.id}/cancel`, {});
@@ -373,7 +375,30 @@ async function waitUntil(fn, what, timeoutMs = 10000) {
   }
 }
 
-// Two mints of one character share a run id, and queue ids start at j1 again with the server: only both name one job.
+test('a stale voice cancel cannot stop the next server’s first mint for the same person', async () => {
+  holdMints = true;
+  const start = async (server) => {
+    const response = await mintVoice('Echo', server);
+    assert.equal(response.statusCode, 202, response.body);
+    const { active, queued } = server.ctx.mgr.snapshot();
+    return [...active, ...queued].find((j) => j.id === response.json().queued.id);
+  };
+  const first = await createApp();
+  const next = await createApp();
+  try {
+    const old = await start(first);
+    await first.close();
+    const current = await start(next);
+    assert.equal(current.id, old.id, 'the queue number was reused');
+    const cancel = (runId) => next.inject({ method: 'POST', url: `/api/queue/${old.id}/cancel`, payload: { runId } });
+    assert.equal((await cancel(old.runId)).statusCode, 404);
+    assert.equal((await cancel(current.runId)).statusCode, 200);
+  } finally {
+    holdMints = false;
+    await Promise.all([first.close(), next.close()]);
+  }
+});
+
 test('POST /api/queue/:queueId/cancel with {runId}: the job with that queue id, if it is that run\'s — of two mints for one character the one that was meant; anything else is a 404 that cancels NOTHING', async () => {
   holdMints = true;
   try {
@@ -381,17 +406,18 @@ test('POST /api/queue/:queueId/cancel with {runId}: the job with that queue id, 
     for (let n = 0; n < 2; n += 1) ids.push((await mintVoice('Echo')).json().queued.id);
     await sleep(50);
     const [running, waiting] = ids;
+    const [first, second] = ids.map((id) => queued().find((j) => j.id === id).runId);
     const cancel = (id, runId) => post(`/api/queue/${id}/cancel`, { runId });
-    for (const [id, runId] of [[waiting, 'voice-Other'], [running, 'voice-Other'], ['voice-Echo', 'voice-Echo'], ['j999999', 'voice-Echo']]) {
+    for (const [id, runId] of [[waiting, first], [running, second], [waiting, 'voice-Other'], [running, 'voice-Other'], ['voice-Echo', 'voice-Echo'], ['j999999', 'voice-Echo']]) {
       const r = await cancel(id, runId);
       assert.equal(r.statusCode, 404, `${id} of ${runId} → ${r.statusCode} ${r.body}`);
     }
     assert.deepEqual(queued().map((j) => j.id), ids, 'both are there');
-    const r = await cancel(waiting, 'voice-Echo');
+    const r = await cancel(waiting, second);
     assert.equal(r.statusCode, 200, r.body);
     assert.equal(r.json().jobId, waiting);
     assert.deepEqual(queued().map((j) => j.id), [running], 'and the one that runs goes on');
-    assert.equal((await cancel(running, 'voice-Echo')).statusCode, 200);
+    assert.equal((await cancel(running, first)).statusCode, 200);
     await waitUntil(() => !queued().length, 'the running mint to stop');
   } finally { holdMints = false; }
 });

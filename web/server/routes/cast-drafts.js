@@ -40,8 +40,8 @@ export function registerCastDraftRoutes(app) {
 
   app.patch('/api/cast/drafts/:id', opts, async (req) => castSvc.patch(req.params.id, req.body));
 
-  // ?images=<n>: the image count the person confirmed — a stale page cannot delete what it never showed.
-  app.delete('/api/cast/drafts/:id', opts, async (req) => castSvc.remove(req.params.id, { images: req.query?.images }));
+  // Confirm both listed images and finished pictures. A retrieval changes only the latter.
+  app.delete('/api/cast/drafts/:id', opts, async (req) => castSvc.remove(req.params.id, { images: req.query?.images, done: req.query?.done, updatedAt: req.query?.updatedAt }));
 
   // A quote: the same planner (and price table) as the order. Spends nothing, writes nothing.
   app.post('/api/cast/drafts/:id/estimate', opts, async (req) => castSvc.estimate(req.params.id, req.body));
@@ -63,7 +63,7 @@ export function registerCastDraftRoutes(app) {
 
   // Draft the profile with the person's LLM: 202 {queued, profile, note} — one LLM call, no image
   // spend (never "free").
-  // {clientToken}: one per click — the same token again answers 200 {duplicate:true} and calls nothing.
+  // {clientToken, expect?} checks the reviewed draft and text. A repeated click still returns 200 and calls nothing.
   app.post('/api/cast/drafts/:id/profile', opts, async (req, reply) => {
     const out = await castSvc.enqueueProfile(req.params.id, req.body);
     return reply.code(out.duplicate ? 200 : 202).send(out);

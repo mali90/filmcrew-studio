@@ -39,9 +39,9 @@ function mount(slots: Slot[], { picked = null, readOnly = false, problem = null,
 } = {}) {
   const onAdd = vi.fn();
   const check = vi.fn();
-  const picks: (CastViewId | null)[] = [];
+  const picks: (string | null)[] = [];
   function Grid({ slots: shown }: { slots: Slot[] }) {
-    const [selected, setSelected] = useState<CastViewId | null>(picked);
+    const [selected, setSelected] = useState<string | null>(picked);
     return (
       <SlotGrid
         slots={shown}
@@ -90,6 +90,18 @@ describe('SlotGrid — what a slot says', () => {
     mount(slotsOf([...THREE, ...EXTRA], ids([...THREE, ...EXTRA])));
     const tagged = screen.getAllByText("Beyond Kling's four").map((tag) => within(tag.closest('li')!).getByRole('button').getAttribute('data-view'));
     expect(tagged).toEqual(['expression', 'back', 'custom']);
+  });
+
+  it('counts pictures actually sent when a separate Front pushes Full body out of the first four', () => {
+    const pictures = [view('i009', 'front'), ...THREE];
+    mount(slotsOf(pictures, ids(pictures)));
+    expect(itemOf(/^full body/i)).toHaveTextContent("Beyond Kling's four");
+    expect(itemOf(/^additional front/i)).not.toHaveTextContent("Beyond Kling's four");
+  });
+
+  it('does not count empty places ahead of a selected expression', () => {
+    mount(slotsOf([EXTRA[0]!], ['i006']));
+    expect(itemOf(/^expression/i)).not.toHaveTextContent("Beyond Kling's four");
   });
 
   it('every picture is the API\'s own and fitted into its square: a portrait keeps its head and its feet', () => {

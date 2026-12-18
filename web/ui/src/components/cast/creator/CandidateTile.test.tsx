@@ -111,6 +111,8 @@ describe('CandidateTile — Try again', () => {
     expect(button, 'not before it has a price').toBeDisabled();
     await waitFor(() => expect(button).toBeEnabled());
     expect(button).toHaveTextContent('≈ $0.05');
+    expect(button).toHaveAccessibleName(/with current settings/i);
+    says('Uses the current brief, style and model.');
     expect(button.parentElement!.closest('button, [role="radio"]')).toBeNull();
     says('1 look × ≈ $0.053 · GPT Image 2.6 Sunburst on fal.ai');
     expect(estimatesIn(seen).map((r) => r.json)).toEqual([{ kind: 'more', imageId: 'i001', count: 1 }]);

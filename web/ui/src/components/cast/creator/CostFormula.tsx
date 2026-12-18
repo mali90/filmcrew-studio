@@ -3,7 +3,7 @@
 // shape makes the whole order unpriced, so the note replaces the figures instead of sitting beside a
 // sum that leaves an image out.
 import clsx from 'clsx';
-import type { ImageShape } from '../../../../../shared/api-types';
+import type { CastBatchBody, ImageShape } from '../../../../../shared/api-types';
 import { usdFine } from '../../../lib/format';
 import { UnknownPriceNote } from '../../ui/UnknownPriceNote';
 
@@ -16,6 +16,8 @@ export interface CostFormulaItem {
 
 export interface CostFormulaProps {
   items: CostFormulaItem[];
+  /** Text-only on the first order. Variations, edits and views also send a reference. */
+  kind?: CastBatchBody['kind'];
   noun: 'look' | 'view' | 'image';
   modelLabel: string;
   providerLabel: string;
@@ -28,7 +30,14 @@ export interface CostFormulaProps {
   className?: string;
 }
 
-export function CostFormula({ items, noun, modelLabel, providerLabel, typS, unknown = false, reportsBilled = false, className }: CostFormulaProps) {
+// Some rates use a sample input allowance. None measures the tokens in the actual request.
+export function inputCostNote(kind: CastBatchBody['kind'] = 'looks') {
+  return kind === 'looks'
+    ? 'The estimate excludes your prompt’s token costs. The provider may charge more.'
+    : 'The estimate excludes token costs for your prompt and reference image. The provider may charge more.';
+}
+
+export function CostFormula({ items, kind, noun, modelLabel, providerLabel, typS, unknown = false, reportsBilled = false, className }: CostFormulaProps) {
   const ordered = items.filter((i) => i.count > 0);
   if (!ordered.length) return null;
   if (unknown || ordered.some((i) => i.perUsd == null)) {
@@ -43,7 +52,7 @@ export function CostFormula({ items, noun, modelLabel, providerLabel, typS, unkn
   return (
     <div className={clsx('tnum space-y-0.5 text-caption text-ink-muted', className)} aria-live="polite">
       <p>{sum} · {modelLabel} on {providerLabel}{typS ? ` · typ. ${typS} s` : ''}</p>
-      <p>Estimates — image models bill by tokens, so the charge can differ slightly.</p>
+      <p>{inputCostNote(kind)}</p>
       {reportsBilled && <p>{providerLabel} reports what each image actually cost — billed amounts replace estimates as they land.</p>}
     </div>
   );

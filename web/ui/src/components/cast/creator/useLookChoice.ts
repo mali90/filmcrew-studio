@@ -39,7 +39,13 @@ export function useLookChoice(draft: CastDraft, { open, onChosen, write }: { ope
     busy.current = true;
     setUsing(true);
     try {
-      await write((d) => ({ hero: image.id, views: setForLook(d, image.id) }));
+      await write((d) => {
+        // Another write may have won before our turn, or during a selection retry.
+        // Even the same choice may have had some views deliberately taken out.
+        if (d.selection.hero === image.id) return null;
+        if (d.selection.hero !== hero) throw new Error('the chosen look changed in another tab. Check the draft and choose again.');
+        return { hero: image.id, views: setForLook(d, image.id) };
+      });
       if (waiting.current) onChosen();
     } catch (e) {
       toast({ kind: 'error', text: `Couldn't use this look — ${wordsOf(e)}` });

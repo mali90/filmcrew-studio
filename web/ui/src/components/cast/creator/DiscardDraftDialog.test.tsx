@@ -7,11 +7,11 @@
 //   · pending work — a batch, or a profile being drafted — turns the button off and says which
 //   · a refusal shows the server's words, reads the draft and the list again, and sends nothing more
 //   · only the draft that went is forgotten by this browser
-import { render, screen, waitFor, within } from '@testing-library/react';
+import { act, render, screen, waitFor, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
-import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
+import { onlineManager, QueryClient, QueryClientProvider } from '@tanstack/react-query';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { changesIn, recordRequests, refusal } from '../../../test/cast';
+import { gate, changesIn, recordRequests, refusal } from '../../../test/cast';
 import { CAST_DRAFT_ID as D, makeCastDraft } from '../../../test/fixtures';
 import { http, HttpResponse, server } from '../../../test/msw';
 import { installStorage } from '../../../test/storage';
@@ -19,7 +19,7 @@ import { DiscardDraftDialog, type DiscardTarget } from './DiscardDraftDialog';
 
 const OTHER = '20261212-120000-0001';
 const target = (over: Partial<DiscardTarget> = {}): DiscardTarget => ({
-  id: D, name: 'Bea', images: 11, done: 9, totals: { ...makeCastDraft().totals, estUsd: 0.5474, submits: 11 }, pending: null, ...over,
+  id: D, updatedAt: makeCastDraft().updatedAt, name: 'Bea', images: 11, done: 9, totals: { ...makeCastDraft().totals, estUsd: 0.5474, submits: 11 }, pending: null, ...over,
 });
 
 /** The dialog over a client that already holds the draft, the list and another draft. */
@@ -28,14 +28,15 @@ function mount(draft: DiscardTarget = target()) {
   for (const key of [['cast-draft', D], ['cast-drafts'], ['cast-draft', OTHER]]) qc.setQueryData(key, {});
   const onClose = vi.fn();
   const onDiscarded = vi.fn();
-  render(
+  const tree = (draft: DiscardTarget) => (
     <QueryClientProvider client={qc}>
       <DiscardDraftDialog open onClose={onClose} draft={draft} onDiscarded={onDiscarded} />
-    </QueryClientProvider>,
+    </QueryClientProvider>
   );
+  const { rerender } = render(tree(draft));
   const box = screen.getByRole('dialog', { name: 'Discard this draft?' });
   const stale = (key: string[]) => qc.getQueryState(key)!.isInvalidated;
-  return { box, stale, onClose, onDiscarded, discard: within(box).getByRole('button', { name: 'Discard draft' }) };
+  return { box, show: (row: DiscardTarget) => rerender(tree(row)), stale, onClose, onDiscarded, discard: within(box).getByRole('button', { name: 'Discard draft' }) };
 }
 const answerDelete = (response: () => Response) => server.use(http.delete('/api/cast/drafts/:id', response));
 
@@ -96,7 +97,7 @@ describe('DiscardDraftDialog — what it sends', () => {
     const { discard, stale, onDiscarded } = mount();
     await userEvent.click(discard);
     await waitFor(() => expect(onDiscarded).toHaveBeenCalledTimes(1));
-    expect(changesIn(seen).map((r) => `${r.method} ${r.path}${r.search}`)).toEqual([`DELETE /api/cast/drafts/${D}?images=11`]);
+    expect(changesIn(seen).map((r) => `${r.method} ${r.path}${r.search}`)).toEqual([`DELETE /api/cast/drafts/${D}?images=11&done=9&updatedAt=${encodeURIComponent(makeCastDraft().updatedAt)}`]);
     expect(stale(['cast-drafts']), 'the Cast page reads its list again').toBe(true);
     expect(localStorage.getItem('kva-cast-last-draft')).toBeNull();
     for (const kept of ['step', 'candidate', 'visit']) expect(localStorage.getItem(`kva-cast-${kept}:${D}`), kept).toBeNull();
@@ -126,4 +127,52 @@ describe('DiscardDraftDialog — what it sends', () => {
     expect(localStorage.getItem('kva-cast-last-draft')).toBe(D);
     expect(discard, 'a person may confirm the new count').toBeEnabled();
   });
+});
+
+it('an offline discard cannot run on reconnect after Keep it', async () => {
+  const seen = recordRequests();
+  answerDelete(() => HttpResponse.json({ deleted: D, images: 11 }));
+  const { discard, onClose, onDiscarded, box } = mount();
+  act(() => onlineManager.setOnline(false));
+  try {
+    await userEvent.click(discard);
+    await userEvent.click(within(box).getByRole('button', { name: 'Keep it' }));
+    expect(onClose).toHaveBeenCalledTimes(1);
+  } finally {
+    act(() => onlineManager.setOnline(true));
+  }
+  await act(async () => { await new Promise((r) => setTimeout(r, 100)); });
+  expect(changesIn(seen)).toHaveLength(0);
+  expect(onDiscarded).not.toHaveBeenCalled();
+});
+
+it('cannot dismiss or submit twice after a real delete has left', async () => {
+  const hold = gate();
+  const seen = recordRequests();
+  server.use(http.delete('/api/cast/drafts/:id', async () => {
+    await hold.opened;
+    return HttpResponse.json({ deleted: D, images: 11 });
+  }));
+  const { discard, box, onClose, onDiscarded } = mount();
+  try {
+    await userEvent.click(discard);
+    await waitFor(() => expect(changesIn(seen)).toHaveLength(1));
+    await userEvent.keyboard('{Escape}');
+    await userEvent.click(within(box).getByRole('button', { name: 'Keep it' }));
+    await userEvent.click(discard);
+    expect(onClose).not.toHaveBeenCalled();
+    expect(changesIn(seen)).toHaveLength(1);
+  } finally { hold.open(); }
+  await waitFor(() => expect(onDiscarded).toHaveBeenCalledTimes(1));
+});
+
+it('a stream update under the open confirmation is not consent to delete a newer revision', async () => {
+  const seen = recordRequests();
+  answerDelete(() => HttpResponse.json({ deleted: D, images: 11 }));
+  const { discard, show, box } = mount();
+  show(target({ updatedAt: '2026-12-18T12:00:00.000Z' }));
+  await userEvent.click(discard);
+  expect(changesIn(seen)).toHaveLength(0);
+  expect(box).toHaveTextContent(/draft changed/i);
+  expect(discard).toBeDisabled();
 });

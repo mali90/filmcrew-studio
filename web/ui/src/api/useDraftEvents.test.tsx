@@ -42,7 +42,15 @@ async function mount(id: string | undefined) {
 }
 
 beforeEach(() => { vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'setInterval', 'clearInterval'] }); });
-afterEach(() => { vi.useRealTimers(); });
+afterEach(() => { vi.useRealTimers(); vi.restoreAllMocks(); });
+
+function visibility() {
+  const state = vi.spyOn(document, 'visibilityState', 'get');
+  return (next: DocumentVisibilityState) => act(async () => {
+    state.mockReturnValue(next);
+    document.dispatchEvent(new Event('visibilitychange'));
+  });
+}
 
 describe('useDraftEvents', () => {
   it('the snapshot seeds the draft query and does not refetch it', async () => {
@@ -137,6 +145,73 @@ describe('useDraftEvents', () => {
     act(() => { vi.advanceTimersByTime(150); });
     expect(countOf(['cast-draft', B])).toBe(1);
     rerender(undefined);
+    expect(MockEventSource.openCount(urlOf(B))).toBe(0);
+  });
+
+  it('a deletion cannot disappear in the debounce window when the tab hides', async () => {
+    const show = visibility();
+    const { emit, countOf } = await mount(A);
+    emit(A, { type: 'draft', draftId: A, status: 'deleted', active: 0, updatedAt: '2026-12-18T00:00:00.000Z' });
+    await show('hidden');
+    act(() => { vi.advanceTimersByTime(200); });
+    expect(countOf(['cast-draft', A])).toBe(1);
+    expect(countOf(['cast-drafts'])).toBe(1);
+  });
+
+  it('if the draft vanished while away and no snapshot comes, one read checks for a 404', async () => {
+    const show = visibility();
+    const { countOf } = await mount(A);
+    await show('hidden');
+    await show('visible');
+    const stream = MockEventSource.instances.get(urlOf(A))!.at(-1)!;
+    act(() => { stream.onerror?.(); stream.onerror?.(); });
+    expect(countOf(['cast-draft', A])).toBe(1);
+    expect(isStreamed(A)).toBe(false);
+  });
+
+  it('hidden tabs release their HTTP connection and pending refetch, then catch up from one new snapshot', async () => {
+    const show = visibility();
+    const { emit, client, countOf, unmount } = await mount(A);
+    expect(isStreamed(A)).toBe(true);
+    emit(A, image(1));
+    await show('hidden');
+    expect(MockEventSource.openCount(urlOf(A))).toBe(0);
+    expect(isStreamed(A), 'the global stream can stand in for this draft').toBe(false);
+    // A late event on the closed stream must not seed the cache or start a new timer.
+    emit(A, { type: 'snapshot', draft: makeCastDraft() });
+    emit(A, image(2));
+    act(() => { vi.advanceTimersByTime(500); });
+    expect(client.getQueryData(['cast-draft', A])).toBeUndefined();
+    expect(countOf(['cast-draft', A])).toBe(0);
+    await show('visible');
+    await show('visible');
+    expect(MockEventSource.openCount(urlOf(A))).toBe(1);
+    expect(isStreamed(A)).toBe(true);
+    const draft = makeCastDraft({ updatedAt: '2026-12-18T00:00:00.000Z' });
+    emit(A, { type: 'snapshot', draft });
+    expect(client.getQueryData(['cast-draft', A])).toEqual({ draft });
+    expect(countOf(['cast-draft-profile', A]), 'the text may have changed while away').toBe(1);
+    unmount();
+    await show('hidden');
+    await show('visible');
+    expect(MockEventSource.openCount(urlOf(A))).toBe(0);
+    expect(isStreamed(A)).toBe(false);
+  });
+
+  it('mounted or navigated in the background, streams only the draft that becomes visible', async () => {
+    const show = visibility();
+    await show('hidden');
+    const { rerender } = await mount(A);
+    expect(MockEventSource.openCount(urlOf(A))).toBe(0);
+    rerender(B);
+    expect(MockEventSource.openCount(urlOf(B))).toBe(0);
+    await show('visible');
+    expect(MockEventSource.openCount(urlOf(A))).toBe(0);
+    expect(MockEventSource.openCount(urlOf(B))).toBe(1);
+    expect([isStreamed(A), isStreamed(B)]).toEqual([false, true]);
+    await show('hidden');
+    rerender(undefined);
+    await show('visible');
     expect(MockEventSource.openCount(urlOf(B))).toBe(0);
   });
 });

@@ -38,8 +38,15 @@ export function readBrief(): CreatorBrief {
   };
 }
 export const writeBrief = (brief: CreatorBrief) => write(BRIEF_KEY, JSON.stringify(brief));
-/** A brief that has become a draft, or that the person is done with: the next readBrief is a blank one. */
-export const clearBrief = () => remove(BRIEF_KEY);
+/** On return from creating a draft, clear only the words that were sent. Another tab can have started
+ *  a new character while the request was out. An explicit Start over needs no comparison. */
+export function clearBrief(sent?: CreatorBrief) {
+  if (sent) {
+    const kept = readBrief();
+    if ((Object.keys(kept) as (keyof CreatorBrief)[]).some((field) => kept[field] !== sent[field])) return;
+  }
+  remove(BRIEF_KEY);
+}
 
 export const readStep = (draftId: string): string | null => read(stepKey(draftId));
 export const writeStep = (draftId: string, step: CreatorStep) => write(stepKey(draftId), step);
@@ -65,15 +72,32 @@ export function readAddedSlots(draftId: string): CastViewRequest[] | null {
     return text && text.length <= LIMITS.viewText ? [{ view, text }] : []; // without its words it cannot be ordered
   });
 }
-export const writeAddedSlots = (draftId: string, added: CastViewRequest[]) => write(slotsKey(draftId), JSON.stringify(added));
+export function writeAddedSlots(draftId: string, added: CastViewRequest[]): boolean {
+  try { localStorage.setItem(slotsKey(draftId), JSON.stringify(added)); return true; } catch { return false; }
+}
 
-/** Paid orders of a draft that nobody has answered for (orders.ts): clientToken → the quote it was clicked at. */
-export type Unanswered = Record<string, string>;
+export function watchAddedSlots(draftId: string, refresh: () => void) {
+  const onChange = (event: StorageEvent) => { if (event.key === null || event.key === slotsKey(draftId)) refresh(); };
+  window.addEventListener('storage', onChange);
+  return () => window.removeEventListener('storage', onChange);
+}
+
+/** The quote fingerprints the request, except for the exact revision the person confirmed.
+ *  Remember both across reloads. Older pages kept only a quote string. */
+export type Unanswered = Record<string, string | { quote: string; expectUpdatedAt: string }>;
 export function readUnanswered(draftId: string): Unanswered {
   let stored: unknown = null;
   try { stored = JSON.parse(read(unansweredKey(draftId)) ?? 'null'); } catch { /* damaged: nothing remembered */ }
   if (!stored || typeof stored !== 'object') return {};
-  return Object.fromEntries(Object.entries(stored).filter(([token, quote]) => CLIENT_TOKEN_RE.test(token) && typeof quote === 'string'));
+  const open: Unanswered = {};
+  for (const [token, order] of Object.entries(stored)) {
+    if (!CLIENT_TOKEN_RE.test(token)) continue;
+    if (typeof order === 'string') open[token] = order;
+    else if (typeof order?.quote === 'string' && typeof order.expectUpdatedAt === 'string') {
+      open[token] = { quote: order.quote, expectUpdatedAt: order.expectUpdatedAt };
+    }
+  }
+  return open;
 }
 export function writeUnanswered(draftId: string, orders: Unanswered) {
   if (Object.keys(orders).length) write(unansweredKey(draftId), JSON.stringify(orders));

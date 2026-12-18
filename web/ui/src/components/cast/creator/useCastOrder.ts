@@ -13,13 +13,13 @@
 //     so instead of offering to repeat it, and the next click is an order of its own;
 //   · until then, a click on anything else first looks what became of it (orders.ts lookUp): one that had landed is
 //     said, and nothing is bought on top of it unseen; only one that never arrived makes way for the new order.
-import { useEffect, useRef, useState, useSyncExternalStore } from 'react';
+import { useEffect, useState, useSyncExternalStore } from 'react';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
 import type { CastBatch, CastBatchBody, CastBatchKind, CastEstimate, CastOrderResult } from '../../../../../shared/api-types';
 import { api, type ApiClientError } from '../../../api/client';
 import { newClientToken } from '../../../lib/client-token';
 import { messageOf } from './common';
-import { hasLanded, holdOrders, inDoubt, isHeld, isRefusal, lookUp, priceOf, sendOrder, watchHolds, type Clicked } from './orders';
+import { hasLanded, holdOrders, inDoubt, isHeld, isRefusal, lookUp, priceOf, RepeatRefusal, sendOrder, watchHolds, type Clicked } from './orders';
 
 /** What the last order had to tell the person. `kind` picks the copy; `message` is the server's words. */
 export interface CastOrderNotice {
@@ -35,7 +35,7 @@ export interface CastOrderNotice {
     | 'already-placed';
   message: string;
   hint?: string;
-  /** 'unconfirmed' only: the click nobody answered for, which is what retry() repeats. */
+  /** The click nobody answered for, also kept if the check before Retry could not be made. */
   click?: Clicked;
 }
 
@@ -95,9 +95,13 @@ const earlierWentThrough = ({ kind }: CastBatch): CastOrderNotice => ({
   kind: 'already-placed',
   message: `Your earlier order had gone through after all — ${whereIts(kind)}. Nothing more was bought: click again if you want this one, too.`,
 });
+const NO_NEW_ORDER = 'No new order was sent. An earlier order may already have gone through.';
 const notLookedUp = (e: unknown): CastOrderNotice => ({
-  kind: 'rejected', message: `an earlier order was never answered, and it could not be checked (${messageOf(e)}), so nothing was bought`, hint: 'try again in a moment',
+  kind: 'rejected', message: NO_NEW_ORDER, hint: `Couldn’t check the draft (${messageOf(e)}). Try again in a moment.`,
 });
+const STILL_MOVING: CastOrderNotice = {
+  kind: 'rejected', message: NO_NEW_ORDER, hint: 'More orders are arriving. Check the draft and try again.',
+};
 
 export function useCastOrder({ draftId, body, enabled, updatedAt, batches = [], landing = null }: UseCastOrderInput): UseCastOrder {
   const qc = useQueryClient();
@@ -122,10 +126,8 @@ export function useCastOrder({ draftId, body, enabled, updatedAt, batches = [], 
   const shown = priceOf(estimate);
 
   const held = useSyncExternalStore(watchHolds, () => isHeld(draftId));
-  const [ordering, setOrdering] = useState(false);
   const [last, setNotice] = useState(landing);
   const notice = last?.click && hasLanded(batches, last.click.token) ? wentThrough(last.click) : last;
-  const busy = useRef(false); // the guard itself: `ordering` is only seen by the next render
 
   /** A new order waits until it is known what became of earlier ones. What there is to say instead of placing it,
    *  or null when none of them ever arrived. */
@@ -138,43 +140,79 @@ export function useCastOrder({ draftId, body, enabled, updatedAt, batches = [], 
     } catch (e) { return notLookedUp(e); }
   };
 
-  /** `isRepeat`: the person meant a new order, but it is one nobody has answered for yet. `after`: the keys of other
-   *  orders nobody has answered for, which this one has to wait for. */
-  const send = async (clicked: Clicked, { isRepeat = false, after = [] }: { isRepeat?: boolean; after?: string[] } = {}): Promise<CastOrderResult | null> => {
-    if (busy.current || !draftId || isHeld(draftId)) return null;
-    busy.current = true;
-    holdOrders(draftId, Date.now());
-    setOrdering(true);
+  /** A new click may turn out to be a repeat. Retry already has its token. Both must settle all OTHER
+   *  unanswered orders before sending this one. */
+  const send = async (order: Omit<Clicked, 'token'> & { token?: string }): Promise<CastOrderResult | null> => {
+    if (!draftId || isHeld(draftId)) return null;
+    const release = holdOrders(draftId, Date.now());
+    if (!release) return null;
+    let clicked: Clicked | undefined;
+    let checked = false;
     setNotice(null);
     try {
-      const instead = after.length ? await lookFirst(draftId, after) : null;
-      if (instead) { setNotice(instead); return null; }
-      const result = await sendOrder(draftId, clicked);
-      if (result.duplicate && isRepeat) setNotice(ALREADY_PLACED);
+      // Another tab can send an order during a lookup. Re-read the shared keys after each answer,
+      // keeping any repeat's own key. If they keep moving, stop rather than chase them forever.
+      let open = inDoubt(draftId, order.quote, batches, order.token);
+      // A repeat after a reload may come from a renamed draft. The quote still
+      // matches, but the original revision must also travel with its key.
+      const original = (token: string): Clicked => ({
+        ...order, token, expectUpdatedAt: order.token ? order.expectUpdatedAt : open.revision ?? order.expectUpdatedAt,
+      });
+      for (let reads = 0; open.others.length; reads += 1) {
+        const instead = reads < 3 ? await lookFirst(draftId, open.others) : STILL_MOVING;
+        if (instead) {
+          // A same-quote button can be repeating an earlier click too. Keep that click's
+          // exact price, request and revision while another key cannot be checked.
+          const click = open.same && (notice?.click?.token === open.same ? notice.click : original(open.same));
+          setNotice(instead.kind === 'rejected' && click ? { ...instead, click } : instead);
+          return null;
+        }
+        open = inDoubt(draftId, order.quote, batches, open.same);
+      }
+      clicked = original(open.same ?? newClientToken());
+      const result = await sendOrder(draftId, clicked, !!open.same);
+      if (result.duplicate && open.same && !order.token) setNotice(ALREADY_PLACED);
       return result;
-    } catch (e) {
-      if (!isRefusal(e)) {
+    } catch (error) {
+      const e = error instanceof RepeatRefusal ? error.refusal : error;
+      if (!clicked) {
+        setNotice(notLookedUp(e));
+      } else if (!isRefusal(e)) {
         setNotice(unconfirmed(e, clicked));
-      } else if (e.status !== 409) {
-        setNotice(rejected(e));
       } else {
-        // Every price on this draft is in doubt now. Reading them again starts before the notice is
-        // shown and ends before the button opens, so the old figure is never on offer again.
-        const repriced = qc.invalidateQueries({ queryKey: ['cast-draft-estimate', draftId] });
-        setNotice(priceChanged(e));
-        await repriced;
-        // A 409 is also how a busy draft answers (a terminal command holds it). The same quote again
-        // is the same order: nothing about it changed, so only the server's own words are true.
-        if (qc.getQueryData<CastEstimate>(priceKey)?.quote === clicked.quote) setNotice(rejected(e));
+        // Every price on this draft is in doubt after a 409. Start reading them again before
+        // showing any notice, and finish before opening the button.
+        const repriced = e.status === 409 ? qc.invalidateQueries({ queryKey: ['cast-draft-estimate', draftId] }) : null;
+        if (error instanceof RepeatRefusal) {
+          // The server can refuse a repeat before it sees the token. A failed read still
+          // leaves the first order in doubt, with the very same Retry button.
+          const result = await lookUp(draftId, [clicked.token]).catch(() => null);
+          if (result) {
+            checked = true;
+            qc.setQueryData(['cast-draft', draftId], { draft: result.draft });
+          }
+          if (!result || result.landed) {
+            setNotice(result ? wentThrough(clicked) : unconfirmed(error, clicked));
+            await repriced;
+            return null;
+          }
+        }
+        if (!repriced) setNotice(rejected(e));
+        else {
+          setNotice(priceChanged(e));
+          await repriced;
+          // A busy draft can answer 409 too. If the revision AND quote held, the order didn't change.
+          const fresh = qc.getQueryData<CastEstimate>(priceKey);
+          if (fresh?.quote === clicked.quote && fresh.updatedAt === clicked.expectUpdatedAt) setNotice(rejected(e));
+        }
       }
       return null;
     } finally {
       // Whatever came back, read the draft again: an order nobody confirmed shows up there if it
       // landed, and a refusal may mean this page was showing an older draft.
-      void qc.invalidateQueries({ queryKey: ['cast-draft', draftId] });
+      if (!checked) void qc.invalidateQueries({ queryKey: ['cast-draft', draftId] });
       void qc.invalidateQueries({ queryKey: ['cast-drafts'] });
-      busy.current = false;
-      setOrdering(false);
+      release();
     }
   };
 
@@ -187,14 +225,9 @@ export function useCastOrder({ draftId, body, enabled, updatedAt, batches = [], 
       : isRefusal(priceQ.error) ? priceQ.error.message
         : `The price could not be read (${messageOf(priceQ.error)}) — asking again.`,
     // Only what is on the button right now can be bought: no current price, no order.
-    order: async () => {
-      if (!draftId || !estimate || !body) return null;
-      const { quote } = estimate;
-      const { same, others } = inDoubt(draftId, quote, batches);
-      return send({ body, shown, quote, token: same ?? newClientToken() }, same ? { isRepeat: true } : { after: others });
-    },
-    retry: async () => (last?.click ? send(last.click) : null),
-    ordering: ordering || held,
+    order: async () => (estimate && body ? send({ body, shown, quote: estimate.quote, expectUpdatedAt: estimate.updatedAt }) : null),
+    retry: async () => (notice?.click ? send(notice.click) : null),
+    ordering: held,
     notice,
   };
 }

@@ -6,7 +6,7 @@ import { useRef } from 'react';
 import { useLocation, useNavigate } from 'react-router-dom';
 import { useQueryClient } from '@tanstack/react-query';
 import type { ActionKind, GlobalEvent } from '../../../shared/api-types';
-import { api } from '../api/client';
+import { draftQuery } from '../api/draft-query';
 import { isOpening } from '../components/cast/creator/first-batch';
 import { useToast } from '../components/ui/Toast';
 import { knownDraftName } from '../lib/draft-name';
@@ -36,7 +36,7 @@ export function useCastToasts() {
     if (!ready || !href || watching()) return;
 
     const name = knownDraftName(qc, draftId)
-      ?? await qc.fetchQuery({ queryKey: ['cast-draft', draftId], queryFn: () => api.castDraft(draftId) }).then((r) => r.draft.brief.name, () => '');
+      ?? await qc.fetchQuery(draftQuery(draftId)).then((r) => r.draft.brief.name, () => '');
     if (watching()) return; // they went there while its name was read
     toast({ kind: 'success', text: `${name || 'Your character'}'s ${ready}.`, actionLabel: 'Open', onAction: () => navigate(href) });
   };

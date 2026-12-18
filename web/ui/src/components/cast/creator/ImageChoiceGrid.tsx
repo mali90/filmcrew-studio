@@ -51,6 +51,7 @@ export function ImageChoiceGrid({ label, groups, value, onChange, terms = null, 
   const tiles = groups.flatMap((g) => g.tiles);
   const { groupProps, itemProps } = useGridRadio(COLUMNS, {
     count: tiles.length,
+    indexInGrid: groups.flatMap((g) => g.tiles.map((_, i) => i)),
     selected: tiles.findIndex((t) => t.id === value),
     onSelect: (i) => onChange(tiles[i]!.id),
     isDisabled: (i) => !tiles[i]!.usable,

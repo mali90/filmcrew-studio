@@ -758,6 +758,35 @@ test('the set stays in send order, whatever arrives first; what shows no view co
   assert.deepEqual(viewsOf(await foldJournals(first, draftDir, dead)), ['i005', 'i004', 'i003', 'i002']);
 });
 
+test('different custom views both join and a redraw replaces only the take with matching words', P, async () => {
+  const { draft, draftDir } = await plannedViews([]);
+  let d = draft;
+  const order = async (...words) => {
+    const views = words.map((text) => ({ view: 'custom', text }));
+    const { request, draftPatch } = planBatch(d, { kind: 'views', heroId: 'i001', views }, { caps: caps(), prices: PRICES, now: NOW });
+    await writeRequest(draftDir, request);
+    await arrive(draftDir, request.batchId, request.items.map((i) => i.imageId));
+    d = await foldJournals(merge(d, draftPatch), draftDir, dead);
+    return viewsOf(d);
+  };
+  assert.deepEqual(await order('waving', 'asleep'), ['i003', 'i004']);
+  assert.deepEqual(await order('waving'), ['i005', 'i004'], 'the other custom view stays in its place');
+  assert.deepEqual(await foldJournals(d, draftDir, dead), d);
+});
+
+test('a separately drawn front counts against capacity, from ordering until arrival, but redraws fit', P, async () => {
+  const { draft, draftDir } = await plannedViews([['front', 'three-quarter', 'profile', 'full-body', 'expression', 'back']]);
+  const order = (d, view) => planBatch(d, { kind: 'views', heroId: 'i001', views: [view] }, { caps: caps(), prices: PRICES, now: NOW });
+  await arrive(draftDir, 'b002', ['i003', 'i004', 'i005', 'i006', 'i007', 'i008']);
+  const done = await foldJournals(draft, draftDir, dead);
+  assert.deepEqual(viewsOf(done), ['i003', 'i004', 'i005', 'i006', 'i007', 'i008']);
+  for (const d of [draft, done]) {
+    assert.throws(() => order(d, { view: 'custom', text: 'waving' }), (e) => e.statusCode === 400 && /at most 7/.test(e.message));
+    assert.equal(order(d, { view: 'front' }).request.items.length, 1);
+    assert.equal(order(d, { view: 'profile' }).request.items.length, 1);
+  }
+});
+
 test('a view the 7-reference cap has no room for stays beside the set — an extended character\'s own references count; a redraw always fits', P, async () => {
   const { draft, draftDir } = await newDraft({
     kind: 'extend', brief: { style: '3d-animated' }, target: { slug: 'ann', name: 'Ann', heroRef: 'ann-01.png', existingRefs: ['ann-01.png', 'ann-02.png', 'ann-03.png', 'ann-04.png', 'ann-05.png'] },
@@ -766,15 +795,17 @@ test('a view the 7-reference cap has no room for stays beside the set — an ext
     ...draft, seq: { ...draft.seq, image: 1 }, selection: { hero: 'i001', views: [], descriptions: {} },
     images: [{ id: 'i001', batchId: null, role: 'existing', view: null, parentId: null, file: 'images/i001.png', prompt: null, status: 'done', error: null, provenance: { source: 'existing', submits: 0 } }],
   };
-  const order = async (bid, ids, views) => {
-    const { request, draftPatch } = planBatch(d, { kind: 'views', heroId: 'i001', views: views.map((view) => ({ view })) }, { caps: caps(), prices: PRICES, now: NOW });
+  const order = async (bid, ids, views, atOrder = d) => {
+    const { request, draftPatch } = planBatch(atOrder, { kind: 'views', heroId: 'i001', views: views.map((view) => ({ view })) }, { caps: caps(), prices: PRICES, now: NOW });
     await writeRequest(draftDir, request);
     await arrive(draftDir, bid, ids);
     d = await foldJournals(merge(d, draftPatch), draftDir, dead);
     return viewsOf(d);
   };
   assert.deepEqual(await order('b001', ['i002', 'i003'], ['profile', 'full-body']), ['i002', 'i003'], '5 + 2 = 7; her own look is one of the five');
-  assert.deepEqual(await order('b002', ['i004'], ['back']), ['i002', 'i003'], 'an eighth stays beside');
+  await assert.rejects(order('b002', ['i004'], ['back']), (e) => e.statusCode === 400 && /at most 7/.test(e.message));
+  const room = { ...d, selection: { ...d.selection, views: ['i002'] } };
+  assert.deepEqual(await order('b002', ['i004'], ['back'], room), ['i002', 'i003'], 'if the person filled the set after ordering, an eighth stays beside');
   assert.equal(d.images.find((x) => x.id === 'i004').status, 'done');
   assert.deepEqual(await order('b003', ['i005'], ['profile']), ['i005', 'i003']);
 });

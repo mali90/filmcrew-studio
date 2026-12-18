@@ -22,11 +22,12 @@
 //     that draft still exists
 import { act, fireEvent, screen, waitFor, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
-import { afterEach, beforeEach, describe, expect, it } from 'vitest';
-import type { CastImageModelsResponse, CreateCastDraftBody } from '../../../shared/api-types';
+import { afterEach, beforeEach, describe, expect, it, onTestFinished, vi } from 'vitest';
+import type { CastDraft, CastImageModelsResponse, CreateCastDraftBody } from '../../../shared/api-types';
+import { api } from '../api/client';
 import { http, HttpResponse, server } from '../test/msw';
-import { CAST_DRAFT_ID as D, CAST_IMAGE_MODELS, SETUP_COMPLETE, makeCastDraft, makeCastEstimate } from '../test/fixtures';
-import { armBatches, changesIn, estimatesIn, ordersIn, quotesItself, recordRequests, requestsTo, TOKEN } from '../test/cast';
+import { CAST_DRAFT_ID as D, CAST_IMAGE_MODELS, SETUP_COMPLETE, makeCastDraft, makeCastEstimate, makeCastProfile } from '../test/fixtures';
+import { accepted, armBatches, changesIn, estimatesIn, gate, ordersIn, quotesItself, recordRequests, requestsTo, TOKEN } from '../test/cast';
 import { pageText, textWith, wholeText } from '../test/text';
 import { PAID_CONFIRMED, installStorage } from '../test/storage';
 import { arrivedAt, focusedOnStep, pricedButton, renderCreator, stepButton, stepHeading } from '../test/creator';
@@ -35,14 +36,16 @@ const WHO = 'A night-shift baker who sings to her dough';
 const generate = (n = 4) => new RegExp(`^generate ${n} looks?\\b`, 'i');
 const describeThem = (text = WHO) => userEvent.type(screen.getByLabelText(/who are they/i), text);
 /** The create route: the new draft, empty (the server answers the order before any image lands). */
-function createsDraft() {
+function createsDraft(over: Partial<CastDraft> = {}, wait?: Promise<void>) {
   let draft = makeCastDraft({ images: [], batches: [] });
   server.use(
     http.post('/api/cast/drafts', async ({ request }) => {
       const brief = (await request.json()) as CreateCastDraftBody;
+      await wait;
       draft = makeCastDraft({
         images: [], batches: [], model: brief.model ?? 'gpt-image-2.6-sunburst@fal',
         brief: { name: brief.name ?? '', description: brief.description, look: brief.look ?? '', style: brief.style ?? '3d-animated' },
+        ...over,
       });
       return HttpResponse.json({ draft }, { status: 201 });
     }),
@@ -86,7 +89,7 @@ describe('CastCreator — Describe, before a click', () => {
     await describeThem();
     await waitFor(() => expect(button()).toBeEnabled());
     expect(screen.getByText(wholeText('4 looks × ≈ $0.053 · GPT Image 2.6 Sunburst on fal.ai'))).toBeInTheDocument();
-    expect(screen.getByText(wholeText('Estimates — image models bill by tokens, so the charge can differ slightly.'))).toBeInTheDocument();
+    expect(screen.getByText(wholeText('The estimate excludes your prompt’s token costs. The provider may charge more.'))).toBeInTheDocument();
   });
 
   it('looks per batch and the model change the order and its price', async () => {
@@ -165,6 +168,27 @@ describe('CastCreator — the first batch', () => {
     expect(order_.indexOf('POST /api/cast/drafts')).toBeLessThan(order_.findIndex((r) => r.endsWith('/batches')));
   });
 
+  it('a truncated lookup after a lost first order keeps the person on that draft with the same Retry', async () => {
+    const seen = recordRequests();
+    createsDraft();
+    armBatches({ order: (n, body) => n === 1 ? HttpResponse.error() : accepted(body) });
+    // Exercise the continuation itself even if the API client recognises most broken answers.
+    const read = vi.spyOn(api, 'castDraft').mockResolvedValueOnce({ draft: {} as CastDraft });
+    onTestFinished(() => { read.mockRestore(); });
+    renderCreator('/cast/new');
+    await stepHeading('describe');
+    await describeThem();
+    await userEvent.click(await pricedButton(generate(), '≈ $0.21'));
+    await arrivedAt(`/cast/drafts/${D}`);
+    await focusedOnStep('describe');
+    expect(screen.getByRole('alert')).toHaveTextContent('the order may have been accepted');
+    await userEvent.click(await pricedButton(/^retry 4 looks\b/i, '≈ $0.21'));
+    await focusedOnStep('look');
+    expect(requestsTo(seen, 'POST', '/api/cast/drafts')).toHaveLength(1);
+    expect(ordersIn(seen)).toHaveLength(2);
+    expect(ordersIn(seen)[1]!.json).toEqual(ordersIn(seen)[0]!.json);
+  });
+
   it('a double click is one draft and one order', async () => {
     const seen = recordRequests();
     createsDraft();
@@ -239,6 +263,21 @@ describe('CastCreator — the first batch', () => {
     await waitFor(() => expect(ordersIn(seen)).toHaveLength(1));
   });
 
+  it.each([{ updatedAt: '2026-12-12T12:00:00.000Z' }, { model: 'gpt-image-2.6-flare@fal' }, { provider: 'segmind' }])(
+    'an estimate at the same price for a different draft revision or model (%j) buys nothing', async (change) => {
+      const seen = recordRequests();
+      createsDraft();
+      armBatches({ estimate: (n, body) => HttpResponse.json(makeCastEstimate(body, n === 1 ? change : {})) });
+      renderCreator('/cast/new');
+      await stepHeading('describe');
+      await describeThem();
+      await userEvent.click(await pricedButton(generate(), '≈ $0.21'));
+      await arrivedAt(`/cast/drafts/${D}`);
+      expect(ordersIn(seen)).toHaveLength(0);
+      await focusedOnStep('describe');
+      expect(screen.getByRole('alert')).toHaveTextContent('nothing was bought');
+    });
+
   it('a model with no rate on file says so — and still buys', async () => {
     server.use(http.get('/api/cast/image-models', () => HttpResponse.json(unpriced)));
     const seen = recordRequests();
@@ -255,7 +294,83 @@ describe('CastCreator — the first batch', () => {
   });
 });
 
+describe('CastCreator — the custom model shown before the first order', () => {
+  const model = 'custom@fal';
+  const endpoint = { provider: 'fal', family: 'gpt-image', t2i: 'studio/portrait', edit: 'studio/portrait/edit' };
+  const catalog = (current = endpoint): CastImageModelsResponse => ({
+    ...CAST_IMAGE_MODELS, default: model,
+    custom: { ...current, ready: true, error: null, models: [{ id: model, provider: 'fal', providerLabel: 'fal.ai', available: true, prices: null }] },
+  });
+  async function first(saved = endpoint) {
+    const seen = recordRequests();
+    createsDraft({ custom: saved });
+    server.use(http.get('/api/cast/image-models', () => HttpResponse.json(catalog())));
+    armBatches({ estimate: (_n, body) => HttpResponse.json(makeCastEstimate(body, { model, estUsd: null, perImage: [null, null, null, null], unknownPrice: true })) });
+    const { client } = renderCreator('/cast/new');
+    await stepHeading('describe');
+    await describeThem();
+    expect(screen.getByText(textWith('per-image rate on file for Custom model (studio/portrait)'))).toBeInTheDocument();
+    await userEvent.click(await pricedButton(generate(), 'rate not on file'));
+    return { seen, client };
+  }
+
+  it('the settings change while the confirmation is up, at the same unknown price', async () => {
+    localStorage.removeItem('kva-paid-confirmed');
+    const { client, seen } = await first();
+    const dialog = await screen.findByRole('dialog');
+    server.use(http.get('/api/cast/image-models', () => HttpResponse.json(catalog({ ...endpoint, family: 'nano-banana' }))));
+    await act(() => client.invalidateQueries({ queryKey: ['cast-image-models'] }));
+    await userEvent.click(within(dialog).getByRole('button', { name: 'Continue' }));
+    await waitFor(() => expect(screen.getByRole('alert')).toHaveTextContent('nothing was bought'));
+    expect(changesIn(seen)).toEqual([]);
+    expect(localStorage.getItem('kva-paid-confirmed')).toBeNull();
+  });
+
+  it.each([{ t2i: 'studio/other' }, { family: 'nano-banana' }, { edit: 'studio/other/edit' }])(
+    'the draft captured different settings (%j), so the first click buys nothing', async (change) => {
+      const { seen } = await first({ ...endpoint, ...change });
+      await arrivedAt(`/cast/drafts/${D}`);
+      expect(ordersIn(seen)).toHaveLength(0);
+      await focusedOnStep('describe');
+      expect(screen.getByRole('alert')).toHaveTextContent('nothing was bought');
+      await userEvent.click(await pricedButton(generate(), 'rate not on file'));
+      await focusedOnStep('look');
+      expect(ordersIn(seen)).toHaveLength(1);
+    });
+
+  it('the draft captured precisely those settings, so one click still buys it', async () => {
+    const { seen } = await first();
+    await arrivedAt(`/cast/drafts/${D}`);
+    await focusedOnStep('look');
+    expect(ordersIn(seen)).toHaveLength(1);
+    expect(requestsTo(seen, 'POST', '/api/cast/drafts')[0]!.json).not.toHaveProperty('custom');
+  });
+});
+
 describe('CastCreator — the unsaved brief', () => {
+  it.each(['looks', 'profile'])('creating a draft for %s cannot clear words written in another tab while the request is out', async (step) => {
+    const seen = recordRequests();
+    const wait = gate();
+    createsDraft({}, wait.opened);
+    armBatches();
+    server.use(http.get('/api/cast/drafts/:id/profile', () => HttpResponse.json(makeCastProfile())));
+    const brief = { name: 'Bea', description: WHO, look: '', style: 'anime', model: null };
+    localStorage.setItem('kva-cast-brief', JSON.stringify(brief));
+    renderCreator('/cast/new');
+    await stepHeading('describe');
+    if (step === 'profile') {
+      await userEvent.click(stepButton('Profile'));
+      await userEvent.click(await screen.findByRole('button', { name: 'Write it yourself' }));
+    } else await userEvent.click(await pricedButton(generate(), '≈ $0.21'));
+    await waitFor(() => expect(requestsTo(seen, 'POST', '/api/cast/drafts')).toHaveLength(1));
+    const newer = JSON.stringify({ ...brief, look: 'a red scarf' });
+    localStorage.setItem('kva-cast-brief', newer);
+    wait.open();
+    await arrivedAt(`/cast/drafts/${D}`);
+    expect(localStorage.getItem('kva-cast-brief')).toBe(newer);
+    expect(ordersIn(seen)).toHaveLength(step === 'looks' ? 1 : 0);
+  });
+
   it('survives a reload, and Start over clears it', async () => {
     const first = renderCreator('/cast/new');
     await stepHeading('describe');

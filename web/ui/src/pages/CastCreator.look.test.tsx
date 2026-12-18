@@ -11,13 +11,13 @@
 //     {kind:'looks', count:4} — each order carries the quote of exactly its own body
 //   · refused: who refused, and that it may still bill · unconfirmed: 'Outcome unknown' with a free
 //     'Check again' that only retrieves — and NOTHING is ever re-sent on its own · rejected: 'Try
-//     again' with a price · queued: 'Cancel' ("Not sent yet — cancelling costs nothing.")
+//     again' with a price · queued: 'Cancel' ("No charge if cancelled before sending. Images already sent may still bill.")
 import { fireEvent, screen, waitFor, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import type { CastDraft, CastImage } from '../../../shared/api-types';
 import { http, HttpResponse, server } from '../test/msw';
-import { CAST_DRAFT_ID as D, makeCastBatch, makeCastDraft, makeCastImage } from '../test/fixtures';
+import { CAST_DRAFT_ID as D, CAST_IMAGE_MODELS, makeCastBatch, makeCastDraft, makeCastEstimate, makeCastImage } from '../test/fixtures';
 import { accepted, armBatches, changesIn, orderedBody, ordersIn, quotesItself, recordRequests, requestsTo } from '../test/cast';
 import { textWith } from '../test/text';
 import { PAID_CONFIRMED, installStorage } from '../test/storage';
@@ -90,6 +90,32 @@ describe('CastCreator — choosing a look', () => {
 });
 
 describe('CastCreator — more looks and changes', () => {
+  it.each(['removed', 'incomplete', 'replaced'])('keeps the draft’s own custom model when its settings are %s', async (state) => {
+    const seen = recordRequests();
+    const model = 'custom@fal';
+    const saved = { provider: 'fal', family: 'gpt-image', t2i: 'studio/first', edit: null };
+    const custom = state === 'removed' ? null : {
+      family: 'gpt-image', t2i: state === 'incomplete' ? null : 'studio/second', edit: null,
+      ready: state === 'replaced', error: state === 'incomplete' ? 'missing endpoint' : null,
+      models: [{ id: model, provider: 'fal', providerLabel: 'fal.ai', prices: null, available: true }],
+    };
+    server.use(
+      http.get('/api/cast/image-models', () => HttpResponse.json({ ...CAST_IMAGE_MODELS, custom })),
+      http.patch('/api/cast/drafts/:id', () => HttpResponse.json({ draft: fourLooks() })),
+    );
+    armBatches({ estimate: (_n, body) => HttpResponse.json(makeCastEstimate(body, { model, estUsd: null, unknownPrice: true, perImage: [null] })) });
+    await openLook(fourLooks({ model, custom: saved }));
+    await userEvent.click(await screen.findByRole('button', { name: 'Options' }));
+    expect(changesIn(seen)).toEqual([]);
+    const own = screen.getByRole('radio', { name: /custom model \(studio\/first\)/i });
+    expect(own).toBeEnabled();
+    expect(own).toHaveAttribute('aria-checked', 'true');
+    const buy = await pricedButton(/^generate 4 more looks\b/i, 'rate not on file');
+    await userEvent.click(buy);
+    await waitFor(() => expect(ordersIn(seen)).toHaveLength(1));
+    expect(changesIn(seen)).toEqual(ordersIn(seen));
+  });
+
   it('4 more like this orders variations of the chosen look, at the price shown', async () => {
     const seen = recordRequests();
     armBatches();
@@ -175,7 +201,7 @@ describe('CastCreator — looks that did not simply arrive', () => {
     server.use(http.post('/api/cast/drafts/:id/batches/:bid/cancel', () => HttpResponse.json({ cancelled: true, state: 'cancelled' })));
     await openLook(troubled());
     expect((await screen.findAllByText(textWith('Queued'))).length).toBeGreaterThan(0);
-    expect(screen.getByText(textWith('Not sent yet — cancelling costs nothing.'))).toBeInTheDocument();
+    expect(screen.getByText(textWith('No charge if cancelled before sending. Images already sent may still bill.'))).toBeInTheDocument();
     await userEvent.click(screen.getByRole('button', { name: /^cancel\b/i }));
     await waitFor(() => expect(requestsTo(seen, 'POST', `/api/cast/drafts/${D}/batches/b003/cancel`)).toHaveLength(1));
     expect(requestsTo(seen, 'POST', `/api/cast/drafts/${D}/batches/b003/cancel`)[0]!.body).toBe('');

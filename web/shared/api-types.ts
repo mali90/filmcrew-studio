@@ -369,7 +369,13 @@ export interface CastImageModelsResponse {
 }
 
 export interface CreateCastDraftBody { kind?: 'scratch'; name?: string; description: string; look?: string; style?: string | null; model?: string }
-export interface PatchCastDraftBody { brief?: { name?: string; description?: string; look?: string }; style?: string | null; model?: string }
+interface CastDraftEdit { brief?: { name?: string; description?: string; look?: string }; style?: string | null; model?: string }
+export interface PatchCastDraftBody extends CastDraftEdit {
+  /** The values these fields replace. A change to a different field never conflicts. */
+  expect?: CastDraftEdit;
+  /** A previous edit with no answer, which may already be on the draft. */
+  pending?: CastDraftEdit;
+}
 
 export interface CastViewRequest { view: CastViewId; expression?: string; text?: string }
 /** A batch body — what POST …/estimate prices and POST …/batches buys (validateBatchBody). A model or
@@ -382,7 +388,12 @@ export type CastBatchBody =
   | { kind: 'views'; heroId: string; views: CastViewRequest[] }
   | { kind: 'retrieve'; imageIds?: string[] };
 /** The paid order: the estimate body plus the quote that estimate returned and one token per click. */
-export type CastOrderBody = CastBatchBody & { quote: string; clientToken: string };
+export type CastOrderBody = CastBatchBody & {
+  quote: string;
+  clientToken: string;
+  /** The revision on the paid button. Already accepted tokens still return their original batch. */
+  expectUpdatedAt?: string;
+};
 
 /** POST …/estimate. `estUsd` null + `unknownPrice` = no rate on file — never 0. */
 export interface CastEstimate {
@@ -426,6 +437,8 @@ export interface CastProfileView {
 export interface CastProfileBody { markdown: string; expect?: string | null; pending?: string }
 /** `textRev`: what the draft holds now, so the next edit can be based on it without a read. */
 export interface CastProfileSaved { draft: CastDraft; textRev: string | null }
+/** Brief and profile the person reviewed before asking for a new profile. */
+export interface CastProfileExpect { updatedAt: string; textRev: string | null }
 /** POST …/profile: one LLM call, no image spend (never "free"); a repeated clientToken is a duplicate. */
 export type CastProfileDraftResult =
   | { duplicate?: undefined; queued: { id: string; position: number }; profile: CastDraft['profile']; note: string }

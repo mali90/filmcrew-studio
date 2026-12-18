@@ -5,8 +5,7 @@
 // SPEC (A3-2, ux-spec §5.2):
 //   · one shape: '4 looks × ≈ $0.053 · GPT Image 2.6 Sunburst on fal.ai' ('1 look' for one)
 //   · mixed: '3 views — 2 square × ≈ $0.053 + 1 portrait × ≈ $0.041 · GPT Image 2.6 Sunburst on fal.ai'
-//   · always, as its own sentence: 'Estimates — image models bill by tokens, so the charge can differ
-//     slightly.'
+//   · disclose which input charges the estimate does not account for
 //   · reportsBilled adds '{Provider} reports what each image actually cost — billed amounts replace
 //     estimates as they land.'
 //   · ' · typ. 35 s' only when a time was measured (typS)
@@ -17,7 +16,7 @@ import { describe, expect, it } from 'vitest';
 import { pageText, wholeText } from '../../../test/text';
 import { CostFormula, type CostFormulaProps } from './CostFormula';
 
-const ESTIMATES = 'Estimates — image models bill by tokens, so the charge can differ slightly.';
+const ESTIMATES = 'The estimate excludes your prompt’s token costs. The provider may charge more.';
 const base: CostFormulaProps = {
   items: [{ shape: 'square', count: 4, perUsd: 0.0527 }], noun: 'look',
   modelLabel: 'GPT Image 2.6 Sunburst', providerLabel: 'fal.ai',
@@ -49,6 +48,12 @@ describe('CostFormula', () => {
     expect(screen.getByText(wholeText(ESTIMATES))).toBeInTheDocument();
     rerender(<CostFormula {...base} noun="image" items={[{ shape: 'square', count: 1, perUsd: 0.0414 }]} reportsBilled providerLabel="Segmind" />);
     expect(screen.getByText(wholeText(ESTIMATES))).toBeInTheDocument();
+  });
+
+  it.each(['more', 'edit', 'restyle', 'views'] as const)('names both excluded inputs before a %s purchase', (kind) => {
+    render(<CostFormula {...base} kind={kind} />);
+    expect(screen.getByText(wholeText('The estimate excludes token costs for your prompt and reference image. The provider may charge more.'))).toBeInTheDocument();
+    expect(pageText()).not.toMatch(/slightly/);
   });
 
   it('says billed amounts will replace estimates only where the provider reports them', () => {

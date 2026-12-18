@@ -48,6 +48,13 @@ describe('castSpendLabel', () => {
     expect(castSpendLabel(totals({ billedUsd: 0.36, submits: 7 }))).toBe('$0.36');
   });
 
+  it('preserves positive charges that would round to zero cents, including each part of a mixed total', () => {
+    expect(castSpendLabel(totals({ billedUsd: 0.003, submits: 1 }))).toBe('$0.003');
+    expect(castSpendLabel(totals({ billedUsd: 0.003, estUsd: 0.004, submits: 2 }))).toBe('$0.003 billed + ≈ $0.004 est.');
+    expect(castSpendLabel(totals({ estUsd: 0.0001, submits: 1 }))).toBe('≈ $0.0001');
+    expect(castSpendLabel(totals({ billedUsd: 0.005, submits: 1 }))).toBe('$0.01');
+  });
+
   it('an image with no known price is said, never counted as nothing', () => {
     expect(castSpendLabel(totals({ estUsd: 0.2108, unpriced: true, submits: 5 }))).toBe('≈ $0.21 + unpriced images');
     const only = castSpendLabel(totals({ unpriced: true, submits: 2 }));
@@ -72,6 +79,11 @@ describe('mayHaveBilledLabel', () => {
       .toBe('≈ $0.11 of that — 1 refused, 1 unconfirmed');
     expect(mayHaveBilledLabel(totals({ estUsd: 0.0527, mayHaveBilledUsd: 0.0527, submits: 1, counts: { refused: 1, unconfirmed: 0 } })))
       .toBe('≈ $0.05 of that — 1 refused');
+  });
+
+  it('shows a sub-cent amount that may have been billed with the same precision as the total', () => {
+    const sum = totals({ estUsd: 0.003, mayHaveBilledUsd: 0.003, submits: 1, counts: { refused: 0, unconfirmed: 1 } });
+    expect([castSpendLabel(sum), mayHaveBilledLabel(sum)]).toEqual(['≈ $0.003', '≈ $0.003 of that — 1 unconfirmed']);
   });
 
   it('is a part of what was spent, as the engine adds it up', () => {

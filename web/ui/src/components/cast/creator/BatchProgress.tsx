@@ -33,7 +33,7 @@ export function CancelBatch({ batch, name, actions }: { batch: Pick<CastBatch, '
       </Button>
       <p className="text-caption text-ink-muted">
         {batch.state === 'queued'
-          ? 'Not sent yet — cancelling costs nothing.'
+          ? 'No charge if cancelled before sending. Images already sent may still bill.'
           : 'Images that already arrived stay in the draft. The ones in flight may still bill — Check again can fetch them later.'}
       </p>
     </div>

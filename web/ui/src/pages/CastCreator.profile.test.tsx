@@ -65,14 +65,14 @@ describe('CastCreator — drafting the profile with the LLM', () => {
 
   it('one click is one LLM call, double-clicked or not, and no image request', async () => {
     const seen = recordRequests();
-    await open();
+    const { draft } = await open();
     const button = screen.getByRole('button', { name: /draft the profile/i });
     fireEvent.click(button);
     fireEvent.click(button);
     await waitFor(() => expect(drafts(seen)).toHaveLength(1));
     await new Promise((r) => setTimeout(r, 100));
     expect(drafts(seen)).toHaveLength(1);
-    expect(drafts(seen)[0]!.json).toEqual({ clientToken: expect.stringMatching(TOKEN) });
+    expect(drafts(seen)[0]!.json).toEqual({ clientToken: expect.stringMatching(TOKEN), expect: { updatedAt: draft.updatedAt, textRev: null } });
     expect(ordersIn(seen)).toHaveLength(0);
     expect(changesIn(seen).every((r) => r.path === PROFILE)).toBe(true);
   });

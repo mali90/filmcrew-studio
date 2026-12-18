@@ -65,6 +65,37 @@ describe('ImageChoiceGrid', () => {
     expect(document.body).toHaveFocus();
   });
 
+  it('starts a new row at each batch, including after a single look and a refused one', async () => {
+    const onPick = vi.fn();
+    const middle: Batch = ['b002', 'partial', [['i005', 'refused'], ['i006', 'done']]];
+    render(<Grid draft={draftOf(OLD, middle, ['b003', 'done', [['i007', 'done']]])} onPick={onPick} />);
+    look(7).focus();
+    await userEvent.keyboard('{ArrowDown}');
+    expect(look(1), 'the first column skips the refused image').toHaveFocus();
+    await userEvent.keyboard('{ArrowUp}');
+    expect(look(7)).toHaveFocus();
+    await userEvent.keyboard('{ArrowRight}{ArrowDown}');
+    expect(look(2), 'the second column starts again in the older batch').toHaveFocus();
+    await userEvent.keyboard('{ArrowDown}');
+    expect(look(6), 'the second column wraps past the short first batch').toHaveFocus();
+    expect(onPick.mock.calls.flat()).toEqual(['i001', 'i007', 'i006', 'i002', 'i006']);
+  });
+
+  it('uses the visible columns when a narrow layout wraps within and between batches', async () => {
+    render(<Grid draft={draftOf(OLD, ['b002', 'done', [['i005', 'done']]])} />);
+    // jsdom has no layout. The first column holds 5, then 1 and the refused 3. The second holds 2 and 4.
+    for (const n of [5, 1, 2, 4]) {
+      vi.spyOn(look(n), 'getBoundingClientRect').mockReturnValue(new DOMRect([5, 1].includes(n) ? 10 : 160, 0, 130, 130));
+    }
+    look(5).focus();
+    await userEvent.keyboard('{ArrowDown}');
+    expect(look(1)).toHaveFocus();
+    await userEvent.keyboard('{ArrowRight}{ArrowDown}');
+    expect(look(4)).toHaveFocus();
+    await userEvent.keyboard('{ArrowDown}');
+    expect(look(2)).toHaveFocus();
+  });
+
   it('a focused tile keeps the focus while everything around it changes', () => {
     const drawing: Batch = ['b002', 'running', [['i005', 'submitted'], ['i006', 'submitted']]];
     const view = render(<Grid draft={draftOf(OLD)} />);

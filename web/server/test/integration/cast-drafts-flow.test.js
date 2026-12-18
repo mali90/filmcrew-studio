@@ -429,14 +429,14 @@ test('POST …/discard is soft (then the draft takes no work); DELETE needs the 
     if (/^\?images=\d+$/.test(q)) assert.equal(r.statusCode, 409, `${q}: a count that does not match is a 409`);
     assert.ok(fs.existsSync(path.join(S.draftDir(d.id), 'draft.json')), `${q}: the draft is still on disk`);
   }
-  const ok = await api.del(`/api/cast/drafts/${d.id}?images=2`);
+  const ok = await api.del(`/api/cast/drafts/${d.id}?images=2&done=2&updatedAt=${encodeURIComponent((await S.view(d.id)).updatedAt)}`);
   assert.equal(ok.statusCode, 200, ok.body);
   assert.ok(!fs.existsSync(S.draftDir(d.id)), 'the folder is gone');
   assert.ok(!fs.readdirSync(path.join(S.dirs.studio, 'drafts')).some((f) => f.includes(d.id)), 'and no tombstone is left behind');
   assert.equal((await api.get(`/api/cast/drafts/${d.id}`)).statusCode, 404);
 
   const open = await S.newDraft({ name: 'Open' });
-  assert.equal((await api.del(`/api/cast/drafts/${open.id}?images=0`)).statusCode, 200, 'an open draft with nothing pending can be deleted too');
+  assert.equal((await api.del(`/api/cast/drafts/${open.id}?images=0&done=0&updatedAt=${encodeURIComponent((await S.view(open.id)).updatedAt)}`)).statusCode, 200, 'an open draft with nothing pending can be deleted too');
 });
 
 // ── settings default ────────────────────────────────────────────────────────
@@ -1096,7 +1096,7 @@ test('a character delete takes its drafts only with a confirmed image count (?dr
   assert.ok(!fs.existsSync(path.join(S.dirs.profiles, 'vera.md')), 'the character is gone');
   assert.ok(!fs.existsSync(path.join(S.dirs.studio, 'characters', 'vera.json')), 'with its studio history');
   assert.deepEqual(fs.readdirSync(path.join(S.draftDir(d.id), 'images')).sort(), ['i001.png', 'i002.png', 'i003.png'], 'every paid image is still there');
-  assert.equal((await api.del(`/api/cast/drafts/${d.id}?images=3`)).statusCode, 200, 'and the draft can now be deleted on its own');
+  assert.equal((await api.del(`/api/cast/drafts/${d.id}?images=3&done=3&updatedAt=${encodeURIComponent((await S.view(d.id)).updatedAt)}`)).statusCode, 200, 'and the draft can now be deleted on its own');
 
   // A character made by hand on the Cast page: no studio drafts (released behaviour).
   assert.equal((await api.post('/api/cast/profiles', { name: 'Handmade', description: 'By hand.' })).statusCode, 201);
@@ -1388,6 +1388,39 @@ test('a save that stopped half way: GET …/profile gives the RECORDED profile a
 // A profile draft is a paid LLM call: a client that lost the 202 and retries — even after the job has
 // ended — must not pay again. One clientToken per click, as the image orders: the same token answers
 // with the job it already asked for; "Draft again" is a new click, with a new token.
+test('a profile generation checks the reviewed brief and text under the lock, but an answered click still replays', async () => {
+  const d = await S.newDraft({ name: 'Robin' });
+  const base = `/api/cast/drafts/${d.id}`;
+  const ask = (expect, clientToken = token()) => api.post(`${base}/profile`, { clientToken, expect });
+  const initial = { updatedAt: d.updatedAt, textRev: null };
+  const before = S.llmCalls();
+  for (const expect of [{}, { ...initial, textRev: 'abc' }, { ...initial, force: true }]) {
+    assert.equal((await ask(expect)).statusCode, 400);
+  }
+  const change = await api.patch(base, { brief: { description: 'A watchmaker' } });
+  assert.equal(change.statusCode, 200);
+  assert.equal((await ask(initial)).statusCode, 409, 'an unseen brief');
+  const saved = await api.put(`${base}/profile`, { markdown: 'The other tab saved this.' });
+  assert.equal(saved.statusCode, 200);
+  const { draft, textRev } = saved.json();
+  const guard = { updatedAt: draft.updatedAt, textRev };
+  const bytes = S.draftBytes(d.id);
+  const stale = await ask({ ...guard, textRev: null });
+  assert.equal(stale.statusCode, 409, stale.body);
+  assert.match(stale.json().error, /LLM was not called/);
+  assert.deepEqual(S.draftBytes(d.id), bytes);
+  assert.equal((await api.get(`${base}/profile`)).json().text, 'The other tab saved this.');
+  assert.equal(S.llmCalls(), before);
+  const key = token();
+  const reply = await ask(guard, key);
+  assert.equal(reply.statusCode, 202, reply.body);
+  await profileSettled(d.id);
+  const replay = await ask(guard, key);
+  assert.equal(replay.statusCode, 200, replay.body);
+  assert.ok(replay.json().duplicate);
+  assert.equal(S.llmCalls() - before, 1);
+});
+
 test('POST …/profile takes one clientToken per click: the same token again — while pending or after it landed — is a 200 duplicate that calls NOTHING; a new token drafts again', async () => {
   const d = await S.newDraft({ name: 'Once' });
   const llm0 = S.llmCalls();
@@ -1626,7 +1659,7 @@ test('a kept draft of a deleted character stays deletable on its own after a NEW
   assert.equal((await api.del('/api/cast/profiles/otto')).statusCode, 200, 'deleted, drafts kept');
   assert.ok(fs.existsSync(path.join(S.draftDir(id), 'draft.json')));
   assert.equal((await api.post('/api/cast/profiles', { name: 'Otto', description: 'A different Otto.' })).statusCode, 201);
-  const r = await api.del(`/api/cast/drafts/${id}?images=1`);
+  const r = await api.del(`/api/cast/drafts/${id}?images=1&done=1&updatedAt=${encodeURIComponent((await S.view(id)).updatedAt)}`);
   assert.equal(r.statusCode, 200, r.body);
   assert.ok(!fs.existsSync(S.draftDir(id)));
   // …while a draft the character's history DOES list still goes only with the character.
@@ -1641,7 +1674,7 @@ test('a saved draft whose character profile is gone (deleted by hand) can be del
   fs.rmSync(path.join(S.dirs.profiles, 'ivy.md'));
   assert.equal((await api.del('/api/cast/profiles/ivy')).statusCode, 404, 'the Cast page has nothing left to delete it by');
   const imgs = (await S.view(id)).images.length;
-  const res = await api.del(`/api/cast/drafts/${id}?images=${imgs}`);
+  const res = await api.del(`/api/cast/drafts/${id}?images=${imgs}&done=${imgs}&updatedAt=${encodeURIComponent((await S.view(id)).updatedAt)}`);
   assert.equal(res.statusCode, 200, res.body);
   assert.ok(!fs.existsSync(S.draftDir(id)));
 });

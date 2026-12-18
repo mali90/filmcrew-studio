@@ -116,7 +116,7 @@ describe('Describe on /cast/new', () => {
     localStorage.removeItem('kva-paid-confirmed');
     localStorage.setItem('kva-cast-looks-count', '2');
     const seen = recordRequests();
-    serveDraft();
+    const { state } = serveDraft();
     armBatches();
     await openNew();
     await userEvent.type(named(), 'Bea');
@@ -137,7 +137,7 @@ describe('Describe on /cast/new', () => {
       { kind: 'scratch', name: 'Bea', description: WHO, look: '', style: 'anime', model: CAST_IMAGE_MODELS.default },
     ]);
     const body = { kind: 'looks', count: 2 };
-    expect(ordersIn(seen).map((r) => r.json)).toEqual([{ ...body, quote: castQuote(D, body), clientToken: expect.stringMatching(TOKEN) }]);
+    expect(ordersIn(seen).map((r) => r.json)).toEqual([{ ...body, quote: castQuote(D, body), expectUpdatedAt: state.draft.updatedAt, clientToken: expect.stringMatching(TOKEN) }]);
     expect(localStorage.getItem('kva-cast-last-draft')).toBe(D);
     expect(localStorage.getItem('kva-cast-brief'), 'the brief is the draft\'s now: the next character starts blank').toBeNull();
   });
@@ -203,7 +203,7 @@ describe('Describe on /cast/new', () => {
     })));
     const seen = recordRequests();
     serveDraft();
-    armBatches({ estimate: (_n, body) => HttpResponse.json(makeCastEstimate(body, { estUsd: 0.111, perImage: [0.0555, 0.0555] })) });
+    armBatches({ estimate: (_n, body) => HttpResponse.json(makeCastEstimate(body, { model: 'gpt-image-2.6-sunburst@segmind', provider: 'segmind', estUsd: 0.111, perImage: [0.0555, 0.0555] })) });
     await openNew();
     await userEvent.type(who(), WHO);
     const button = await priced('≈ $0.11', 2);
@@ -453,7 +453,7 @@ describe('Describe on a draft', () => {
     expect(generate()).toHaveTextContent('≈ $…');
     open();
     await priced('≈ $0.21');
-    expect(patches(seen)).toEqual([{ brief: { description: `${WHO}, loudly` } }]);
+    expect(patches(seen)).toEqual([{ brief: { description: `${WHO}, loudly` }, expect: { brief: { description: WHO } } }]);
     expect(within(rail()).getByRole('status')).toHaveTextContent(/^Draft saved · /);
     expect(ordersIn(seen)).toHaveLength(0);
   });
@@ -463,15 +463,17 @@ describe('Describe on a draft', () => {
     serveDraft();
     await openDraft();
     await userEvent.click(style(/anime/i));
-    await waitFor(() => expect(patches(seen)).toEqual([{ style: 'anime' }]), { timeout: 500 });
+    await waitFor(() => expect(patches(seen)).toEqual([{ style: 'anime', expect: { style: '3d-animated' } }]), { timeout: 500 });
     await userEvent.click(await screen.findByRole('button', { name: 'Options' }));
     await userEvent.click(style(/nano banana 3/i));
-    await waitFor(() => expect(patches(seen)).toEqual([{ style: 'anime' }, { model: 'nano-banana-3@fal' }]), { timeout: 500 });
+    await waitFor(() => expect(patches(seen)).toEqual([
+      { style: 'anime', expect: { style: '3d-animated' } }, { model: 'nano-banana-3@fal', expect: { model: makeCastDraft().model } },
+    ]), { timeout: 500 });
   });
 
   it('Generate buys the quote of the draft as it stands, once, and goes on to Look', async () => {
     const seen = recordRequests();
-    serveDraft();
+    const { state } = serveDraft();
     armBatches();
     await openDraft();
     const button = await priced('≈ $0.21');
@@ -480,7 +482,7 @@ describe('Describe on a draft', () => {
     fireEvent.click(button);
     await focusedOnStep('look');
     const body = { kind: 'looks', count: 4 };
-    expect(ordersIn(seen).map((r) => r.json)).toEqual([{ ...body, quote: castQuote(D, body), clientToken: expect.stringMatching(TOKEN) }]);
+    expect(ordersIn(seen).map((r) => r.json)).toEqual([{ ...body, quote: castQuote(D, body), expectUpdatedAt: state.draft.updatedAt, clientToken: expect.stringMatching(TOKEN) }]);
     expect(posts(seen)).not.toContain('/api/cast/drafts');
   });
 
@@ -533,7 +535,8 @@ describe('Describe on a draft', () => {
     expect(generate(), 'nothing to buy for words the draft does not have').toBeDisabled();
     await userEvent.click(screen.getByRole('button', { name: 'Save again' }));
     await priced('≈ $0.21');
-    expect(patches(seen)).toEqual([{ brief: { description: `${WHO}!` } }, { brief: { description: `${WHO}!` } }]);
+    const change = { brief: { description: `${WHO}!` }, expect: { brief: { description: WHO } } };
+    expect(patches(seen)).toEqual([change, change]);
     expect(screen.queryByText(textWith("Couldn't save the draft"))).not.toBeInTheDocument();
   }, 10_000);
 
@@ -544,7 +547,8 @@ describe('Describe on a draft', () => {
     await userEvent.click(style(/comic/i));
     expect((await screen.findAllByText("Couldn't save the draft — retrying.")).length).toBeGreaterThan(0);
     expect(generate()).toBeDisabled();
-    await waitFor(() => expect(patches(seen)).toEqual([{ style: 'comic' }, { style: 'comic' }]), { timeout: 4000 });
+    const change = { style: 'comic', expect: { style: '3d-animated' } };
+    await waitFor(() => expect(patches(seen)).toEqual([change, { ...change, pending: { style: 'comic' } }]), { timeout: 4000 });
     await priced('≈ $0.21');
     expect(screen.queryByText("Couldn't save the draft — retrying.")).not.toBeInTheDocument();
   }, 10_000);
@@ -566,7 +570,7 @@ describe('Describe on a draft', () => {
     expect(looks()).toHaveValue('tall and thin');
     open();
     await waitFor(() => expect(patches(seen)).toHaveLength(3));
-    expect(patches(seen)[2]).toEqual({ brief: { look: 'tall and thin' } });
+    expect(patches(seen)[2]).toEqual({ brief: { look: 'tall and thin' }, expect: { brief: { look: 'tall and' } } });
     await priced('≈ $0.21');
   }, 10_000);
 
@@ -577,13 +581,13 @@ describe('Describe on a draft', () => {
     await userEvent.type(named(), '/');
     await userEvent.clear(who());
     await userEvent.type(looks(), 'tall');
-    await waitFor(() => expect(patches(seen)).toEqual([{ brief: { look: 'tall' } }]), { timeout: 2000 });
+    await waitFor(() => expect(patches(seen)).toEqual([{ brief: { look: 'tall' }, expect: { brief: { look: '' } } }]), { timeout: 2000 });
     expect(generate()).toBeDisabled();
     expect(generate()).toHaveAccessibleDescription('Describe them first — a line is enough.');
     await userEvent.type(who(), 'A baker');
     expect(generate()).toHaveAccessibleDescription('Fix the name first.');
     await userEvent.type(named(), '{Backspace}');
-    await waitFor(() => expect(patches(seen).at(-1)).toEqual({ brief: { description: 'A baker' } }), { timeout: 2000 });
+    await waitFor(() => expect(patches(seen).at(-1)).toEqual({ brief: { description: 'A baker' }, expect: { brief: { description: WHO } } }), { timeout: 2000 });
     await priced('≈ $0.21');
   }, 10_000);
 
@@ -593,12 +597,92 @@ describe('Describe on a draft', () => {
     const page = await openDraft();
     await userEvent.type(who(), ' a');
     await userEvent.click(stepButton('Save'));
-    await waitFor(() => expect(patches(seen)).toEqual([{ brief: { description: `${WHO} a` } }]), { timeout: 400 });
+    await waitFor(() => expect(patches(seen)).toEqual([{ brief: { description: `${WHO} a` }, expect: { brief: { description: WHO } } }]), { timeout: 400 });
     await userEvent.click(stepButton('Describe'));
     await userEvent.type(who(), 'b');
     page.unmount();
     await waitFor(() => expect(patches(seen)).toHaveLength(2), { timeout: 400 });
-    expect(patches(seen)[1]).toEqual({ brief: { description: `${WHO} ab` } });
+    expect(patches(seen)[1]).toEqual({ brief: { description: `${WHO} ab` }, expect: { brief: { description: `${WHO} a` } } });
+  });
+
+  const withSegmind = {
+    ...CAST_IMAGE_MODELS, keys: { fal: true, segmind: true },
+    models: CAST_IMAGE_MODELS.models.map((m) => ({ ...m, available: true })),
+  };
+
+  it.each(['fresh cache', 'stale cache', 'failed refresh'])('rechecks the saved provider before switching it (%s)', async (scenario) => {
+    const seen = recordRequests();
+    const model = 'nano-banana-3@segmind';
+    const { state } = serveDraft({ model });
+    // Hold the draft GET while we seed the catalog left by a previous page.
+    const draft = gate();
+    const refresh = gate();
+    server.use(
+      http.get('/api/cast/drafts/:id', async () => { await draft.opened; return HttpResponse.json({ draft: state.draft }); }),
+      http.get('/api/cast/image-models', async () => {
+        await refresh.opened;
+        return scenario === 'failed refresh' ? refusal(500, 'cannot check keys') : HttpResponse.json(withSegmind);
+      }),
+    );
+    const { client } = renderCreator(PATH);
+    if (scenario === 'fresh cache') client.setQueryDefaults(['cast-image-models'], { staleTime: 10_000 }); // as in main.tsx
+    client.setQueryData(['cast-image-models'], CAST_IMAGE_MODELS);
+    draft.open();
+    await focusedOnStep('describe');
+    try {
+      await waitFor(() => expect(requestsTo(seen, 'GET', '/api/cast/image-models')).toHaveLength(1));
+      expect.soft(patches(seen), 'no switch while waiting for the current key status').toEqual([]);
+    } finally { refresh.open(); }
+    await waitFor(() => expect(client.getQueryState(['cast-image-models'])?.fetchStatus).toBe('idle'));
+    if (scenario === 'failed refresh') {
+      expect(await screen.findByText(textWith('The image models could not be read — cannot check keys'))).toBeInTheDocument();
+      server.use(http.get('/api/cast/image-models', () => HttpResponse.json(withSegmind)));
+      await userEvent.click(screen.getByRole('button', { name: 'Try again' }));
+    }
+    await priced('≈ $0.21');
+    expect(patches(seen)).toEqual([]);
+    expect(state.draft.model).toBe(model);
+    expect(ordersIn(seen)).toEqual([]);
+  });
+
+  it('rechecks the provider when another tab adds a key and picks it on an already open draft', async () => {
+    const seen = recordRequests();
+    const { change, state } = serveDraft();
+    await openDraft();
+    await priced('≈ $0.21');
+    server.use(http.get('/api/cast/image-models', () => HttpResponse.json(withSegmind)));
+    change({ model: 'nano-banana-3@segmind' });
+    act(() => { MockEventSource.emit(`${DRAFT}/events`, { type: 'draft', draftId: D, status: 'open', active: 0, updatedAt: state.draft.updatedAt }); });
+    await waitFor(() => expect(requestsTo(seen, 'GET', '/api/cast/image-models')).toHaveLength(2));
+    await priced('≈ $0.21');
+    expect(patches(seen)).toEqual([]);
+    expect(state.draft.model).toBe('nano-banana-3@segmind');
+    expect(ordersIn(seen)).toEqual([]);
+  });
+
+  it.each(['initial', 'background'])('an earlier image catalog (%s read) cannot verify a newly picked provider', async (read) => {
+    const seen = recordRequests();
+    const { change, state } = serveDraft();
+    const old = gate();
+    const delay = () => server.use(http.get('/api/cast/image-models', async () => { await old.opened; return HttpResponse.json(CAST_IMAGE_MODELS); }));
+    if (read === 'initial') delay();
+    const { client } = await openDraft();
+    if (read === 'background') {
+      await priced('≈ $0.21');
+      delay();
+      void client.invalidateQueries({ queryKey: ['cast-image-models'] });
+    }
+    await waitFor(() => expect(requestsTo(seen, 'GET', '/api/cast/image-models')).toHaveLength(read === 'initial' ? 1 : 2));
+    server.use(http.get('/api/cast/image-models', () => HttpResponse.json(withSegmind)));
+    change({ model: 'nano-banana-3@segmind' });
+    act(() => { client.setQueryData(['cast-draft', D], { draft: state.draft }); });
+    try {
+      await waitFor(() => expect(rail()).toHaveTextContent('Nano Banana 3 on Segmind'));
+    } finally { old.open(); }
+    await waitFor(() => expect(client.getQueryData(['cast-image-models'])).toEqual(withSegmind));
+    await priced('≈ $0.21');
+    expect(patches(seen)).toEqual([]);
+    expect(state.draft.model).toBe('nano-banana-3@segmind');
   });
 
   it('a draft whose provider has lost its key moves to the other one, once, before it has a price', async () => {
@@ -607,7 +691,7 @@ describe('Describe on a draft', () => {
     await openDraft();
     expect(await screen.findByText('Nano Banana 3 needs a Segmind key — switched to Nano Banana 3 on fal.ai.')).toBeInTheDocument();
     await priced('≈ $0.21');
-    expect(patches(seen)).toEqual([{ model: 'nano-banana-3@fal' }]);
+    expect(patches(seen)).toEqual([{ model: 'nano-banana-3@fal', expect: { model: 'nano-banana-3@segmind' } }]);
     expect(ordersIn(seen)).toHaveLength(0);
   });
 

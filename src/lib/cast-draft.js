@@ -30,7 +30,7 @@ import path from 'node:path';
 import { DEFAULT_IMAGE_MODEL, imageCapsFor, normalizeImageModel, shapeFor } from './image-models.js';
 import { INPUT_ARG, buildImageArgs, targetFor } from './image-args.js';
 import {
-  STYLE_PRESETS, VIEWS, cleanFrontPrompt, editPrompt, heroPrompt, restylePrompt, styleById, variationPrompt, viewPrompt,
+  STYLE_PRESETS, VIEWS, cleanFrontPrompt, editPrompt, heroPrompt, restylePrompt, styleById, variationPrompt, viewPrompt, viewTextOfPrompt,
 } from './cast-prompts.js';
 import { estimateImageItems, isUsd as money, sumUsd } from './image-pricing.js';
 
@@ -456,6 +456,28 @@ function capRefs(draft, ids, extra = 0) {
   }
 }
 
+// The place a drawing will occupy. A new take may replace one from another look, but never
+// a locked reference or another custom view just because they share the word "custom".
+const sameView = (a, b) => a?.role !== 'existing' && a?.view === b.view
+  && (b.view !== 'custom' || viewTextOfPrompt(a.prompt) === viewTextOfPrompt(b.prompt));
+
+/** Count the actual set and any views already on their way to it before quoting or submitting.
+ * Another take of a selected or pending view uses the same place. The CLI may also order views
+ * of a look outside the set: those cannot join this selection when they arrive. */
+function capViewOrder(draft, hero, specs) {
+  capRefs(draft, [hero.id], specs.length);
+  if (draft.selection?.hero !== hero.id) return;
+  const selected = draft.selection.views ?? [];
+  const places = selected.map((id) => draft.images.find((i) => i.id === id));
+  const pending = new Set(draft.batches.filter((b) => ACTIVE_STATES.has(b.state)).flatMap((b) => b.imageIds));
+  const coming = draft.images.filter((i) => i.role === 'view' && i.parentId === hero.id && pending.has(i.id)
+    && ['pending', 'submitted', 'abandoned'].includes(i.status));
+  for (const item of [...coming, ...specs]) {
+    if (!places.some((place) => sameView(place, item))) places.push(item);
+  }
+  capRefs(draft, [hero.id, ...selected], places.length - selected.length);
+}
+
 // ── planBatch ───────────────────────────────────────────────────────────────
 function wholeCount(v, max, what) {
   if (!Number.isInteger(v) || v < 1 || v > max) throw refuse(400, `${what} must be a whole number from 1 to ${max} (got ${JSON.stringify(v ?? null)})`);
@@ -510,7 +532,7 @@ function specsFor(draft, body) {
           inputs: [hero.file], role: 'view', view, parentId: hero.id,
         };
       });
-      capRefs(draft, [hero.id], specs.length);
+      capViewOrder(draft, hero, specs);
       return { parentId: hero.id, specs };
     }
     case 'edit': {
@@ -1004,9 +1026,10 @@ function joinArrivals(given, draft) {
   for (const [k, img] of draft.images.entries()) { // oldest first, so of two takes the newer has the last word
     if (img.role !== 'view' || img.parentId !== hero || !isFinished(img) || isFinished(given.images?.[k])) continue;
     const views = draft.selection.views ?? [];
-    const takes = views.filter((id) => imageOf(id)?.view === img.view);
+    const takes = views.filter((id) => sameView(imageOf(id), img));
     if (takes.some((id) => place(id) >= k && imageOf(id).parentId === hero)) continue;
-    const next = [...views.filter((id) => id !== takes[0]), img.id].sort((a, b) => sendRank(imageOf(a)) - sendRank(imageOf(b)));
+    const next = takes.length ? views.map((id) => id === takes[0] ? img.id : id) : [...views, img.id];
+    next.sort((a, b) => sendRank(imageOf(a)) - sendRank(imageOf(b)));
     if (refCount(draft, [hero, ...next]) <= MAX_REFS) draft.selection = { ...draft.selection, views: next };
   }
 }

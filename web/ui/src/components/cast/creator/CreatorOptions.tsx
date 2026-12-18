@@ -8,13 +8,17 @@ import type { CastImageModelsResponse } from '../../../../../shared/api-types';
 import { IMAGE_PROVIDERS, IMAGE_PROVIDER_LABELS } from '../../../../../shared/image-models';
 import { SegmentedControl } from '../../ui/SegmentedControl';
 import { LOOKS_COUNTS, type LooksCount } from './creator-storage';
-import { modelOptions, replacementFor } from './model-options';
+import { modelOptions, replacementFor, type ModelOption } from './model-options';
 import { ModelRadioList } from './ModelRadioList';
 
 const LABEL = 'text-caption font-medium text-ink-muted';
 
-export function CreatorOptions({ models, model, onModel, count, onCount }: {
+export function CreatorOptions({ models, options = modelOptions(models), canReplace = true, model, onModel, count, onCount }: {
   models: CastImageModelsResponse;
+  /** The very choices used by the paid button, including a custom endpoint kept by this draft. */
+  options?: ModelOption[];
+  /** A cached catalog can still be displayed, but cannot change a saved model by itself. */
+  canReplace?: boolean;
   /** The chosen `<model>@<provider>`. */
   model: string;
   onModel: (id: string) => void;
@@ -27,17 +31,16 @@ export function CreatorOptions({ models, model, onModel, count, onCount }: {
 
   // A choice that cannot run here is replaced at once, and said — but only once per choice: a draft may
   // refuse the change, and asking again by itself would never end.
-  const replacement = replacementFor(models, model);
+  const replacement = replacementFor(models, model, options);
   const replaced = useRef<string | null>(null);
   useEffect(() => {
-    if (!replacement || replaced.current === model) return;
+    if (!canReplace || !replacement || replaced.current === model) return;
     replaced.current = model;
     setSwitched(replacement.said);
     onModel(replacement.to.id);
   });
   const pick = (id: string) => { setSwitched(null); onModel(id); };
 
-  const options = modelOptions(models);
   const chosen = options.find((o) => o.id === model);
   const provider = chosen?.provider ?? IMAGE_PROVIDERS[0]!;
   // The same model at each provider: changing the provider must never quietly change the model.

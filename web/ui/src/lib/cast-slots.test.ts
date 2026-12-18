@@ -54,6 +54,40 @@ describe('buildSlots', () => {
     expect(slots[0]).toMatchObject({ chosen: LOOKS[1], request: null, open: false, removable: false });
   });
 
+  it('shows the separate Front and each distinct custom in the order the set sends them', () => {
+    const images = [view('i006', 'front'), ...THREE, custom('i007', 'waving'), custom('i008', 'asleep')];
+    const slots = buildSlots(draftOf(images, images.map((i) => i.id)));
+    expect(slots.map((s) => s.chosen?.id)).toEqual([HERO, 'i006', ...IN, 'i007', 'i008']);
+    expect(slots[1]).toMatchObject({ locked: false, removable: true, open: false });
+    expect(slots.slice(-2).map((s) => s.hint)).toEqual(['waving', 'asleep']);
+    expect(openForBatch(slots)).toEqual([]);
+  });
+
+  it('a new take keeps the same custom slot even when its picture is now the newest', () => {
+    const images = [custom('i006', 'waving'), custom('i007', 'asleep'), custom('i008', 'waving')];
+    const draft = draftOf(images, ['i006', 'i007']);
+    const after = ['i008', 'i007'];
+    expect(buildSlots(draftOf(images, after)).slice(-2).map((s) => s.hint)).toEqual(['waving', 'asleep']);
+    expect(setWith(draft, 'i006', 'i008')).toEqual(after);
+  });
+
+  it('a separately selected take cannot replace the main picture as well', () => {
+    const images = [...THREE, view('i006', 'profile'), view('i007', 'profile')];
+    const slots = buildSlots(draftOf(images, [...IN, 'i006']));
+    expect(slotOf(slots, 'profile').takes.map((i) => i.id)).toEqual(['i004', 'i007']);
+  });
+
+  it('reserves an additional Front before arrival and offers only replacements at the limit', () => {
+    const held = [view('i003', 'three-quarter', { parentId: OLD }), THREE[2]!, view('i006', 'expression'), view('i007', 'back'), custom('i008', 'asleep')];
+    const ids = held.map((i) => i.id);
+    for (const draft of [
+      draftOf([...held, view('i009', 'front', drawing)], ids, { state: 'running' }),
+      draftOf([...held, view('i009', 'front')], ['i009', ...ids]),
+    ]) {
+      expect(openViews(draft)).toEqual(['three-quarter']);
+    }
+  });
+
   it('extras come after them in their own order, from the set and from what the person added', () => {
     const slots = buildSlots(draftOf([...THREE, view('i006', 'expression')], [...IN, 'i006']), [{ view: 'custom', text: 'waving' }, { view: 'back' }]);
     expect(slots.map((s) => s.view)).toEqual(['front', 'three-quarter', 'profile', 'full-body', 'expression', 'back', 'custom']);
@@ -118,6 +152,16 @@ describe('buildSlots', () => {
     expect(another, 'one that is being drawn comes before one that is only wished for').toMatchObject({ state: 'drawing', request: { view: 'custom', text: 'asleep' }, open: false });
   });
 
+  it('a custom request keeps its words when another look is still drawing something else', () => {
+    const asked = { view: 'custom' as const, text: 'jumping' };
+    const busy = custom('i006', 'waving', { ...drawing, parentId: OLD });
+    const draft = draftOf([...THREE, busy], IN, { state: 'running' });
+    const slots = buildSlots(draft, [asked]);
+    expect(openForBatch(slots).map((s) => s.request)).toEqual([asked]);
+    expect(slotOf(slots, 'custom')).toMatchObject({ hint: 'jumping', state: 'empty', removable: true });
+    expect(openViews(draft)).toEqual([]);
+  });
+
   it('custom views of other words are not takes of this one', () => {
     const draft = draftOf([custom('i006', 'waving'), custom('i007', 'asleep'), custom('i008', 'waving')], ['i008']);
     expect(slotOf(buildSlots(draft), 'custom').takes.map((i) => i.id)).toEqual(['i006', 'i008']);
@@ -131,6 +175,20 @@ describe('openForBatch', () => {
     const calledOff = draftOf([view('i003', 'three-quarter', { status: 'not-sent', url: null, provenance: unsent })], [], { state: 'cancelled' });
     expect(openViews(calledOff)).toEqual(['three-quarter', 'profile', 'full-body']);
     expect(slotOf(buildSlots(calledOff), 'three-quarter')).toMatchObject({ state: 'cancelled', hint: 'Cancelled before sending — nothing billed.' });
+  });
+
+  it.each([
+    ['Back to recover', view('i006', 'back', { ...lost, parentId: OLD }), 'failed'],
+    ['custom to recover', custom('i006', 'waving', { ...lost, parentId: OLD }), 'failed'],
+    ['Expression still arriving', view('i006', 'expression', { ...drawing, parentId: OLD }), 'running'],
+  ] as const)('an earlier look keeps %s visible without adding it to a purchase', (_what, image, state) => {
+    const draft = draftOf([image], [], { parentId: OLD, state });
+    const slot = slotOf(buildSlots(draft), image.view!);
+    expect(slot).toBeDefined();
+    if (state === 'failed') expect(slot.troubles).toMatchObject([{ canCheck: true }]);
+    expect(openViews(draft)).toEqual(['three-quarter', 'profile', 'full-body']);
+    const added = slotOf(buildSlots(draft, [slot.request!]), image.view!);
+    expect(added).toMatchObject({ open: true, removable: true });
   });
 
   it('counts stale ones', () => {

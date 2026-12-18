@@ -12,7 +12,7 @@
 import { describe, expect, it } from 'vitest';
 import type { ActionKind } from '../../../shared/api-types';
 import { BATCH_QUEUE_KINDS } from '../../../server/lib/cast-service.js';
-import { KIND_LABEL, jobTarget, kindLabel } from './job-target';
+import { KIND_LABEL, castJobCodes, jobTarget, kindLabel } from './job-target';
 
 const DRAFT = '20261212-100000-abcd';
 // Exhaustive on purpose: a new ActionKind without a label here fails the type-check.
@@ -65,4 +65,16 @@ describe('kindLabel', () => {
     expect(kindLabel('cast-upscale')).toBe('Working');
     expect(kindLabel('constructor')).toBe('Working');
   });
+});
+
+it('gives only valid cast jobs a compact ID, expanding collisions across the queue', () => {
+  const first = `cast:${DRAFT}/b001`;
+  const second = 'cast:20261212-110000-abcd/b001';
+  const profile = `cast:${DRAFT}/p1`;
+  const codes = castJobCodes([first, second, profile, 'cast:bad/b001', 'voice-keeper:unique', 'web-queued-1']);
+  expect([...codes]).toEqual([
+    [first, `${DRAFT}/b001`],
+    [second, '20261212-110000-abcd/b001'],
+    [profile, 'abcd/p1'],
+  ]);
 });

@@ -126,6 +126,160 @@ describe('Profile — asking the LLM', () => {
     expect(changesIn(seen)).toEqual([]);
   });
 
+  it.each(['brief', 'name', 'profile text'])('a change to the %s before the stream catches up spends no call and shows the newer draft', async (what) => {
+    const seen = recordRequests();
+    const { state, touch, ask } = serve({}, { edited: 'First edit.' });
+    const reviewed = { updatedAt: state.draft.updatedAt, textRev: textRevOf('First edit.') };
+    let calls = 0;
+    server.use(http.post('/api/cast/drafts/:id/profile', async ({ request }) => {
+      const { expect: guard } = (await request.json()) as { expect?: typeof reviewed };
+      if (guard && (guard.updatedAt !== state.draft.updatedAt || guard.textRev !== textRevOf(state.edited!))) {
+        return refusal(409, 'the brief or profile changed since you reviewed it — nothing was queued and the LLM was not called');
+      }
+      calls += 1;
+      return ask();
+    }));
+    await openProfile();
+    await shows('First edit.');
+    if (what === 'brief') {
+      state.draft = { ...state.draft, brief: { ...state.draft.brief, description: 'A night-shift pilot' } };
+      touch();
+    } else if (what === 'name') {
+      state.draft = { ...state.draft, brief: { ...state.draft.brief, name: 'Marin' } };
+      touch();
+    } else state.edited = 'Another edit.'; // a file changed on disk, without moving draft.json
+    const current = { updatedAt: state.draft.updatedAt, textRev: textRevOf(state.edited!) };
+    await userEvent.click(await ready('Draft the profile'));
+    await waitFor(() => expect(asks(seen)).toHaveLength(1));
+    expect(calls).toBe(0);
+    expect(await screen.findByRole('alert')).toHaveTextContent('the brief or profile changed since you reviewed it');
+    await shows(state.edited!);
+    await ready('Draft the profile');
+    expect(screen.getByRole('alert')).toHaveTextContent('the brief or profile changed since you reviewed it');
+    await userEvent.click(button('Draft the profile'));
+    await working();
+    expect(calls).toBe(1);
+    expect(requestsTo(seen, 'POST', PROFILE).map((r) => r.json)).toEqual([
+      { clientToken: asks(seen)[0], expect: reviewed },
+      { clientToken: asks(seen)[1], expect: current },
+    ]);
+  });
+
+  it('Retry retains the original profile and brief revisions after a newer profile arrives', async () => {
+    const seen = recordRequests();
+    const { put, state } = serve({}, { edited: 'First edit.' });
+    const reviewed = { updatedAt: state.draft.updatedAt, textRev: textRevOf('First edit.') };
+    server.use(http.post('/api/cast/drafts/:id/profile', () => {
+      if (state.edited !== 'First edit.') return refusal(409, 'the brief or profile changed since you reviewed it');
+      put('Changed while the reply was in flight.');
+      return HttpResponse.error();
+    }));
+    await openProfile();
+    await shows('First edit.');
+    await userEvent.click(await ready('Draft the profile'));
+    await shows('Changed while the reply was in flight.');
+    await userEvent.click(await ready('Retry'));
+    await waitFor(() => expect(asks(seen)).toHaveLength(2));
+    const original = { clientToken: asks(seen)[0], expect: reviewed };
+    expect(requestsTo(seen, 'POST', PROFILE).map((r) => r.json)).toEqual([original, original]);
+    await ready('Draft the profile');
+    expect(screen.getByRole('alert')).toHaveTextContent('the brief or profile changed since you reviewed it');
+  });
+
+  it('when the brief changed during a profile save the click cannot ask about those unseen words', async () => {
+    const seen = recordRequests();
+    const { state, touch, put } = serve({}, { drafts: 1 });
+    server.use(http.put('/api/cast/drafts/:id/profile', async ({ request }) => {
+      state.draft = { ...state.draft, brief: { ...state.draft.brief, description: 'A night-shift pilot' } };
+      touch();
+      return put((await request.json()) as CastProfileBody);
+    }));
+    await openProfile();
+    await shows(drafted(1));
+    fireEvent.change(box(), { target: { value: 'My last edit.' } });
+    await userEvent.click(button('Draft again'));
+    expect(await screen.findByRole('alert')).toHaveTextContent('the brief changed');
+    expect(asks(seen)).toEqual([]);
+    expect(state.edited).toBe('My last edit.');
+    expect(box().value).toBe('My last edit.');
+    await userEvent.click(await ready('Draft again'));
+    await working();
+    expect(asks(seen)).toHaveLength(1);
+  });
+
+  it('a delayed queued response cannot replace a newer draft already delivered by the stream', async () => {
+    const { ask, land, state } = serve({}, { edited: 'The original.' });
+    const { open, opened } = gate();
+    let started = false;
+    server.use(http.post('/api/cast/drafts/:id/profile', async () => {
+      const queued = ask();
+      started = true;
+      await opened;
+      return queued;
+    }));
+    await openProfile();
+    await shows('The original.');
+    await userEvent.click(await ready('Draft the profile'));
+    await waitFor(() => expect(started).toBe(true));
+    land();
+    await shows(drafted(1));
+    server.use(http.get('/api/cast/drafts/:id', () => refusal(409, 'draft busy')));
+    open();
+    await ready('Draft again');
+    expect(screen.queryByText('Drafting the profile…')).not.toBeInTheDocument();
+    await userEvent.click(button('Restore your previous text'));
+    expect(box().value).toBe('The original.');
+    await waitFor(() => expect(state.edited).toBe('The original.'), { timeout: 3000 });
+  });
+
+  it.each(['unreadable', 'unchanged'])('a refusal of a Retry cannot answer for the first send while the draft is %s', async (read) => {
+    const seen = recordRequests();
+    const { ask, state } = serve();
+    let count = 0;
+    server.use(
+      http.post('/api/cast/drafts/:id/profile', () => {
+        count += 1;
+        if (count === 1) return HttpResponse.error();
+        return count === 2 ? refusal(409, 'another command holds this draft') : ask();
+      }),
+      http.get('/api/cast/drafts/:id', () => count === 2 && read === 'unreadable' ? refusal(409, 'draft busy') : HttpResponse.json({ draft: state.draft })),
+    );
+    await openProfile();
+    await userEvent.click(await ready('Draft the profile'));
+    await userEvent.click(await ready('Retry'));
+    await waitFor(() => expect(asks(seen)).toHaveLength(2));
+    expect(await screen.findByRole('alert')).toHaveTextContent('your LLM may have been asked already');
+    await userEvent.click(await ready('Retry'));
+    await working();
+    expect(asks(seen)).toHaveLength(3);
+    expect(new Set(asks(seen)).size).toBe(1);
+  });
+
+  it('the read after a locked Retry reveals an accepted job even if later reads fail', async () => {
+    const seen = recordRequests();
+    const { ask, state } = serve();
+    let count = 0;
+    let afterRetry = 0;
+    server.use(
+      http.post('/api/cast/drafts/:id/profile', () => {
+        count += 1;
+        if (count === 1) { ask(); return HttpResponse.error(); }
+        return refusal(409, 'another command holds this draft');
+      }),
+      http.get('/api/cast/drafts/:id', () => {
+        if (count === 1 || count === 2 && ++afterRetry > 1) return refusal(409, 'draft busy');
+        return HttpResponse.json({ draft: state.draft });
+      }),
+    );
+    await openProfile();
+    await userEvent.click(await ready('Draft the profile'));
+    await userEvent.click(await ready('Retry'));
+    await working();
+    expect(screen.queryByRole('button', { name: 'Draft the profile' })).not.toBeInTheDocument();
+    expect(asks(seen)).toHaveLength(2);
+    expect(new Set(asks(seen)).size).toBe(1);
+  });
+
   it('a double click is one request with one key; the draft it brings is read and shown', async () => {
     const seen = recordRequests();
     const { land } = serve();
@@ -280,7 +434,7 @@ describe('Profile — what the LLM is told is on the draft first', () => {
     await userEvent.click(await ready('Draft the profile'));
     await working();
     expect(changesIn(seen).map((r) => [r.method, r.path])).toEqual([['PATCH', DRAFT], ['POST', PROFILE]]);
-    expect(changesIn(seen)[0]!.json).toEqual({ brief: { name: 'Bea' } });
+    expect(changesIn(seen)[0]!.json).toEqual({ brief: { name: 'Bea' }, expect: { brief: { name: '' } } });
     expect(screen.getByRole('textbox', { name: 'Name' })).toHaveAttribute('readonly');
   });
 
@@ -315,6 +469,9 @@ describe('Profile — what the LLM is told is on the draft first', () => {
     await working();
     expect(changesIn(seen).map((r) => r.method)).toEqual(['PUT', 'POST']);
     expect(saves(seen)).toEqual([`${drafted(1)}Mine.`]);
+    expect(requestsTo(seen, 'POST', PROFILE)[0]!.json).toMatchObject({
+      expect: { updatedAt: '2026-12-12T12:00:02.000Z', textRev: textRevOf(`${drafted(1)}Mine.`) },
+    });
     land();
     await shows(drafted(2));
     await userEvent.click(button('Restore your previous text'));
@@ -395,6 +552,129 @@ describe('Profile — the text', () => {
     put(markdown);
     act(() => { MockEventSource.emit(`${DRAFT}/events`, { type: 'draft', draftId: D, status: 'open', active: 0, updatedAt: state.draft.updatedAt }); });
   };
+
+  it.each(['acknowledged', 'lost reply'])('a redraft restores the words on screen, even after typing and then receiving another tab’s edit — %s', async (response) => {
+    const seen = recordRequests();
+    const served = serve({}, { drafts: 1 });
+    if (response === 'lost reply') server.use(http.post('/api/cast/drafts/:id/profile', () => {
+      served.ask();
+      return HttpResponse.error();
+    }));
+    await openProfile();
+    await shows(drafted(1));
+    fireEvent.change(box(), { target: { value: 'Saved here.' } });
+    await waitFor(() => expect(served.state.edited).toBe('Saved here.'), { timeout: 3000 });
+    await waitFor(() => expect(rail()).toHaveTextContent('Draft saved'));
+    savedElsewhere(served, 'Saved in another tab.');
+    await shows('Saved in another tab.');
+    await userEvent.click(await ready('Draft again'));
+    await working();
+    served.land();
+    await shows(drafted(2));
+    await userEvent.click(button('Restore your previous text'));
+    expect(box().value).toBe('Saved in another tab.');
+    await waitFor(() => expect(served.state.edited).toBe('Saved in another tab.'), { timeout: 3000 });
+    expect(saves(seen)).toEqual(['Saved here.', 'Saved in another tab.']);
+    expect(asks(seen)).toHaveLength(1);
+  });
+
+  it('Retry restores what the first click replaced when a new profile is read before the draft metadata', async () => {
+    const seen = recordRequests();
+    const served = serve({}, { edited: 'Words at the first click.' });
+    let posts = 0;
+    server.use(
+      http.post('/api/cast/drafts/:id/profile', () => {
+        posts += 1;
+        if (posts === 1) {
+          served.state.edited = null;
+          served.state.texts.push(drafted(1));
+          served.touch();
+          return HttpResponse.error();
+        }
+        return HttpResponse.json({ profile: served.state.draft.profile, duplicate: true });
+      }),
+      http.get('/api/cast/drafts/:id', () => posts === 1
+        ? refusal(409, 'another command holds the draft') : HttpResponse.json({ draft: served.state.draft })),
+    );
+    await openProfile();
+    await shows('Words at the first click.');
+    await userEvent.click(await ready('Draft the profile'));
+    await shows(drafted(1));
+    await userEvent.click(await ready('Retry'));
+    await ready('Draft again');
+    expect(asks(seen)).toHaveLength(2);
+    expect(new Set(asks(seen)).size).toBe(1);
+    expect(screen.queryByRole('button', { name: 'Restore your previous text' })).toBeInTheDocument();
+    await userEvent.click(button('Restore your previous text'));
+    expect(box().value).toBe('Words at the first click.');
+    await waitFor(() => expect(served.state.edited).toBe('Words at the first click.'), { timeout: 3000 });
+  });
+
+  it('a lost reply does not replace a working backup until a redraft actually arrives', async () => {
+    const { state, land } = serve({}, { edited: 'My original.' });
+    await openProfile();
+    await shows('My original.');
+    await userEvent.click(await ready('Draft the profile'));
+    await working();
+    land();
+    await shows(drafted(1));
+    server.use(http.post('/api/cast/drafts/:id/profile', () => HttpResponse.error()));
+    await userEvent.click(await ready('Draft again'));
+    await ready('Retry');
+    await userEvent.click(button('Restore your previous text'));
+    expect(box().value).toBe('My original.');
+    await waitFor(() => expect(state.edited).toBe('My original.'), { timeout: 3000 });
+  });
+
+  it.each(['saved here', 'saved in another tab', 'a redraft', 'a reconnect snapshot', 'the global stream', 'an edit conflict'])('a delayed initial template cannot hide a newer profile — %s', async (event) => {
+    const seen = recordRequests();
+    const served = serve();
+    if (event === 'the global stream') served.touch({ state: 'running', jobId: `cast:${D}/p1` });
+    const { open, opened } = gate();
+    server.use(http.get('/api/cast/drafts/:id/profile', async () => {
+      await opened;
+      return HttpResponse.json(makeCastProfile());
+    }, { once: true }));
+    await openProfile();
+    await waitFor(() => expect(reads(seen)).toBe(1));
+    const text = event === 'a redraft' || event === 'the global stream' ? drafted(1) : 'A fresh edit.';
+    if (event === 'the global stream') {
+      served.state.texts.push(text);
+      served.touch();
+      act(() => {
+        MockEventSource.instances.get(`${DRAFT}/events`)![0]!.onerror?.();
+        MockEventSource.emit('/api/events', { type: 'job-status', kind: 'cast-profile', state: 'done', draftId: D, jobId: `cast:${D}/p1` });
+      });
+    } else if (event === 'an edit conflict') {
+      served.put(text);
+      fireEvent.change(box(), { target: { value: 'Typed here.' } });
+      await waitFor(() => expect(saves(seen)).toEqual(['Typed here.']), { timeout: 3000 });
+    } else if (event === 'saved here') {
+      fireEvent.change(box(), { target: { value: text } });
+      await waitFor(() => expect(served.state.edited).toBe(text), { timeout: 3000 });
+      await waitFor(() => expect(rail()).toHaveTextContent('Draft saved'));
+    } else if (event === 'saved in another tab') savedElsewhere(served, text);
+    else if (event === 'a redraft') served.land();
+    else {
+      served.put(text);
+      act(() => { MockEventSource.emit(`${DRAFT}/events`, { type: 'snapshot', draft: served.state.draft }); });
+    }
+    // A fresh GET must start without waiting for the stale one to finish. Then
+    // let the template through and check which revision the next edit uses.
+    const expectedReads = event === 'an edit conflict' ? 3 : 2;
+    try {
+      await waitFor(() => expect(reads(seen)).toBe(expectedReads));
+      await shows(text);
+    } finally { open(); }
+    await sleep(100);
+    expect(box().value).toBe(text);
+    expect(reads(seen)).toBe(expectedReads);
+    expect(saves(seen)).toEqual(event === 'saved here' ? [text] : event === 'an edit conflict' ? ['Typed here.'] : []);
+    expect(asks(seen)).toEqual([]);
+    fireEvent.change(box(), { target: { value: 'The next edit.' } });
+    await waitFor(() => expect(served.state.edited).toBe('The next edit.'), { timeout: 3000 });
+    expect(requestsTo(seen, 'PUT', PROFILE).at(-1)!.json).toMatchObject({ expect: textRevOf(text) });
+  });
 
   it('a text saved in another tab is shown here, and the next words are typed into that one', async () => {
     const seen = recordRequests();
@@ -742,6 +1022,7 @@ describe('Profile — the text', () => {
     await openProfile();
     expect(await screen.findByRole('alert')).toHaveTextContent('The profile could not be read — profile/draft-1.md is far past any profile');
     expect(box()).toHaveAttribute('readonly');
+    expect(button('Draft again')).toBeDisabled();
     expect(screen.queryByRole('button', { name: 'Insert template' })).not.toBeInTheDocument();
     broken = false;
     await userEvent.click(button('Try again'));
@@ -799,6 +1080,8 @@ describe('Profile on /cast/new', () => {
     await working();
     const [first, second] = asks(seen);
     expect(second).toBe(first);
+    const original = { clientToken: first, expect: { updatedAt: makeCastDraft().updatedAt, textRev: null } };
+    expect(requestsTo(seen, 'POST', PROFILE).map((r) => r.json)).toEqual([original, original]);
     expect(creates(seen)).toHaveLength(1);
   });
 

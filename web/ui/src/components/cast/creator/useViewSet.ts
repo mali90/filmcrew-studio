@@ -6,12 +6,12 @@
 //
 // One thing is this browser's own: the extra slots they have added, until a view fills them. The draft has no
 // place for a wish.
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import type { CastDraft, CastViewId, CastViewRequest } from '../../../../../shared/api-types';
 import { buildSlots, setWith, type Slot } from '../../../lib/cast-slots';
 import { useToast } from '../../ui/Toast';
 import { wordsOf } from './common';
-import { readAddedSlots, writeAddedSlots } from './creator-storage';
+import { readAddedSlots, watchAddedSlots, writeAddedSlots } from './creator-storage';
 import type { WriteSelection } from './useSelectionWriter';
 
 export interface ViewSet {
@@ -21,63 +21,104 @@ export interface ViewSet {
   add: (view: CastViewId, text?: string) => void;
   /** Out of the set. Its images stay in the draft. */
   remove: (view: CastViewId) => void;
+  /** A separate reference sharing a view with another slot. */
+  removeImage: (imageId: string) => void;
   /** To the take before (-1) or after (+1) the chosen one. */
   step: (view: CastViewId, by: -1 | 1) => void;
   /** A take that waits beside the set goes into it. */
   keep: (view: CastViewId) => void;
 }
 
-const slotOf = (draft: CastDraft, view: CastViewId, added: CastViewRequest[]) => buildSlots(draft, added).find((s) => s.view === view);
+const slotOf = (draft: CastDraft, view: CastViewId, added: CastViewRequest[]) => buildSlots(draft, added).find((s) => !s.separate && s.view === view);
+
+const includes = (list: CastViewRequest[], item: CastViewRequest) =>
+  list.some((s) => s.view === item.view && s.text === item.text);
 
 export function useViewSet(draft: CastDraft, write: WriteSelection): ViewSet {
   const { id } = draft;
   const { toast } = useToast();
   const [added, setAdded] = useState(() => readAddedSlots(id) ?? []);
-  const latest = () => readAddedSlots(id) ?? added; // another tab may have added some; a browser that keeps nothing has these
-  const note = (next: CastViewRequest[]) => { writeAddedSlots(id, next); setAdded(next); };
+  const steps = useRef(new Map<CastViewId, { from: Set<string>; to: string; alerts: Set<string> }>());
+  const localOnly = useRef(false);
+  const latest = () => localOnly.current ? added : readAddedSlots(id) ?? [];
+  const note = (all: CastViewRequest[], mine = added) => {
+    localOnly.current = !writeAddedSlots(id, all);
+    setAdded(mine.filter((a) => includes(all, a)));
+  };
 
-  // Once a view of it is in the set, that is why it has a slot: taken out again, in whatever browser, it is out.
+  // Keep a removal from another tab, never an extra purchase or new wording. Once selected,
+  // a view belongs to the draft and no longer needs the browser's note.
   useEffect(() => {
-    const all = latest();
-    const waiting = all.filter((a) => !slotOf(draft, a.view, all)?.chosen);
-    if (waiting.length < all.length) note(waiting);
-  }, [draft]);
+    const sync = () => {
+      const all = latest();
+      const waiting = all.filter((a) => !includes(added, a) || !slotOf(draft, a.view, all)?.chosen);
+      if (waiting.length < all.length) note(waiting);
+      else if (added.some((a) => !includes(waiting, a))) setAdded(added.filter((a) => includes(waiting, a)));
+    };
+    sync();
+    return watchAddedSlots(id, sync);
+  }, [draft, added]);
 
-  /** `wish` is the take the slot is to hold instead of the one it has (null: none); undefined leaves it. */
-  const change = async (view: CastViewId, wish: (slot: Slot) => string | null | undefined, among = latest()) => {
-    let asked: { was: string | null; now: string | null } | undefined;
+  // Bind both ends of the change to what was on screen at the click. Even the FIRST call to this
+  // writer can be after another PUT has brought a redraw into the set.
+  const change = async (view: CastViewId, was: string | null, now: string | null, alerts?: Set<string>) => {
     try {
       await write((d) => {
-        const slot = slotOf(d, view, among);
-        const held = slot?.chosen?.id ?? null;
-        const now = slot && wish(slot);
-        if (now !== undefined) asked ??= { was: held, now }; // as it was seen: the draft may be another one when this runs again
-        if (!asked || held === asked.now) return null; // nothing to do, or somebody has done it
-        if (held !== asked.was) throw new Error('that view changed meanwhile. What it holds now is on screen.');
-        return { views: setWith(d, asked.was, asked.now) };
+        const held = slotOf(d, view, added)?.chosen?.id ?? null;
+        if (held === now) return null; // somebody has done it already
+        if (held !== was || (now && d.selection.views.includes(now))) throw new Error('that view changed meanwhile. What it holds now is on screen.');
+        return { views: setWith(d, was, now) };
       });
     } catch (e) {
-      toast({ kind: 'error', text: `Couldn't change the set — ${wordsOf(e)}` });
+      // One new take can invalidate several queued presses. Say so once per sequence.
+      const text = `Couldn't change the set — ${wordsOf(e)}`;
+      if (!alerts?.has(text)) toast({ kind: 'error', text });
+      alerts?.add(text);
     }
   };
-  const putIn = ({ chosen, current, takes }: Slot) => (chosen ? undefined : (current ?? takes.at(-1))?.id);
+  const putIn = (slot: Slot | undefined) => {
+    if (!slot || slot.chosen) return;
+    const take = slot.current ?? slot.takes.at(-1);
+    if (take) void change(slot.view, null, take.id);
+  };
 
   return {
     added,
     add: (view, text) => {
       const asked = text ? { view, text } : { view };
       // Drawn from this look before, and taken out: it goes back in, and is not offered for money again.
-      if (slotOf(draft, view, [asked])?.current) void change(view, putIn, [asked]);
-      else note([...latest().filter((a) => a.view !== view), asked]);
+      const slot = slotOf(draft, view, [asked]);
+      if (slot?.current) putIn(slot);
+      else note([...latest().filter((a) => a.view !== view), asked], [...added, asked]);
     },
     remove: (view) => {
-      note(latest().filter((a) => a.view !== view));
-      void change(view, ({ chosen }) => (chosen ? null : undefined));
+      const take = slotOf(draft, view, added)?.chosen;
+      note(latest().filter((a) => a.view !== view || !includes(added, a)));
+      if (take) void change(view, take.id, null);
     },
-    step: (view, by) => void change(view, ({ takes, chosen }) => {
-      const at = takes.findIndex((i) => i.id === chosen?.id);
-      return at < 0 ? undefined : takes[at + by]?.id;
-    }),
-    keep: (view) => void change(view, putIn),
+    removeImage: (imageId) => {
+      void write((d) => d.selection.views.includes(imageId) ? { views: d.selection.views.filter((id) => id !== imageId) } : null)
+        .catch((e) => toast({ kind: 'error', text: `Couldn't change the set — ${wordsOf(e)}` }));
+    },
+    step: (view, by) => {
+      const slot = slotOf(draft, view, added);
+      if (!slot?.chosen) return;
+      // Presses can outrun the PUTs. A render anywhere along our queued path still
+      // continues from its last destination. An unrelated take starts a new path.
+      const seen = slot.chosen.id;
+      const pending = steps.current.get(view);
+      const path = pending?.from.has(seen) ? pending : undefined;
+      const was = path?.to ?? seen;
+      const at = slot.takes.findIndex((i) => i.id === was);
+      const to = at < 0 ? undefined : slot.takes[at + by]?.id;
+      if (!to) return;
+      const move = { from: path?.from ?? new Set<string>(), to, alerts: path?.alerts ?? new Set<string>() };
+      move.from.add(was);
+      steps.current.set(view, move);
+      void change(view, was, to, move.alerts).finally(() => {
+        if (steps.current.get(view) === move) steps.current.delete(view);
+      });
+    },
+    keep: (view) => putIn(slotOf(draft, view, added)),
   };
 }

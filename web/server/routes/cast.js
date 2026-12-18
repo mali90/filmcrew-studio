@@ -4,6 +4,7 @@
 // produce identical artifacts. All paths come from app.ctx (profilesDir/refsDir/voicesFile),
 // so the demo server and tests isolate their cast workspace completely. Guidance copy (frontal
 // face, 5–30s clips) lives in the UI.
+import { randomUUID } from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import os from 'node:os';
@@ -257,7 +258,9 @@ export async function registerCastRoutes(app) {
     if (!name || !SAFE_NAME.test(name)) throw Object.assign(new Error('a character name is required'), { statusCode: 400, hint: 'letters/numbers/spaces, e.g. "keeper"' });
     if (!clipPath) throw Object.assign(new Error('a voice clip is required'), { statusCode: 400, hint: 'attach the clip as the "clip" file field' });
     const queued = mgr.enqueue({
-      runId: `voice-${name}`, lane: 'spend', kind: 'mint-voice',
+      // A stale tab may hold the same name AND queue number after a restart.
+      // The name cannot contain a colon, so the UI can still label the mint.
+      runId: `voice-${name}:${randomUUID()}`, lane: 'spend', kind: 'mint-voice',
       script: path.join(root, 'src/cli/mint-voice.js'),
       args: [name, clipPath],
       env: { ...childEnv }, cwd: root,

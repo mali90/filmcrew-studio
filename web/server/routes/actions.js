@@ -69,14 +69,14 @@ export function registerActionRoutes(app) {
   });
 
   // Cancel ONE queued or running job by its queue id (j<N>) or its exact run id, as the queue strip
-  // lists it — for work that is not a run too: a voice mint (`voice-<name>`), whose cancel the
+  // lists it — for work that is not a run too: a voice mint (`voice-<name>:<uuid>`), whose cancel the
   // run-scoped route above has always 404'd, and a cast job (`cast:<draft>/<batch>`), whose cancel
   // the cast service records in its draft (it takes the draft's lock first; a held lock is a 409
   // and cancels nothing). Only a job the manager holds right now is found: anything else is a 404.
   // Any other job is cancelled by its own queue id, so a run's sibling jobs are never touched; the
   // run service records it from the manager's own 'error' event, exactly as for a run cancel.
-  // {runId}: the job with that queue id must also be that run's, or nothing is cancelled. Two voice mints of
-  // one character share a run id, and queue ids start at j1 again with the server: only both name one job.
+  // {runId}: the job with that queue id must also be that run's, or nothing is cancelled. Queue numbers
+  // restart at j1, so voice mints have a unique run id even for another mint of the same name.
   app.post('/api/queue/:queueId/cancel', async (req) => {
     const body = req.body ?? {};
     const { runId, ...more } = typeof body === 'object' && !Array.isArray(body) ? body : { body };

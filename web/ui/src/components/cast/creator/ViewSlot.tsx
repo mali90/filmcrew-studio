@@ -4,7 +4,7 @@
 import { useId } from 'react';
 import { AlertTriangle, XCircle } from 'lucide-react';
 import clsx from 'clsx';
-import { slotLabel, type Slot } from '../../../lib/cast-slots';
+import { slotId, slotLabel, type Slot } from '../../../lib/cast-slots';
 import { PILL_CLASS } from '../../run/JobCards';
 import { CheckAgain } from './CandidateTile';
 import type { BatchActions } from './useBatchActions';
@@ -53,7 +53,7 @@ export function ViewSlot({ slot, selected, onSelect, actions }: ViewSlotProps) {
     <li {...kept} className="flex min-w-0 flex-col gap-1.5">
       <button
         type="button"
-        data-view={slot.view}
+        data-view={slotId(slot)}
         aria-pressed={selected}
         aria-label={slotLabel(slot)}
         aria-describedby={`${id}-more`}

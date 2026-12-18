@@ -19,7 +19,7 @@ import type { CastBatch, CastDraft, CastImage, CastViewId, CastViewRequest, Imag
 import { DEFAULT_VIEWS, VIEWS, viewTextOfPrompt } from '../../../shared/cast-styles';
 import { shapeFor } from '../../../shared/image-models';
 import { MAX_REFS } from './cast-limits';
-import { canCheck, checksOn, failureCopy, isUsableLook, makerOf, plural, refusalCopy, tileCost, tileStateOf, unknownCopy, unsentCopy, type TileState } from './cast-tiles';
+import { canCheck, checksOn, failureCopy, isPendingBatch, isUsableLook, makerOf, plural, refusalCopy, tileCost, tileStateOf, unknownCopy, unsentCopy, type TileState } from './cast-tiles';
 
 // ── The slots ─────────────────────────────────────────────────────────────────────────────────
 
@@ -33,6 +33,8 @@ export interface SlotTrouble {
 
 export interface Slot {
   view: CastViewId;
+  /** An additional picture selected via CLI or API, identified by the image, not the shared view. */
+  separate?: string;
   label: string;
   /** What the view shows, in a few words (for a custom one, the person's own) — or why it was never drawn, or that
    *  there is something to put here. */
@@ -57,7 +59,7 @@ export interface Slot {
   coming: boolean;
   /** Asked for by the button that fills the set. */
   open: boolean;
-  /** Taking it out changes something: it is in the set, or here for no other reason than that it was added. */
+  /** Taking it out changes the set, the next bulk order, or the list of extra slots. */
   removable: boolean;
   /** Requests that brought no picture and still matter. */
   troubles: SlotTrouble[];
@@ -68,12 +70,35 @@ type Draft = Pick<CastDraft, 'images' | 'batches' | 'selection'>;
 
 const textOf = (image: CastImage | null | undefined): string | null => (image?.prompt ? viewTextOfPrompt(image.prompt) : null);
 
-/** Front, the three default views, then the extra ones — in send order, each view once, so there are never more
- *  than MAX_REFS. An extra view has its slot while it is in the set, while something of it is on its way or can
- *  still be fetched, and while the person has only `added` it: a picture of one that was taken out is no reason. */
+export const slotId = (slot: Slot) => slot.separate ?? slot.view;
+
+/** Like capViewOrder in cast-draft: reserve a place for each different view on its way,
+ * including draws the browser did not initiate. A redraw uses its current place. */
+export function placesLeft({ selection: { hero, views }, images, batches }: Draft): number {
+  const held = images.filter((i) => views.includes(i.id));
+  const pending = new Set(batches.filter(isPendingBatch).flatMap((b) => b.imageIds));
+  const coming = images.filter((i) => i.role === 'view' && i.parentId === hero && pending.has(i.id)
+    && ['pending', 'submitted', 'abandoned'].includes(i.status));
+  let free = MAX_REFS - (hero ? 1 : 0) - views.length;
+  for (const image of coming) {
+    if (held.some((i) => i.role !== 'existing' && i.view === image.view && (i.view !== 'custom' || textOf(i) === textOf(image)))) continue;
+    held.push(image);
+    free--;
+  }
+  return Math.max(0, free);
+}
+
+/** Front, the three default views, then extras. Each view has one ordinary slot for making
+ * requests and switching takes. A selection made outside this page can also hold separate
+ * pictures of the same view, each of which must still be visible and removable. */
 export function buildSlots(draft: Draft, added: CastViewRequest[] = []): Slot[] {
   const { hero, views } = draft.selection;
-  return VIEWS.flatMap(({ id: view, label, hint }): Slot[] => {
+  const batchOf = (image: CastImage): CastBatch | undefined => draft.batches.find((b) => b.id === image.batchId);
+  const selected = views.map((id) => draft.images.find((i) => i.id === id));
+  // The save sends the hero and then exactly selection.views. Empty places do not count,
+  // and a separately selected picture can push a default view beyond Kling’s four.
+  const beyondFour = (id: string) => views.indexOf(id) + 1 >= DEFAULT_VIEWS.length;
+  const slots = VIEWS.flatMap(({ id: view, label, hint }): Slot[] => {
     const shape = shapeFor(view);
     const extra = !DEFAULT_VIEWS.includes(view);
     if (view === 'front') {
@@ -83,24 +108,26 @@ export function buildSlots(draft: Draft, added: CastViewRequest[] = []): Slot[] 
         state: face ? 'done' : 'empty', stale: false, coming: false, open: false, removable: false, troubles: [], cost: null,
       }];
     }
-    const batchOf = (image: CastImage): CastBatch | undefined => draft.batches.find((b) => b.id === image.batchId);
     const stateOf = (image: CastImage) => tileStateOf(image, batchOf(image));
     const isPending = (image: CastImage) => stateOf(image) === 'queued' || stateOf(image) === 'drawing';
     const isLost = (image: CastImage) => stateOf(image) === 'unknown' && canCheck(image);
     const isFromLook = (image: CastImage) => image.parentId === hero;
 
     const drawn = draft.images.filter((i) => i.role === 'view' && i.view === view);
-    const chosen = drawn.find((i) => views.includes(i.id)) ?? null;
-    const busy = drawn.filter(isPending).at(-1);
     const asked = added.find((a) => a.view === view);
+    const chosen = selected.find((i) => i?.role === 'view' && i.view === view
+      && (view !== 'custom' || !asked || textOf(i) === asked.text)) ?? null;
+    const busy = drawn.filter(isPending).at(-1);
     const lost = drawn.filter(isLost); // of any look, in any words: each was paid for, perhaps, and can still be fetched
     if (extra && !chosen && !busy && !asked && !lost.length) return [];
     // Custom views of other words are other views: they are not takes of this one.
-    const about = chosen ?? busy;
-    const text = view !== 'custom' ? null : about ? textOf(about) : asked?.text ?? textOf(lost.at(-1));
-    const all = text ? drawn.filter((i) => (textOf(i) ?? text) === text) : drawn;
+    // A draw from another look may keep this slot visible, but cannot change the words
+    // of a new custom request. A draw already under way for this look still takes precedence.
+    const about = chosen ?? drawn.filter((i) => isPending(i) && isFromLook(i)).at(-1);
+    const text = view !== 'custom' ? null : about ? textOf(about) : asked?.text ?? textOf(busy ?? lost.at(-1));
+    const all = view === 'custom' ? drawn.filter((i) => textOf(i) === text) : drawn;
 
-    const takes = all.filter(isUsableLook);
+    const takes = all.filter((i) => isUsableLook(i) && (!views.includes(i.id) || i === chosen));
     const current = takes.filter(isFromLook).at(-1) ?? null;
     const fromLook = all.filter(isFromLook);
     const pending = fromLook.filter(isPending).at(-1);
@@ -135,17 +162,41 @@ export function buildSlots(draft: Draft, added: CastViewRequest[] = []): Slot[] 
       const other = view === 'custom' && textOf(image) !== text ? textOf(image) : null;
       return [{ image, state: outcome, words: other ? [`“${other}”`, ...words] : words, canCheck: canCheck(image), checking }];
     });
+    // A previous look can keep an extra slot on screen solely for progress or recovery.
+    // Only the set and the person's own additions request extras in the next paid batch.
+    const requested = !extra || !!chosen || !!asked;
+    const open = requested && !!request && !pending && !holds && !current && !risky.length;
     const priced = pending ?? chosen ?? onItsWay ?? (state === 'empty' ? undefined : last);
     return [{
       view, label, shape,
       hint: kept ? `${plural(takes.length, 'take')} kept, not in the set` : state === 'cancelled' && last ? unsentCopy(last, batchOf(last)) : text ?? hint,
-      extra, locked: false, request, takes, current, chosen, state, stale, coming: !!pending,
-      open: !!request && !pending && !holds && !current && !risky.length,
-      removable: !!chosen || (!!asked && !busy && !lost.length),
+      extra: chosen ? beyondFour(chosen.id) : extra, locked: false, request, takes, current, chosen, state, stale, coming: !!pending,
+      open,
+      removable: !!chosen || (!!asked && (open || (!busy && !lost.length))),
       troubles,
       cost: priced ? tileCost(priced, batchOf(priced)) : null,
     }];
   });
+  for (const image of selected) {
+    if (!image || slots.some((s) => s.chosen === image)) continue;
+    const { id } = image;
+    const view = image.view ?? 'front';
+    const label = VIEWS.find((v) => v.id === image.view)?.label ?? 'reference';
+    const at = image.view ? slots.map((s) => s.view).lastIndexOf(image.view) : -1;
+    slots.splice(at < 0 ? slots.length : at + 1, 0, {
+      view, label: `Additional ${label}`, hint: view === 'custom' ? textOf(image) ?? '' : '', shape: shapeFor(view),
+      separate: id, extra: beyondFour(id),
+      locked: false, request: null, takes: [image], current: image, chosen: image, state: 'done',
+      stale: !!image.parentId && image.parentId !== hero, coming: false, open: false, removable: true, troubles: [],
+      cost: tileCost(image, batchOf(image)),
+    });
+  }
+  // A full set can still redraw selected views. If not every new view fits, let the person
+  // choose which to order individually rather than silently choosing a paid subset.
+  if (slots.filter((s) => s.open && !s.chosen).length > placesLeft(draft)) {
+    for (const slot of slots) if (!slot.chosen) slot.open = false;
+  }
+  return slots;
 }
 
 /** The slots the one button fills: empty, failed and stale ones the chosen look has no picture for. */
@@ -174,8 +225,10 @@ export function setWith(draft: Pick<CastDraft, 'images' | 'selection'>, was: str
     const at = VIEWS.findIndex((v) => v.id === draft.images.find((i) => i.id === id)?.view);
     return at < 0 ? VIEWS.length : at;
   };
-  const kept = draft.selection.views.filter((id) => id !== was && id !== now);
-  return [...kept, ...(now ? [now] : [])].sort((a, b) => rank(a) - rank(b));
+  const next = draft.selection.views.filter((id) => id !== now);
+  const at = was ? next.indexOf(was) : -1;
+  next.splice(at < 0 ? next.length : at, at < 0 ? 0 : 1, ...(now ? [now] : []));
+  return next.sort((a, b) => rank(a) - rank(b));
 }
 
 /** The set for another look, named by `hero`: what was drawn from it comes back with it, so that nothing has to be

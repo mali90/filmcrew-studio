@@ -9,8 +9,9 @@
 // and a refusal is not.
 import { useEffect, useRef, useState } from 'react';
 import { keepPreviousData, useQuery, useQueryClient } from '@tanstack/react-query';
-import type { CastDraft, CastProfileView } from '../../../../../shared/api-types';
+import type { CastDraft, CastProfileExpect, CastProfileSaved, CastProfileView } from '../../../../../shared/api-types';
 import { api, type ApiClientError } from '../../../api/client';
+import { refreshCastQuery } from '../../../api/draft-query';
 import { PROFILE_EDIT_MAX } from '../../../lib/cast-limits';
 import { retryDelay, wordsOf } from './common';
 import { readPreviousProfile, writePreviousProfile } from './creator-storage';
@@ -44,10 +45,10 @@ export interface ProfileText {
   saveAgain?: () => void;
   /** Send what is still waiting, now (the person is moving on). */
   flush: () => void;
-  /** The same, and wait for it: is everything typed on the draft? */
-  settle: () => Promise<boolean>;
+  /** Flush the text before asking for a new profile. Only our own save can advance the reviewed revisions. */
+  settle: () => Promise<CastProfileExpect | 'unsaved' | 'changed'>;
   /** Keep the text on screen at hand: a new draft is about to replace it. */
-  setAside: () => void;
+  setAside: (outcome: 'queued' | 'unconfirmed' | 'replayed') => void;
   /** The text that was replaced, when it is not the one on screen. */
   previous: string | null;
   /** Put it back; the one it replaces is then the previous one. */
@@ -92,12 +93,16 @@ export function useProfileText(draft: CastDraft, open: boolean): ProfileText {
   });
   const [work, setWork] = useState<Work>({ typed: null, unsent: false, base: null, unanswered: [], sending: false, failures: 0, refusal: null, overtaken: false, savedAt: 0 });
   const [previous, setPrevious] = useState(() => readPreviousProfile(id));
+  // A lost reply is no proof a redraft replaced anything. Keep the previous backup
+  // intact until the draft arrives, even if the queue acknowledgement never does.
+  const awaitingDraft = useRef<string | null>(null);
   // The timers and answers below outlive the render that started them, so they read the latest from here.
   const now = useRef({ work, q });
   now.current.q = q;
   const update = (change: Partial<Work>) => { now.current.work = { ...now.current.work, ...change }; setWork(now.current.work); };
   const timer = useRef<ReturnType<typeof setTimeout>>();
   const out = useRef<Promise<void>>();
+  const lastSave = useRef<CastProfileSaved>();
 
   const isReadSince = ({ work: w, q: read }: typeof now.current) => read.dataUpdatedAt >= w.savedAt;
   /** What was typed stands until it is saved and a later read shows another text (another tab's, or a new draft). */
@@ -115,10 +120,14 @@ export function useProfileText(draft: CastDraft, open: boolean): ProfileText {
   /** Another text has come in the place of the one on screen. What was typed here must not go over it later: it is kept
    *  as the previous text instead. */
   const stepAside = (overtaken: boolean) => {
-    const { typed } = now.current.work;
+    const { typed, unsent } = now.current.work;
     clearTimeout(timer.current);
     timer.current = undefined;
-    if (typed !== null) keep(typed);
+    // A prior successful save leaves typed in memory even after another tab's edit
+    // is displayed. Only genuinely unsaved words supersede the backup of that edit.
+    if (unsent && typed !== null) keep(typed);
+    else if (!overtaken && awaitingDraft.current !== null) keep(awaitingDraft.current);
+    awaitingDraft.current = null;
     update({ typed: null, unsent: false, unanswered: [], refusal: null, failures: 0, overtaken });
   };
 
@@ -127,10 +136,12 @@ export function useProfileText(draft: CastDraft, open: boolean): ProfileText {
     update({ sending: true, refusal: null, unanswered: [...unanswered, markdown] });
     try {
       const saved = await api.saveCastProfile(id, { markdown, expect: base, pending: unanswered.at(-1) }, { keepalive: leaving });
+      lastSave.current = saved;
+      awaitingDraft.current = null;
       const { typed, unsent } = now.current.work;
       update({ sending: false, failures: 0, unsent: unsent && typed !== markdown, base: saved.textRev, unanswered: [], savedAt: Date.now() });
       qc.setQueryData(['cast-draft', id], { draft: saved.draft });
-      void qc.invalidateQueries({ queryKey: ['cast-draft-profile', id] });
+      void refreshCastQuery(qc, ['cast-draft-profile', id]);
       void qc.invalidateQueries({ queryKey: ['cast-drafts'] });
       // typed while that was on its way, and not waiting for the typing to rest
       if (timer.current === undefined) void send();
@@ -150,7 +161,7 @@ export function useProfileText(draft: CastDraft, open: boolean): ProfileText {
         } else {
           update({ sending: false });
           stepAside(true);
-          void qc.invalidateQueries({ queryKey: ['cast-draft-profile', id] });
+          void refreshCastQuery(qc, ['cast-draft-profile', id]);
         }
         void qc.invalidateQueries({ queryKey: ['cast-draft', id] }); // a draft is being written, perhaps, or it is closed
       } else {
@@ -217,13 +228,35 @@ export function useProfileText(draft: CastDraft, open: boolean): ProfileText {
     saveAgain: refusal ? () => void send() : undefined,
     flush,
     settle: async () => {
-      const { overtaken: before } = now.current.work;
+      // Capture what the click reviewed, before waiting. A stream update or a read during the
+      // wait cannot authorize an LLM request over somebody else's text.
+      const reviewed = { updatedAt: draft.updatedAt, textRev: isReadSince({ work, q }) ? q.data?.textRev ?? null : work.base };
+      const before = lastSave.current;
       await out.current;
       await send();
-      const { unsent: waiting, overtaken: after } = now.current.work;
-      return !waiting && (before || !after); // set aside just now, they are not on the draft either
+      const after = now.current.work;
+      if (after.unsent || after.sending || (!work.overtaken && after.overtaken)) return 'unsaved';
+      const saved = lastSave.current;
+      if (!saved || saved === before) return reviewed;
+      // A PUT can have saved our words onto a draft with a different description. Its newer
+      // revision then covers changes we never reviewed. Keep the save but cancel the ask.
+      const { name, description, look, style } = saved.draft.brief;
+      const brief = draft.brief;
+      if (name !== brief.name || description !== brief.description || look !== brief.look || style !== brief.style) return 'changed';
+      return { updatedAt: saved.draft.updatedAt, textRev: saved.textRev };
     },
-    setAside: () => keep(shownOf(now.current)),
+    setAside: (outcome) => {
+      // On a replay, the profile GET may already show the result while the
+      // draft GET still shows the previous job. Only the first click saw the
+      // text that was actually replaced. A stream may have backed it up already.
+      if (outcome === 'replayed') {
+        if (awaitingDraft.current !== null) keep(awaitingDraft.current);
+        awaitingDraft.current = null;
+        return;
+      }
+      awaitingDraft.current = outcome === 'unconfirmed' && seen.current === landed ? text : null;
+      if (awaitingDraft.current === null) keep(text);
+    },
     previous: previous !== null && previous !== text ? previous : null,
     restore: () => {
       const back = previous;

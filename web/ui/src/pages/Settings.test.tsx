@@ -4,12 +4,12 @@ import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
 import { MemoryRouter } from 'react-router-dom';
 import { describe, expect, it } from 'vitest';
 import { HttpResponse, http, server } from '../test/msw';
-import { SETUP_COMPLETE } from '../test/fixtures';
+import { api } from '../api/client';
+import { CAST_IMAGE_MODELS, SETUP_COMPLETE } from '../test/fixtures';
 import { ToastProvider } from '../components/ui/Toast';
 import SettingsPage from './Settings';
 
-function renderSettings() {
-  const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+function renderSettings(qc = new QueryClient({ defaultOptions: { queries: { retry: false } } })) {
   return render(
     <QueryClientProvider client={qc}>
       <ToastProvider>
@@ -48,6 +48,27 @@ describe('Settings — defaults', () => {
 });
 
 describe('Settings — keys', () => {
+  it('shows the newly connected image provider on an immediate return to the creator', async () => {
+    const client = new QueryClient({ defaultOptions: { queries: { retry: false, staleTime: Infinity } } });
+    const models = { queryKey: ['cast-image-models'], queryFn: api.castImageModels };
+    let connected = false;
+    server.use(
+      http.get('/api/cast/image-models', () => HttpResponse.json({
+        ...CAST_IMAGE_MODELS, keys: { fal: true, segmind: connected },
+      })),
+      http.post('/api/settings/env', () => {
+        connected = true;
+        return HttpResponse.json({ written: ['SEGMIND_API_KEY'] });
+      }),
+    );
+    expect((await client.fetchQuery(models)).keys.segmind).toBe(false);
+    renderSettings(client);
+    await userEvent.type(screen.getByLabelText('Segmind key'), 'test-key');
+    await userEvent.click(screen.getByRole('button', { name: 'Save keys' }));
+    await screen.findByText(/Keys saved/);
+    expect((await client.fetchQuery(models)).keys.segmind).toBe(true);
+  });
+
   it('shows the masked current value as a placeholder and posts only the touched envs', async () => {
     let body: unknown = null;
     server.use(
