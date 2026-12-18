@@ -7,6 +7,7 @@ import { UserPlus } from 'lucide-react';
 import clsx from 'clsx';
 import type { CastDraft, CastImage } from '../../../../../shared/api-types';
 import { VIEWS } from '../../../../../shared/cast-styles';
+import { existingSources, referenceName } from '../../../lib/cast-slots';
 import { castSpendLabel, mayHaveBilledLabel } from '../../../lib/format';
 import { Button } from '../../ui/Button';
 import { lookName, profileWord, styleName, viewsWord } from './creator-steps';
@@ -24,6 +25,7 @@ export interface CharacterSoFar {
   /** null on /cast/new: nothing has been generated, so nothing is saved or spent. */
   draft: CastDraft | null;
   brief: { name: string; style: string | null };
+  previewStyle?: string;
   /** The candidate the person is looking at; left out, the chosen look stands in. */
   selected?: CastImage | null;
 }
@@ -45,7 +47,7 @@ export function ForwardButton({ forward }: { forward: ForwardAction }) {
       <Button
         variant="primary"
         size="lg"
-        className="w-full justify-center"
+        className="w-full justify-center !whitespace-normal break-words"
         disabled={!!forward.blocked}
         aria-describedby={forward.blocked ? reasonId : undefined}
         loading={forward.loading}
@@ -90,12 +92,13 @@ function Preview(props: CharacterSoFar) {
       </div>
     );
   }
-  const name = lookName(draft, look.image);
+  const existing = look.image.role === 'existing' && look.image.provenance?.origin;
+  const name = existing ? referenceName(existing) : lookName(draft, look.image);
   return (
     <div>
       <img src={look.url} alt={name} className={clsx(PREVIEW, 'bg-stage object-contain')} />
       {look.image.id === draft.selection.hero ? (
-        <p className="mt-2 inline-flex h-5 items-center rounded-full bg-[var(--status-done-soft)] px-2 text-caption font-medium text-status-done">Chosen look</p>
+        <p className="mt-2 inline-flex h-5 items-center rounded-full bg-[var(--status-done-soft)] px-2 text-caption font-medium text-status-done">{existing ? `Drawn from ${name}` : 'Chosen look'}</p>
       ) : (
         <p className="tnum mt-2 text-caption text-ink-muted">Selected · {name}</p>
       )}
@@ -106,9 +109,10 @@ function Preview(props: CharacterSoFar) {
 /** The set a save would copy, in send order: the chosen look as the face, then the views. */
 function SetStrip({ draft }: { draft: CastDraft }) {
   const { hero, views } = draft.selection;
-  const held = [hero, ...views].flatMap((id) => {
+  const previous = existingSources(draft);
+  const held = [...(previous.length ? previous.map((i) => i.id) : [hero]), ...views].flatMap((id) => {
     const image = draft.images.find((i) => i.id === id);
-    return image?.url ? [{ id: image.id, url: image.url, view: id === hero ? 'front' : image.view }] : [];
+    return image?.url ? [{ id: image.id, url: image.url, view: id === hero && !previous.length ? 'front' : image.view }] : [];
   });
   if (!held.length) return null;
   return (
@@ -122,7 +126,11 @@ function SetStrip({ draft }: { draft: CastDraft }) {
   );
 }
 
-export function CharacterRail({ draft, brief, selected, modelName, forward, autosave, onDiscard }: CharacterSoFar & {
+export function shownStyle({ draft, brief, previewStyle }: CharacterSoFar) {
+  return previewStyle ?? styleName(brief.style) ?? (draft && (draft.kind !== 'scratch' || draft.selection.hero) ? 'Match my image' : '—');
+}
+
+export function CharacterRail({ draft, brief, selected, previewStyle, modelName, forward, autosave, onDiscard }: CharacterSoFar & {
   /** "GPT Image 2.6 Sunburst on fal.ai"; null while it is not known. */
   modelName: string | null;
   forward?: ForwardAction | null;
@@ -131,14 +139,14 @@ export function CharacterRail({ draft, brief, selected, modelName, forward, auto
 }) {
   const inDoubt = mayHaveBilledLabel(draft?.totals);
   const facts: [string, string][] = [
-    ['style', styleName(brief.style) ?? '—'],
+    ['style', shownStyle({ draft, brief, previewStyle })],
     ['image model', modelName ?? '—'],
     ['views', viewsWord(draft)],
-    ['profile', profileWord(draft)],
+    ['profile', draft?.target ? 'Unchanged' : profileWord(draft)],
     ['spent so far', castSpendLabel(draft?.totals)],
     ...(inDoubt ? ([['may have billed', inDoubt]] as [string, string][]) : []),
     // Nobody here knows what the LLM charges, so the total above says it leaves that out.
-    ['profile draft', 'your LLM — not counted here'],
+    ...(!draft?.target ? [['profile draft', 'your LLM — not counted here'] as [string, string]] : []),
   ];
   return (
     <aside

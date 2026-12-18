@@ -17,7 +17,7 @@ import { heroPrompt, styleById, variationPrompt } from '../../../../src/lib/cast
 import { imageContentPolicyError } from '../../../../src/lib/queue-transport.js';
 import { makeCastBatch, makeCastDraft, makeCastImage } from '../test/fixtures';
 import {
-  canCheck, checksOn, currentBatchIds, failureCopy, isCalledOff, lookBatches, modelNames, newsOf, refusalCopy, refusalReason, retryBody, tileCost, tileStateOf, unsentCopy, type TileState,
+  canCheck, checksOn, costOf, currentBatchIds, failureCopy, isCalledOff, lookBatches, modelNames, newsOf, refusalCopy, refusalReason, retryBody, tileCost, tileStateOf, unsentCopy, type TileState,
 } from './cast-tiles';
 
 const ENDED: CastBatchState[] = ['done', 'partial', 'failed', 'cancelled', 'interrupted'];
@@ -80,6 +80,18 @@ describe('retryBody', () => {
     expect(retryBody(rejected(), makeCastBatch({ kind: 'looks' }))).toEqual({ kind: 'looks', count: 1 });
     expect(retryBody(child, makeCastBatch({ kind: 'more', parentId: 'i002' }))).toEqual({ kind: 'more', imageId: 'i002', count: 1 });
     expect(retryBody(child, makeCastBatch({ kind: 'edit', parentId: 'i002', instruction: 'add glasses' }))).toEqual({ kind: 'edit', imageId: 'i002', instruction: 'add glasses' });
+  });
+  it('can request another clean front or restyle only with a known source and appropriate style', () => {
+    const image = { ...child, role: 'edit' as const };
+    const clean = makeCastBatch({ kind: 'edit', parentId: image.parentId, instruction: null });
+    const restyle = makeCastBatch({ kind: 'restyle', parentId: image.parentId });
+    expect(retryBody(image, clean)).toEqual({ kind: 'edit', imageId: image.parentId, preset: 'clean-front' });
+    expect(retryBody(image, { ...clean, parentId: 'i009' })).toBeNull();
+    expect(lookBatches(makeCastDraft({ images: [image], batches: [restyle] }))[0]!.tiles[0]!.retry)
+      .toEqual({ kind: 'restyle', imageId: image.parentId });
+    expect(lookBatches(makeCastDraft({
+      images: [image], batches: [restyle], brief: { name: 'Bea', description: 'A baker', look: '', style: null },
+    }))[0]!.tiles[0]!.retry).toBeNull();
   });
   it('is none where the order cannot be made again', () => {
     expect(retryBody(rejected(), makeCastBatch({ kind: 'more' })), 'no parent').toBeNull();
@@ -169,6 +181,40 @@ describe('the words', () => {
 const inBatch = (batchId: string, ids: string[], over: Partial<CastImage> = {}) => ids.map((id) => makeCastImage({ id, batchId, ...over }));
 const draftOf = (batches: Partial<CastBatch>[], images: CastImage[], over: Partial<CastDraft> = {}) => makeCastDraft({
   images, batches: batches.map((b) => makeCastBatch({ imageIds: images.filter((i) => i.batchId === b.id).map((i) => i.id), ...b })), ...over,
+});
+
+describe('uploaded looks', () => {
+  const original = makeCastImage({ batchId: null, role: 'upload', provenance: { source: 'upload', submits: 0 } });
+  const result = makeCastImage({ id: 'i002', role: 'edit', parentId: 'i001' });
+  const batch = makeCastBatch({ kind: 'edit', parentId: 'i001', imageIds: ['i002'] });
+
+  it('keeps the original as a selectable look without making it a paid batch or assigning a style', () => {
+    const batches = lookBatches(makeCastDraft({ images: [original, result], batches: [batch] }));
+    expect(batches).toHaveLength(2);
+    expect(batches[0]).toMatchObject({ title: 'Your image', batch: undefined, cost: 'nothing billed', tiles: [
+      { id: 'i001', usable: true, label: 'Look 1, your image', style: null, cost: null },
+    ] });
+    expect(batches[1]).toMatchObject({ id: 'b001', number: 1, tiles: [{ id: 'i002', label: 'Look 2, 3D animated, batch 1' }] });
+  });
+
+  it('identifies a retained original separately from a prepared local copy', () => {
+    const copy = { ...original, id: 'i002', provenance: { ...original.provenance, originalId: original.id } };
+    const batches = lookBatches(makeCastDraft({ images: [original, copy], batches: [] }));
+    expect(batches.map((b) => b.tiles[0]!.label)).toEqual(['Look 1, your original', 'Look 2, prepared image']);
+    expect(batches.every((b) => b.tiles[0]!.usable && !b.tiles[0]!.cost)).toBe(true);
+  });
+  it('shows a later upload last, without moving the earlier upload or counting per-slot files as looks', () => {
+    const later = { ...original, id: 'i003' };
+    const side = { ...original, id: 'i004', role: 'view' as const, view: 'profile' as const };
+    const batches = lookBatches(makeCastDraft({ images: [original, result, later, side], batches: [batch] }));
+    expect(batches.map((b) => b.tiles.map((t) => t.id))).toEqual([['i001'], ['i002'], ['i003']]);
+    expect(currentBatchIds(batches)).toEqual([batches[2]!.id]);
+  });
+
+  it('uses the same receipts for Studio history as the creator', () => {
+    expect(costOf([original], undefined)).toBe('nothing billed');
+    expect(costOf([result], batch)).toBe(lookBatches(makeCastDraft({ images: [result], batches: [batch] }))[0]!.cost);
+  });
 });
 
 describe('lookBatches', () => {
@@ -302,4 +348,15 @@ describe('newsOf', () => {
   it('a check that brought the image', () => {
     expect(newsOf(stage('partial', ['done', 'abandoned', 'done', 'done']), stage('partial', ['done', 'done', 'done', 'done'])).arrival).toBe('Look 2 ready — 4 of 4.');
   });
+});
+
+it('explicit style information wins over a misleading prompt or newer draft setting', () => {
+  const draft = makeCastDraft();
+  const face = draft.images[0]!;
+  face.provenance = prov({ style: 'anime' });
+  face.prompt = 'A legacy instruction';
+  expect(lookBatches(draft)[0]!.tiles[0]!.style).toBe('Anime');
+  face.provenance = prov({ style: null });
+  face.prompt = null;
+  expect(lookBatches(draft)[0]!.tiles[0]!.style).toBeNull();
 });

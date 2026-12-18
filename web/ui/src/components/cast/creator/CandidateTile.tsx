@@ -83,30 +83,38 @@ function Outcome({ tile, onCheck, checking }: Pick<CandidateTileProps, 'tile' | 
   }
 }
 
+export function PictureChoice({ radio, label, url, describedBy }: {
+  radio: RadioProps; label: string; url: string; describedBy?: string;
+}) {
+  const selected = radio['aria-checked'];
+  return (
+    <button
+      type="button"
+      {...radio}
+      aria-label={label}
+      aria-describedby={describedBy}
+      className={clsx(
+        'relative rounded-r2 border p-1 transition-colors duration-[120ms]',
+        selected ? 'border-accent bg-[var(--accent-soft)]' : 'border-line bg-surface-1 hover:border-line-strong',
+      )}
+    >
+      <img src={url} alt="" className="aspect-square w-full rounded-r1 bg-stage object-contain" />
+      {selected && (
+        <span className="absolute right-2.5 top-2.5 flex h-5 w-5 items-center justify-center rounded-full bg-accent text-onaccent">
+          <Check size={12} strokeWidth={3} aria-hidden />
+        </span>
+      )}
+    </button>
+  );
+}
+
 export function CandidateTile({ tile, radio, terms, onCheck, checking }: CandidateTileProps) {
   const costId = useId();
   const kept = useKeptFocus<HTMLDivElement>(pictureOrTile);
-  const selected = radio['aria-checked'];
   return (
     <div {...kept} tabIndex={-1} {...(tile.usable ? {} : { role: 'group', 'aria-label': tile.name })} className="flex min-w-0 flex-col gap-1.5">
       {tile.usable ? (
-        <button
-          type="button"
-          {...radio}
-          aria-label={tile.label}
-          aria-describedby={tile.cost ? costId : undefined}
-          className={clsx(
-            'relative rounded-r2 border p-1 transition-colors duration-[120ms]',
-            selected ? 'border-accent bg-[var(--accent-soft)]' : 'border-line bg-surface-1 hover:border-line-strong',
-          )}
-        >
-          <img src={tile.image.url!} alt="" className="aspect-square w-full rounded-r1 bg-stage object-contain" />
-          {selected && (
-            <span className="absolute right-2.5 top-2.5 flex h-5 w-5 items-center justify-center rounded-full bg-accent text-onaccent">
-              <Check size={12} strokeWidth={3} aria-hidden />
-            </span>
-          )}
-        </button>
+        <PictureChoice radio={radio} label={tile.label} url={tile.image.url!} describedBy={tile.cost ? costId : undefined} />
       ) : (
         <Outcome tile={tile} onCheck={onCheck} checking={checking} />
       )}

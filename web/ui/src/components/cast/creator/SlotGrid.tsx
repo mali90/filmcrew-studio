@@ -5,7 +5,7 @@ import { useEffect, useId, useRef, useState, type KeyboardEvent, type ReactNode 
 import { Plus } from 'lucide-react';
 import clsx from 'clsx';
 import type { CastViewId } from '../../../../../shared/api-types';
-import { EXTRA_VIEWS, VIEWS } from '../../../../../shared/cast-styles';
+import { DEFAULT_VIEWS, EXTRA_VIEWS, VIEWS } from '../../../../../shared/cast-styles';
 import { LIMITS, MAX_REFS } from '../../../lib/cast-limits';
 import { slotId, type Slot } from '../../../lib/cast-slots';
 import { Button } from '../../ui/Button';
@@ -27,6 +27,12 @@ export function SlotGrid({ slots, full = false, selected, onSelect, onAdd, actio
   /** The picked slot's actions. */
   children?: ReactNode;
 }) {
+  // An unfilled slot is removable only if explicitly added. A suggestion
+  // can give way to another request, and a Check again receipt takes no place.
+  const hasSources = slots.some((s) => !!s.existing);
+  const occupied = hasSources ? slots.filter((s) => s.locked || s.chosen || s.coming || s.removable).length : slots.length;
+  const alternatives = hasSources ? DEFAULT_VIEWS.filter((v) => v !== 'front' && !slots.some((s) => s.view === v)) : [];
+  const extras = EXTRA_VIEWS.filter((view) => !slots.some((s) => !s.existing && s.view === view));
   const kept = useKeptFocus<HTMLDivElement>(pickedOrFirst);
   const root = kept.ref;
   const buttonOf = (view: string) => root.current?.querySelector<HTMLElement>(`[data-view="${view}"]`);
@@ -53,8 +59,8 @@ export function SlotGrid({ slots, full = false, selected, onSelect, onAdd, actio
         ))}
         {onAdd && (
           <AddView
-            offered={EXTRA_VIEWS.filter((view) => !slots.some((s) => s.view === view))}
-            full={full || slots.length >= MAX_REFS}
+            offered={[...alternatives, ...extras]}
+            full={full || occupied >= MAX_REFS}
             onAdd={(view, text) => { landing.current = view; onAdd(view, text); }}
           />
         )}

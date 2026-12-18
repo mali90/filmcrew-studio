@@ -997,3 +997,271 @@ test('a resumed save is re-checked when it runs, not when it was planned: an app
     assert.equal((await cd.readDraft(s.draftDir)).status, 'committed');
   } finally { s.cleanup(); }
 });
+
+// ── extending an existing character through the web studio ───────────────────
+test('append runs its source guard under the studio save lock, before the first write and again on resume', P, async () => {
+  const s = await setup({ refs: { 'bea-01.png': imgBytes(0) }, profiles: { bea: '# Bea\n' }, mutate: asExtend(['bea-01.png']) });
+  try {
+    const plan = await planCommit(s.args);
+    const blocked = async (draft) => {
+      assert.ok(fs.existsSync(path.join(s.studio, 'characters/.saves.lock')), 'same lock as character deletion');
+      assert.equal(draft.id, s.draft.id);
+      throw Object.assign(new Error('the drawing source changed'), { statusCode: 409 });
+    };
+    await assert.rejects(applyCommit(plan, { guard: blocked }), /drawing source changed/);
+    assert.equal((await cd.readDraft(s.draftDir)).status, 'open');
+    assert.deepEqual(refsList(s.refsDir), ['bea-01.png']);
+    const { draftDir } = s;
+    const rec = { slug: plan.slug, name: plan.name, mode: plan.mode, files: plan.files, startedAt: NOW };
+    await cd.writeDraft(draftDir, { ...s.draft, commit: rec, status: 'committing' });
+    fs.copyFileSync(path.join(draftDir, plan.files[0].from), plan.files[0].to);
+    await assert.rejects(applyCommit(plan, { guard: blocked }), /drawing source changed/);
+    assert.equal((await cd.readDraft(draftDir)).status, 'committing');
+    assert.deepEqual(refsList(s.refsDir), ['bea-01.png', 'bea-02.png']);
+    await applyCommit(plan, { guard: (d) => assert.equal(d.status, 'committing') });
+    assert.equal((await cd.readDraft(draftDir)).status, 'committed');
+  } finally { s.cleanup(); }
+});
+
+test('append carries the selected source, an explicit Match and view tags, preserving the first reference', P, async () => {
+  const refs = { 'bea-01.png': imgBytes(7), 'bea-03.png': imgBytes(0) };
+  const s = await setup({ refs, profiles: { bea: '# Bea\n' }, mutate: (d) => {
+    const extended = asExtend(Object.keys(refs))(d);
+    extended.target.heroRef = 'bea-03.png';
+    extended.images[0].provenance.origin = 'bea-03.png';
+    extended.brief.style = null;
+    return extended;
+  } });
+  try {
+    await writeCharacterMeta(path.join(s.studio, 'characters'), { slug: 'bea', style: 'comic', hero: 'bea-01.png' });
+    const result = await applyCommit(await planCommit(s.args));
+    const meta = JSON.parse(fs.readFileSync(charFile(s.studio, 'bea')));
+    assert.equal(meta.hero, 'bea-03.png');
+    assert.equal(meta.style, null, 'Match my image overrides an older style');
+    assert.equal(meta.imageModel, MODEL);
+    assert.deepEqual(basenames(result.files), ['bea-04.png', 'bea-05.png']);
+    assert.match(fs.readFileSync(path.join(s.refsDir, 'bea-04.txt'), 'utf8'), /view:\s*three-quarter\b/);
+    assert.match(fs.readFileSync(path.join(s.refsDir, 'bea-05.txt'), 'utf8'), /view:\s*full-body\b/);
+    for (const [file, bytes] of Object.entries(refs)) assert.deepEqual(fs.readFileSync(path.join(s.refsDir, file)), bytes);
+  } finally { s.cleanup(); }
+});
+
+test('append from zero references makes the first new look the remembered front', P, async () => {
+  const s = await setup({ profiles: { bea: '# Bea\n' }, mutate: (d) => ({
+    ...d, kind: 'extend', target: { slug: 'bea', name: 'Bea', heroRef: null, existingRefs: [] },
+  }) });
+  try {
+    const plan = await planCommit(s.args);
+    assert.equal(plan.files[0].view, 'front');
+    await applyCommit(plan);
+    const meta = JSON.parse(fs.readFileSync(charFile(s.studio, 'bea')));
+    assert.equal(meta.hero, 'bea-01.png');
+    assert.equal(meta.refs[0].view, 'front');
+  } finally { s.cleanup(); }
+});
+
+test('promoting one history image links the original source id without changing the character’s drawing choices', P, async () => {
+  const origin = { draftId: '20261212-100000-aaaa', imageId: 'i011' };
+  const s = await setup({ profiles: { bea: '# Bea\n' }, refs: { 'bea-01.png': imgBytes(7) }, views: [],
+    mutate: (d) => ({ ...d, kind: 'extend', target: { slug: 'bea', name: 'Bea', heroRef: 'bea-01.png', existingRefs: ['bea-01.png'], promote: origin } }) });
+  try {
+    const prior = { slug: 'bea', name: 'Beatrice', hero: 'bea-01.png', style: 'chibi', imageModel: 'nano-banana-3@fal', brief: { description: 'a cook', look: 'a red scarf' }, draftIds: [origin.draftId] };
+    await writeCharacterMeta(path.join(s.studio, 'characters'), prior);
+    await applyCommit(await planCommit(s.args));
+    const meta = JSON.parse(fs.readFileSync(charFile(s.studio, 'bea')));
+    for (const key of ['name', 'style', 'hero', 'imageModel', 'brief']) assert.deepEqual(meta[key], prior[key], key);
+    assert.equal(meta.refs[0].draftId, origin.draftId);
+    assert.equal(meta.refs[0].imageId, origin.imageId);
+    assert.deepEqual(meta.draftIds, [origin.draftId, s.draft.id]);
+  } finally { s.cleanup(); }
+});
+
+test('create remembers the chosen look’s style even if the next batch would use a different preset', P, async () => {
+  const s = await setup({ mutate: (d) => {
+    d.images[0].prompt = cp.heroPrompt({ brief: d.brief, style: 'comic' });
+    return d;
+  } });
+  try {
+    await applyCommit(await planCommit(s.args));
+    const meta = JSON.parse(fs.readFileSync(charFile(s.studio, 'bea')));
+    assert.equal(meta.style, 'comic');
+    assert.equal(meta.hero, 'bea-01.png');
+  } finally { s.cleanup(); }
+});
+
+for (const names of [
+  ['bea-front.jpg', 'bea-smiling.webp'], ['bea.jpg'], ['bea-01.png', 'bea-smiling.png'],
+  ['bea-1.png'], ['bea-99.png'], ['bea-98.png'],
+]) {
+  test('append preserves render order before copying beside ' + names.join(', '), P, async () => {
+    const refs = Object.fromEntries(names.map((file, i) => [file, imgBytes(i)]));
+    const s = await setup({ refs, profiles: { bea: '# Bea\n' }, mutate: asExtend(names) });
+    try {
+      const before = snapshot(s.refsDir, s.profilesDir);
+      const plan = await planCommit(s.args);
+      assert.ok(plan.conflicts.some((c) => c.status === 409 && /render order/.test(c.reason)));
+      await assert.rejects(applyCommit(plan), { statusCode: 409, message: /render order/ });
+      assert.deepEqual(snapshot(s.refsDir, s.profilesDir), before);
+      assert.equal((await cd.readDraft(s.draftDir)).status, 'open');
+    } finally { s.cleanup(); }
+  });
+}
+
+test('append checks the raw render order for this character alone and permits safe manual names', P, async () => {
+  const owned = ['Bea Front.jpg', 'bea-09.png'];
+  const foreign = ['bea-jr-front.png', 'bea-9007199254740992.png'];
+  const refs = Object.fromEntries([...owned, ...foreign].map((file, i) => [file, imgBytes(i)]));
+  const profiles = { bea: '# Bea\n', 'bea-jr': '# Bea Jr\n', 'bea-9007199254740992': '# Bea II\n' };
+  const s = await setup({ refs, profiles, mutate: asExtend(owned) });
+  try {
+    const plan = await planCommit(s.args);
+    assert.deepEqual(plan.conflicts, []);
+    await applyCommit(plan);
+    const files = refsList(s.refsDir).filter((file) => !file.endsWith('.txt') && !foreign.includes(file));
+    assert.deepEqual(files, [...owned, 'bea-10.png', 'bea-11.png']);
+  } finally { s.cleanup(); }
+});
+
+for (const partial of [false, true]) {
+  test('recorded append with an unsafe original face stays intact ' + (partial ? 'after one copy' : 'before any copies'), P, async () => {
+    const refs = { 'bea-front.jpg': imgBytes(0) };
+    const s = await setup({ refs, profiles: { bea: '# Bea\n' }, mutate: asExtend(Object.keys(refs)) });
+    try {
+      // An early engine could record these destinations beside a manually named face.
+      const { slug, name, mode, files } = await planCommit(s.args);
+      assert.deepEqual(basenames(files), ['bea-01.png', 'bea-02.png']);
+      const commit = { slug, name, mode, files, startedAt: NOW };
+      const draft = await cd.writeDraft(s.draftDir, { ...s.draft, commit, status: 'committing' });
+      if (partial) fs.copyFileSync(path.join(s.draftDir, files[0].from), files[0].to);
+      const before = snapshot(s.refsDir, s.profilesDir, s.studio);
+      const plan = await planCommit({ ...s.args, draft });
+      assert.equal(plan.recorded, true);
+      const { reason, status } = plan.conflicts[0];
+      assert.equal(status, 409);
+      assert.match(reason, /interrupted save.*bea-01\.png.*bea-front\.jpg.*render order/i);
+      assert.match(reason, /archive.*studio.*profiles.*references.*captions/i);
+      assert.doesNotMatch(reason, /Number the existing|reopen the character/);
+      await assert.rejects(applyCommit(plan), { statusCode: 409, message: /recorded plan intact/ });
+      assert.deepEqual(snapshot(s.refsDir, s.profilesDir, s.studio), before);
+    } finally { s.cleanup(); }
+  });
+}
+
+test('append rechecks render order under the save lock, including a partly placed batch', P, async () => {
+  const s = await setup({ refs: { 'bea-01.png': imgBytes(0) }, profiles: { bea: '# Bea\n' }, mutate: asExtend(['bea-01.png']) });
+  try {
+    const plan = await planCommit(s.args);
+    const late = path.join(s.refsDir, 'bea-extra.png');
+    fs.writeFileSync(late, imgBytes(4));
+    await assert.rejects(applyCommit(plan), { statusCode: 409, message: /render order/ });
+    assert.equal((await cd.readDraft(s.draftDir)).status, 'open');
+    const rec = { slug: plan.slug, name: plan.name, mode: plan.mode, files: plan.files, startedAt: NOW };
+    await cd.writeDraft(s.draftDir, { ...s.draft, commit: rec, status: 'committing' });
+    fs.copyFileSync(path.join(s.draftDir, plan.files[0].from), plan.files[0].to);
+    const resume = () => cd.readDraft(s.draftDir).then((draft) => planCommit({ ...s.args, draft }));
+    const [conflict] = (await resume()).conflicts;
+    assert.match(conflict.reason, /bea-extra\.png.*render order/);
+    assert.match(conflict.hint, /verified later addition/);
+    await assert.rejects(applyCommit(plan), { statusCode: 409, message: /render order/ });
+    assert.equal(fs.existsSync(plan.files[1].to), false);
+    fs.unlinkSync(late);
+    const ready = await resume();
+    assert.deepEqual(ready.conflicts, []);
+    await applyCommit(ready);
+    assert.equal((await cd.readDraft(s.draftDir)).status, 'committed');
+  } finally { s.cleanup(); }
+});
+
+test('append never rounds an unsafe numeric suffix into another occupied number', P, async () => {
+  const refs = { 'bea-9007199254740992.png': imgBytes(7) };
+  const s = await setup({ refs, profiles: { bea: '# Bea\n' }, mutate: asExtend(Object.keys(refs)) });
+  try {
+    await assert.rejects(planCommit(s.args), { statusCode: 409 });
+    assert.deepEqual(fs.readFileSync(path.join(s.refsDir, Object.keys(refs)[0])), imgBytes(7));
+  } finally { s.cleanup(); }
+});
+
+test('a changed image can never become the new source of truth during commit planning', P, async () => {
+  for (const source of ['generated', 'upload']) {
+    const s = await setup({ mutate: (draft) => {
+      draft.images[0].provenance.source = source;
+      if (source === 'upload') draft.images[0].role = source;
+      return draft;
+    } });
+    try {
+      fs.writeFileSync(path.join(s.draftDir, 'images/i001.png'), imgBytes(5));
+      await assert.rejects(planCommit(s.args), { statusCode: 409 });
+      assert.deepEqual(refsList(s.refsDir), []);
+      assert.equal((await cd.readDraft(s.draftDir)).status, 'open');
+    } finally { s.cleanup(); }
+  }
+});
+
+test('a changed manifest digest after planning or in a recorded resume blocks the copy', P, async () => {
+  for (const resuming of [false, true]) {
+    const s = await setup();
+    try {
+      const plan = await planCommit(s.args);
+      const changed = structuredClone(s.draft);
+      changed.images[0].provenance.sha256 = 'c'.repeat(64);
+      if (resuming) {
+        changed.status = 'committing';
+        changed.commit = { slug: plan.slug, name: plan.name, mode: plan.mode, files: plan.files, startedAt: NOW };
+      }
+      await cd.writeDraft(s.draftDir, changed);
+      await assert.rejects(applyCommit(plan), { statusCode: 409 });
+      assert.deepEqual(refsList(s.refsDir), []);
+      assert.equal((await cd.readDraft(s.draftDir)).status, changed.status);
+    } finally { s.cleanup(); }
+  }
+});
+
+test('a registration callback runs after recording the plan under lock, before copies and never on replay', P, async () => {
+  const s = await setup();
+  try {
+    let calls = 0;
+    const register = async (draft) => {
+      calls++;
+      assert.equal(draft.status, 'committing');
+      assert.ok(fs.existsSync(path.join(s.studio, 'characters/.saves.lock')));
+      assert.deepEqual((await cd.readDraft(s.draftDir)).commit, draft.commit);
+      assert.deepEqual(refsList(s.refsDir), []);
+      throw new Error('simulated registration failure');
+    };
+    const plan = await planCommit(s.args);
+    await assert.rejects(applyCommit(plan, { register }), /registration failure/);
+    assert.equal(calls, 1);
+    assert.deepEqual(refsList(s.refsDir), []);
+    await applyCommit(plan, { register });
+    await applyCommit(plan, { register });
+    assert.equal(calls, 1);
+  } finally { s.cleanup(); }
+});
+
+test('a clean front keeps Match on commit even when the next style is a preset', P, async () => {
+  for (const legacy of [false, true]) {
+    const s = await setup({ mutate: (draft) => {
+      draft.kind = 'upload';
+      draft.images[0].role = 'edit';
+      draft.images[0].prompt = cp.cleanFrontPrompt({ brief: draft.brief });
+      if (!legacy) draft.images[0].provenance.style = null;
+      return draft;
+    } });
+    try {
+      await applyCommit(await planCommit(s.args));
+      assert.equal(JSON.parse(fs.readFileSync(charFile(s.studio, 'bea'))).style, null);
+    } finally { s.cleanup(); }
+  }
+});
+
+test('the browser and commit share one chosen-look style for saved, uploaded and legacy candidates', P, () => {
+  const style = cp.chosenStyle;
+  const preset = cp.styleById('comic');
+  const prompt = cp.heroPrompt({ brief: { description: cp.styleById('anime').fragment }, style: preset });
+  assert.equal(style({ role: 'look', prompt }, 'chibi'), 'comic');
+  assert.equal(style({ role: 'look', prompt, provenance: { style: 'anime' } }, 'chibi'), 'anime');
+  assert.equal(style({ role: 'edit', prompt, provenance: { style: null } }, 'chibi'), null);
+  assert.equal(style({ role: 'edit', prompt: cp.cleanFrontPrompt() }, 'chibi'), null);
+  assert.equal(style({ role: 'upload' }, 'chibi'), null);
+  assert.equal(style({ role: 'existing', provenance: { style: null } }, 'chibi'), 'chibi');
+});

@@ -527,6 +527,8 @@ function childStarters(rel, code) {
 // call that no longer exists is a failure too: a standing permission nobody is using is a door held
 // open on an empty room, and the next spawn added to that file would walk straight through it.
 const EXEMPT = new Map([
+  ["web/server/lib/cast-upload.js → execFile(bin || 'ffmpeg')",
+    'Local still decoder for a cast upload. One pipe in and out, no run, vendor, credentials or upscale lane.'],
   ['web/server/routes/setup.js → spawn(src/cli/doctor.js)',
     'POST /api/doctor runs doctor on the BOX\'s own environment on purpose — doctor\'s whole job is to report '
     + 'what THIS machine\'s .env says, and a pinned doctor would contradict `npm run doctor` from a terminal on '

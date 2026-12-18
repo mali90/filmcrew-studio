@@ -58,6 +58,20 @@ describe('useGlobalEvents', () => {
       return invalidate.mock.calls.map(([filters]) => filters?.queryKey);
     };
     const moved = (status: 'open' | 'committing' | 'committed' | 'deleted') => staleAfter({ type: 'cast-status', draftId: 'd1', status, active: 1, updatedAt: 'now' });
+    for (const keys of [
+      staleAfter({ type: 'cast-status', draftId: 'd1', status: 'open', slug: 'bea', active: 0, updatedAt: 'now' }),
+      staleAfter({ type: 'cast-changed', slug: 'bea', deleted: true }),
+    ]) {
+      expect(keys).toContainEqual(['cast-characters']);
+      expect(keys).toContainEqual(['cast-history', 'bea']);
+    }
+    for (const event of [
+      { type: 'cast-changed' } as const,
+      { type: 'snapshot' as const, queue: { active: [], queued: [] } },
+    ]) {
+      expect(staleAfter(event)).toContainEqual(['cast-history']);
+      expect(staleAfter(event)).toContainEqual(['cast-references']);
+    }
     expect(moved('open')).toEqual([['cast-drafts'], ['cast-draft', 'd1'], ['cast-draft-profile', 'd1']]);
     for (const status of ['committing', 'committed'] as const) expect(moved(status), 'it is in the cast by now').toContainEqual(['cast-characters']);
     expect(moved('deleted'), 'the cast is as it was').not.toContainEqual(['cast-characters']);

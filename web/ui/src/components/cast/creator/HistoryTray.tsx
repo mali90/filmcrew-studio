@@ -86,7 +86,7 @@ function Row({ batch: b, isNew, actions, children }: { batch: LookBatch; isNew: 
     <div {...kept} role="group" aria-labelledby={headingId} tabIndex={-1} className="space-y-2">
       <div className="flex flex-wrap items-center gap-x-2 gap-y-1">
         <p id={headingId} className="tnum text-caption text-ink-secondary">
-          {[`Batch ${b.number}`, b.title, b.cost, when && timeAgo(when)].filter(Boolean).join(' · ')}
+          {[b.number && `Batch ${b.number}`, b.title, b.cost, when && timeAgo(when)].filter(Boolean).join(' · ')}
         </p>
         {isNew && <NewPill />}
       </div>

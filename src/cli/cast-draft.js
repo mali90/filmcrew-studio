@@ -36,6 +36,7 @@ import {
   createDraft, draftView, foldJournals, isPidAlive, listDrafts, readDraft, setSelection, withDraftLock, writeDraft,
 } from '../lib/cast-draft.js';
 import { applyCommit, planCommit } from '../lib/cast-commit.js';
+import { assertCliBinding } from '../lib/cast-binding.js';
 import { defaultImageModel, normalizeImageModel } from '../lib/image-models.js';
 import { hasFalKey, hasSegmindKey } from '../lib/image-gen.js';
 import {
@@ -131,16 +132,23 @@ async function commitLocked(draftDir) {
   const roster = (await listNames(PROFILES_DIR)).filter((f) => f.endsWith('.md')).map((f) => slugify(f.slice(0, -3))).filter(Boolean);
   const existingRefs = await listNames(REFS_DIR);
   const now = iso();
-  const plan = await planCommit({ draft, draftDir, refsDir: REFS_DIR, profilesDir: PROFILES_DIR, roster, existingRefs, studioDir: STUDIO_DIR, now });
+  const dirs = { refsDir: REFS_DIR, profilesDir: PROFILES_DIR, studioDir: STUDIO_DIR };
+  const plan = await planCommit({ draft, draftDir, ...dirs, roster, existingRefs, now });
+  const guard = (fresh) => assertCliBinding(dirs, draftDir, fresh, undefined, plan);
+  // Check before persisting any selection change and again under the save lock.
+  await guard(draft);
   if (plan.conflicts.length) {
     // Nothing is written on a conflict — not the references, not the profile, not even the selection.
     throw Object.assign(new Error(`cannot save ${plan.name}: ${plan.conflicts.map((c) => c.reason).join('; ')}`), {
-      statusCode: 409, hint: 'existing files are never overwritten — rename the character, or move the files named here out of the way',
+      statusCode: 409,
+      hint: plan.conflicts.find((c) => c.hint)?.hint ?? (plan.mode === 'append'
+        ? 'Check the existing references and their captions before trying again.'
+        : 'existing files are never overwritten — rename the character, or move the files named here out of the way'),
     });
   }
   // The fold and the selection land first: the commit reads draft.json and records into it.
   if (changed(stored, draft)) await writeDraft(draftDir, draft, { now });
-  const result = await applyCommit(plan, { draftDir, now });
+  const result = await applyCommit(plan, { draftDir, now, guard });
   const where = result.files.map((f) => path.basename(f.to ?? f)).join(', ');
   if (stored.status === 'committed') log.info(`Already saved as ${result.slug} (${where}) — nothing was written.`);
   else log.info(`${result.mode === 'append' ? 'Added' : 'Saved'} ${plan.name}: ${where}${result.profile ? ` + ${path.basename(result.profile)}` : ''} — local file writes only, free.`);

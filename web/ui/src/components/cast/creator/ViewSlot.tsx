@@ -54,7 +54,8 @@ export function ViewSlot({ slot, selected, onSelect, actions }: ViewSlotProps) {
       <button
         type="button"
         data-view={slotId(slot)}
-        aria-pressed={selected}
+        aria-pressed={slot.existing ? undefined : selected}
+        aria-haspopup={slot.existing ? 'dialog' : undefined}
         aria-label={slotLabel(slot)}
         aria-describedby={`${id}-more`}
         onClick={onSelect}
@@ -75,7 +76,8 @@ export function ViewSlot({ slot, selected, onSelect, actions }: ViewSlotProps) {
           {cost && <span className="shrink-0">{cost}</span>}
         </p>
         <p className="flex flex-wrap gap-1 empty:hidden">
-          {locked && <span className={clsx(PILL_CLASS, 'bg-[var(--accent-soft)] text-accent')}>Sent as the face</span>}
+          {slot.existing && <span className={clsx(PILL_CLASS, 'bg-surface-2 text-ink-muted')}>Locked</span>}
+          {locked && (!slot.existing || slot.face) && <span className={clsx(PILL_CLASS, 'bg-[var(--accent-soft)] text-accent')}>Sent as the face</span>}
           {stale && <span className={clsx(PILL_CLASS, 'bg-[var(--status-warn-soft)] text-status-warn')}>From an earlier look</span>}
           {extra && <span className={clsx(PILL_CLASS, 'bg-surface-2 text-ink-muted')}>Beyond Kling's four</span>}
         </p>

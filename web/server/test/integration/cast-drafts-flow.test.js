@@ -113,14 +113,14 @@ test('POST /api/cast/drafts: 201 with the draft; the model defaults from IMAGE_M
   setEnv('');
 });
 
-test('POST /api/cast/drafts refusals: upload/extend (not yet), reserved and bad names, a taken name, bad fields — and NOTHING is written', async () => {
+test('POST /api/cast/drafts refusals: forged upload/extend targets, reserved and bad names, a taken name, bad fields — and NOTHING is written', async () => {
   setEnv('');
   fs.writeFileSync(path.join(S.dirs.profiles, 'taken.md'), '# Taken\n');
   await S.newDraft(); // the studio exists before the snapshot
   const before = studioTree();
   const cases = [
-    [{ kind: 'upload', description: 'x' }, 400, /not available/i],
-    [{ kind: 'extend', target: { slug: 'ann', name: 'Ann' } }, 400, /not available/i],
+    [{ kind: 'upload', target: 'ann' }, 400, /target/i],
+    [{ kind: 'extend', target: { slug: 'ann', name: 'Ann' } }, 400, /target/i],
     [{ kind: 'bogus', description: 'x' }, 400],
     [{ name: 'new', description: 'x' }, 400, /reserved|new/i],
     [{ name: '../evil', description: 'x' }, 400],

@@ -43,6 +43,9 @@ export default function App() {
               no character may be called "new". */}
           <Route path="/cast/new" element={<CastCreatorPage />} />
           <Route path="/cast/new/blank" element={<CharacterPage />} />
+          {/* These routes tie on specificity. Drafts is a valid character name,
+              and "generate" cannot be a draft id. */}
+          <Route path="/cast/:slug/generate" element={<CastCreatorPage />} />
           <Route path="/cast/drafts/:id" element={<CastCreatorPage />} />
           <Route path="/cast/:slug" element={<CharacterPage />} />
           {/* Environment editor lives outside the /cast/* routes so it never shadows /cast/:slug. */}

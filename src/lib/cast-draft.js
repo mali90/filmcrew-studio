@@ -260,6 +260,10 @@ function validateTarget(target) {
     name: str(target.name).trim() || target.slug,
     heroRef: typeof target.heroRef === 'string' && target.heroRef ? target.heroRef : null,
     existingRefs: [...refs],
+    // The web studio binds each source to its original bytes. Older CLI drafts carry neither
+    // field and keep their original manifest shape.
+    ...(typeof target.revision === 'string' && /^[a-f0-9]{64}$/.test(target.revision) ? { revision: target.revision } : {}),
+    ...(typeof target.remembered === 'boolean' ? { remembered: target.remembered } : {}),
   };
 }
 
@@ -359,6 +363,25 @@ function assertDraft(draft) {
   }
 }
 
+/**
+ * A local upload may be on disk when a crash prevents its manifest update.
+ * Never reuse that id for another file, even if it has a different extension
+ * or is a dangling link. The caller scans under the draft lock for a write.
+ */
+export async function occupiedImageIds(draftDir) {
+  const folder = path.join(draftDir, 'images');
+  for (const dir of [draftDir, folder]) {
+    const stat = await fs.promises.lstat(dir).catch(() => null);
+    if (!stat?.isDirectory()) throw refuse(409, 'The draft image folder is missing, inaccessible or links elsewhere.');
+  }
+  const ids = new Set();
+  for (const name of await fs.promises.readdir(folder)) {
+    const match = /^(i[0-9]{3})\./i.exec(name);
+    if (match) ids.add(match[1].toLowerCase());
+  }
+  return ids;
+}
+
 /** Read drafts/<id>/draft.json (404-shaped when missing). */
 export async function readDraft(draftDir) {
   let draft;
@@ -416,7 +439,7 @@ const hasFile = (img) => typeof img?.file === 'string' && IMAGE_FILE_RE.test(img
 /** It was made, and its picture is in the draft. */
 const isFinished = (img) => hasFile(img) && img.status === 'done';
 /** A parent must have bytes on disk: a finished image, or one the user brought (upload/existing). */
-const isUsable = (img) => isFinished(img) || (hasFile(img) && (img.role === 'upload' || img.role === 'existing'));
+export const isUsable = (img) => isFinished(img) || (hasFile(img) && (img.role === 'upload' || img.role === 'existing'));
 
 function usableImage(draft, id, what) {
   if (typeof id !== 'string' || !IMAGE_ID_RE.test(id)) throw refuse(400, `${what}: not an image id (${JSON.stringify(id)})`, 'image ids look like i003');
@@ -466,7 +489,7 @@ const sameView = (a, b) => a?.role !== 'existing' && a?.view === b.view
  * of a look outside the set: those cannot join this selection when they arrive. */
 function capViewOrder(draft, hero, specs) {
   capRefs(draft, [hero.id], specs.length);
-  if (draft.selection?.hero !== hero.id) return;
+  if (draft.selection?.hero !== hero.id) return specs.length;
   const selected = draft.selection.views ?? [];
   const places = selected.map((id) => draft.images.find((i) => i.id === id));
   const pending = new Set(draft.batches.filter((b) => ACTIVE_STATES.has(b.state)).flatMap((b) => b.imageIds));
@@ -476,6 +499,7 @@ function capViewOrder(draft, hero, specs) {
     if (!places.some((place) => sameView(place, item))) places.push(item);
   }
   capRefs(draft, [hero.id, ...selected], places.length - selected.length);
+  return places.length + (hero.role === 'existing' ? 0 : 1);
 }
 
 // ── planBatch ───────────────────────────────────────────────────────────────
@@ -532,8 +556,8 @@ function specsFor(draft, body) {
           inputs: [hero.file], role: 'view', view, parentId: hero.id,
         };
       });
-      capViewOrder(draft, hero, specs);
-      return { parentId: hero.id, specs };
+      const newReferences = capViewOrder(draft, hero, specs);
+      return { parentId: hero.id, specs, newReferences };
     }
     case 'edit': {
       const parent = usableImage(draft, body.imageId, 'edit');
@@ -565,6 +589,9 @@ function specsFor(draft, body) {
       throw refuse(400, `unknown batch kind ${JSON.stringify(body.kind ?? null)}`, `one of: ${BATCH_KINDS.join(', ')}`);
   }
 }
+
+// A local view upload needs the same identity, prompt and capacity checks without a provider.
+export { specsFor as imageSpecsFor };
 
 function newBatch(draft, { id, kind, model, provider, imageIds, parentId = null, instruction = null, estUsd, now }) {
   return {
@@ -632,11 +659,11 @@ function planRetrieve(draft, body, { caps, batchId, seq, now }) {
  * PURE: no I/O and no mutation. The caller writes the request (writeRequest) and the patched draft.
  * @param {object} draft
  * @param {{kind:string, count?, heroId?, views?, imageId?, imageIds?, instruction?, preset?}} body
- * @param {{caps?:object, prices?:object, now?:string}} [opts]  caps = imageCapsFor(draft.model, {custom: draft.custom})
+ * @param {{caps?:object, prices?:object, now?:string, occupied?:Set<string>}} [opts]  caps = imageCapsFor(draft.model, {custom: draft.custom})
  * @returns {{request:object, draftPatch:{seq, batches, images}, estUsd:number|null, unknownPrice?:true, skipped?:string[]}}
  *   skipped (a bare retrieve): accepted images left out because they are on another provider
  */
-export function planBatch(draft, body, { caps, prices, now } = {}) {
+export function planBatch(draft, body, { caps, prices, now, occupied } = {}) {
   assertDraft(draft);
   const kind = body?.kind;
   if (!BATCH_KINDS.includes(kind)) throw refuse(400, `unknown batch kind ${JSON.stringify(kind ?? null)}`, `one of: ${BATCH_KINDS.join(', ')}`);
@@ -665,7 +692,16 @@ export function planBatch(draft, body, { caps, prices, now } = {}) {
   if (images.length + specs.length > MAX_DRAFT_IMAGES) {
     throw refuse(409, `a draft holds at most ${MAX_DRAFT_IMAGES} images — this one has ${images.length}, and the batch adds ${specs.length}`, 'save the character, or start a new draft');
   }
-  if (seq.image + specs.length > 999) throw refuse(409, 'this draft has run out of image ids', 'start a new draft');
+  const taken = new Set(occupied);
+  for (const image of images) taken.add(image.id);
+  let number = seq.image;
+  const nextId = () => {
+    while (number < 999) {
+      const id = 'i' + pad3(++number);
+      if (!taken.has(id)) return id;
+    }
+    throw refuse(409, 'this draft has run out of image ids', 'start a new draft');
+  };
 
   const est = estimateImageItems(prices, c.id, specs);
   const items = specs.map((s, k) => {
@@ -673,8 +709,12 @@ export function planBatch(draft, body, { caps, prices, now } = {}) {
     // No imageUrls and no seed: the request file holds no image data, and image-gen adds the
     // references (uploaded from `inputs`) when it runs the item.
     const args = as400(() => buildImageArgs(c, { mode: s.mode, prompt: s.prompt, shape: s.shape }));
+    // A path is not the identity of a paid input. Freeze the approved bytes with
+    // the order. Old drafts may predate digests and retain their v1 wire shape.
+    const inputSha256 = s.inputs.map((file) => images.find((img) => img.id === s.parentId && img.file === file)?.provenance?.sha256 ?? null);
     return {
-      imageId: `i${pad3(seq.image + k + 1)}`, mode: s.mode, target, args, inputs: [...s.inputs], inputArg: INPUT_ARG,
+      imageId: nextId(), mode: s.mode, target, args, inputs: [...s.inputs], inputArg: INPUT_ARG,
+      ...(inputSha256.some(Boolean) && { inputSha256 }),
       shape: s.shape, estUsd: est.perImage[k], role: s.role, view: s.view, parentId: s.parentId,
     };
   });
@@ -689,6 +729,7 @@ export function planBatch(draft, body, { caps, prices, now } = {}) {
     status: 'pending',
     provenance: {
       source: 'generated', origin: null, model: c.id, provider: c.provider, target: item.target,
+      style: kind === 'edit' && body.preset === 'clean-front' ? null : draft.brief?.style || null,
       requestId: null, statusUrl: null, responseUrl: null, seed: null, width: null, height: null, sha256: null,
       submits: 0, submittedAt: null, completedAt: null, estUsd: item.estUsd, billedUsd: null,
     },
@@ -697,7 +738,7 @@ export function planBatch(draft, body, { caps, prices, now } = {}) {
 
   return {
     request,
-    draftPatch: { seq: { ...nextSeq, image: seq.image + items.length }, batches: [...(draft.batches ?? []), batch], images: [...images, ...newImages] },
+    draftPatch: { seq: { ...nextSeq, image: number }, batches: [...(draft.batches ?? []), batch], images: [...images, ...newImages] },
     estUsd: est.totalUsd,
     ...(est.unknownPrice ? { unknownPrice: true } : {}),
   };

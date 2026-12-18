@@ -8,6 +8,8 @@ import { useNavigate } from 'react-router-dom';
 import { useQueryClient } from '@tanstack/react-query';
 import type { CastCommitExpect, CastDraft } from '../../../../../shared/api-types';
 import { api } from '../../../api/client';
+import { refreshCastQuery } from '../../../api/draft-query';
+import { addedCount } from '../../../lib/cast-slots';
 import { isPendingBatch, plural } from '../../../lib/cast-tiles';
 import { NOT_SAVED } from './AutosaveTrouble';
 import { messageOf, wordsOf } from './common';
@@ -31,8 +33,9 @@ export interface CharacterSave {
 export function saveBlockers(draft: CastDraft | null, brief: CreatorBrief, { autosave, text }: { autosave?: DraftAutosave | null; text?: ProfileText } = {}): string[] {
   const out: string[] = [];
   if (draft?.status === 'discarded') return ['This draft was put away — it can no longer be saved.'];
+  if (draft?.target && !addedCount(draft)) out.push('Choose at least one new view.');
   if (!brief.name.trim()) out.push('Give them a name first.');
-  if (!brief.description.trim()) out.push('Write a description first.');
+  if ((!draft || draft.kind === 'scratch') && !brief.description.trim()) out.push('Write a description first.');
   if (!draft?.selection.hero) out.push('Choose a look first.');
   if (!draft) return out;
 
@@ -54,7 +57,7 @@ export function saveBlockers(draft: CastDraft | null, brief: CreatorBrief, { aut
 }
 
 /** Everything of the save the person has in front of them, as the draft stores it. */
-function expectOf({ brief, selection }: CastDraft, hero: string, rev: string): CastCommitExpect {
+function expectOf({ brief, selection }: CastDraft, hero: string, rev: string | null): CastCommitExpect {
   const { views, descriptions } = selection;
   return {
     name: brief.name,
@@ -84,25 +87,30 @@ export function useCharacterSave(draft: CastDraft, { open, autosave, text }: {
 
   const { hero } = draft.selection;
   const settled = autosave.saved && draft.updatedAt === autosave.updatedAt // (this page's copy of the draft follows a save a moment later)
-    && text.saved && !!text.current;
+    && (!!draft.target || (text.saved && !!text.current));
 
   const done = async (slug: string) => {
     void qc.invalidateQueries({ queryKey: ['cast-drafts'] });
     // Read again before going: the character's page looks them up in the cast, and this step has it as it was
     // before the save — they would be "no such character" until the answer came.
-    await qc.invalidateQueries({ queryKey: ['cast-characters'] });
+    await Promise.all([
+      refreshCastQuery(qc, ['cast-characters']),
+      refreshCastQuery(qc, ['cast-references']),
+      refreshCastQuery(qc, ['cast-history', slug]),
+    ]);
     forgetDraft(id);
     // In its place: there is nothing left to do in the draft. Someone who has gone elsewhere is not fetched back.
-    if (here.current) navigate(`/cast/${slug}?welcome=1`, { replace: true });
+    if (here.current) navigate(draft.target ? `/cast/${slug}` : `/cast/${slug}?welcome=1`, { replace: true });
   };
 
   const save = async () => {
-    if (busy.current || !settled || !hero || !text.current) return;
+    if (busy.current || !settled || !hero || (!draft.target && !text.current)) return;
+    if (draft.target && !addedCount(draft)) return;
     busy.current = true;
     setSaving(true);
     setProblem(null);
     try {
-      await done((await api.commitCastDraft(id, expectOf(draft, hero, text.current.rev))).slug);
+      await done((await api.commitCastDraft(id, expectOf(draft, hero, draft.target ? null : text.current!.rev))).slug);
     } catch (e) {
       // What is on screen may be old, whatever the reason given. The button waits until it is not.
       await Promise.all([

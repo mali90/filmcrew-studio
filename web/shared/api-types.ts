@@ -218,7 +218,8 @@ export type GlobalEvent =
   // The cast creator (web/server/lib/cast-service.js announce() / jobStatus() / profileStatus()).
   // `status: 'deleted'` is a hard-deleted draft. A job's `state` is its batch state at the end
   // ('done' | 'partial' | 'failed' | 'cancelled' | 'interrupted'), or 'queued' / 'running' before.
-  | { type: 'cast-status'; draftId: string; status: CastDraftStatus | 'deleted'; active: number; updatedAt: string }
+  | { type: 'cast-changed'; slug?: string; deleted?: boolean }
+  | { type: 'cast-status'; slug?: string; draftId: string; status: CastDraftStatus | 'deleted'; active: number; updatedAt: string }
   | { type: 'job-status'; jobId: string; draftId: string; batchId: string | null; kind: ActionKind | null; state: string; message?: string };
 
 // ── Cast creator (leg A3) ──
@@ -259,6 +260,12 @@ export interface CastImage {
   prompt?: string | null;
   provenance: {
     source?: 'generated' | 'upload' | 'existing';
+    /** File name of a locked reference copied into this draft. */
+    origin?: string | null;
+    originalId?: string;
+    /** The chosen picture's preset, or null for its original style. */
+    style?: string | null;
+    completedAt?: string | null;
     model?: string | null;
     provider?: string | null;
     /** The endpoint it was sent to. */
@@ -296,10 +303,23 @@ export interface CastBatch {
 
 export interface CastSelection { hero: string | null; views: string[]; descriptions: Record<string, string> }
 
+export interface CastDraftTarget {
+  slug: string;
+  name: string;
+  heroRef: string | null;
+  existingRefs: string[];
+  /** A null style can itself be a remembered choice (Match my image). */
+  remembered?: boolean;
+  unavailableModel?: string;
+  /** The server can start another session without removing this one from history. */
+  restartReason?: 'full' | 'one-left' | 'orders';
+}
+
 export interface CastDraft {
   v: 1;
   id: string;
   kind: 'scratch' | 'upload' | 'extend';
+  target?: CastDraftTarget | null;
   status: CastDraftStatus;
   createdAt: string;
   updatedAt: string;
@@ -327,6 +347,7 @@ export interface CastDraft {
 export interface CastDraftRow {
   id: string;
   kind: CastDraft['kind'];
+  target?: CastDraftTarget | null;
   status: CastDraftStatus;
   name: string;
   style: string | null;
@@ -368,7 +389,38 @@ export interface CastImageModelsResponse {
   };
 }
 
-export interface CreateCastDraftBody { kind?: 'scratch'; name?: string; description: string; look?: string; style?: string | null; model?: string }
+export interface CreateCastDraftBody { kind?: 'scratch' | 'upload'; name?: string; description: string; look?: string; style?: string | null; model?: string }
+export interface ExtendCastDraftBody {
+  kind: 'extend'; target: string; heroRef?: string;
+  /** Replace only the capacity-limited session currently shown, never an unrelated draft. */
+  replace?: string; expectUpdatedAt?: string;
+}
+export interface UploadCastImageOptions {
+  consent: true;
+  expectUpdatedAt: string;
+  /** The selected take for this precise view (including its custom text), or an empty slot. */
+  expectImageId?: string | null;
+  heroId?: string;
+  view?: CastViewRequest;
+  select?: boolean;
+  style?: string | null;
+}
+export interface CastHistory {
+  /** Accepted requests with no downloaded result. Deletion needs separate consent when present. */
+  recoverable?: number;
+  /** Owned reference filenames covered by the same version as the draft images. */
+  refs: string[];
+  /** A local append stopped after recording its plan. No new picture is ordered to finish it. */
+  resume?: { draftId: string; imageId: string };
+  drafts: CastDraft[];
+  draftImages: number;
+  generated: number;
+  uploads: number;
+  unused: number;
+  version: string;
+  /** Draft id → images already present in this character's references. */
+  used: Record<string, string[]>;
+}
 interface CastDraftEdit { brief?: { name?: string; description?: string; look?: string }; style?: string | null; model?: string }
 export interface PatchCastDraftBody extends CastDraftEdit {
   /** The values these fields replace. A change to a different field never conflicts. */
@@ -384,6 +436,7 @@ export type CastBatchBody =
   | { kind: 'looks'; count: number }
   | { kind: 'more'; imageId: string; count: number }
   | { kind: 'edit'; imageId: string; instruction: string }
+  | { kind: 'edit'; imageId: string; preset: 'clean-front' }
   | { kind: 'restyle'; imageId: string }
   | { kind: 'views'; heroId: string; views: CastViewRequest[] }
   | { kind: 'retrieve'; imageIds?: string[] };
@@ -445,7 +498,7 @@ export type CastProfileDraftResult =
   | { duplicate: true; jobId: string; queued: null; profile: CastDraft['profile']; note: string };
 
 /** POST …/commit `expect`: everything of the save the person reviewed, as the draft stores it now. */
-export interface CastCommitExpect { name: string; style: string | null; hero: string; views: string[]; descriptions: Record<string, string>; profile: string }
+export interface CastCommitExpect { name: string; style: string | null; hero: string; views: string[]; descriptions: Record<string, string>; profile: string | null }
 export interface CastCommitResult {
   slug: string;
   files: { file: string; imageId: string | null; view: string | null; sha256: string | null }[];
@@ -693,6 +746,7 @@ export interface ReferenceRow { id: string; type: string; file: string; abs: str
 export interface ReferencesList { references: ReferenceRow[] }
 /** A character = profiles/<slug>.md + refs linked by filename prefix + a voice keyed by the slug. */
 export interface CharacterView {
+  waitingViews?: number;
   slug: string;
   name: string;
   description: string;         // the profile markdown (first heading = display name)

@@ -39,6 +39,8 @@ export interface StepProps {
   landing: CastOrderNotice | null;
   /** The look being weighed; null on /cast/new, which has none. */
   look: LookChoice | null;
+  /** Choosing an existing reference only changes the source of future drawings. */
+  source?: { choose: (imageId: string) => void; saving: boolean };
   /** The set of views, and everything that changes it; null on /cast/new. */
   set: ViewSet | null;
   /** The profile's text, and the LLM's part in it; null on /cast/new. */
@@ -49,4 +51,8 @@ export interface StepProps {
   away: { since: string; until: string } | null;
   /** /cast/new only: forget the brief. */
   onStartOver?: () => void;
+  /** A local preview can change the summary without editing the draft. */
+  onPreviewStyle?: (label?: string) => void;
+  /** The uploaded picture and any first order travel to the step together. */
+  afterUpload?: (imageId: string, step: 'look' | 'views', notice: CastOrderNotice | null) => void;
 }

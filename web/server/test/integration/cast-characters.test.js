@@ -9,6 +9,7 @@ import os from 'node:os';
 import { spawn } from 'node:child_process';
 import { setTimeout as sleep } from 'node:timers/promises';
 import { fileURLToPath } from 'node:url';
+import { bootCastStudio } from '../helpers/cast-studio.js';
 
 const HOST_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../../../..');
 const { buildApp } = await import('../../app.js');
@@ -104,17 +105,17 @@ test('references: character upload auto-names <slug>-NN, assign/unassign rename 
   assert.equal(view.unassigned.references.length, 1);
   const assign = await post('/api/cast/references/harbor/assign', { character: 'the-keeper' });
   assert.equal(assign.statusCode, 200, assign.body);
-  assert.equal(assign.json().id, 'the-keeper-harbor');
-  assert.ok(fs.existsSync(path.join(dirs.elements, 'references', 'the-keeper-harbor.png')));
+  assert.equal(assign.json().id, 'the-keeper-02');
+  assert.ok(fs.existsSync(path.join(dirs.elements, 'references', 'the-keeper-02.png')));
 
   // unassign strips the prefix again
-  const unassign = await post('/api/cast/references/the-keeper-harbor/assign', {});
-  assert.equal(unassign.json().id, 'harbor');
+  const unassign = await post('/api/cast/references/the-keeper-02/assign', {});
+  assert.equal(unassign.json().id, '02');
   view = (await get('/api/cast/characters')).json();
   assert.equal(view.characters[0].refs.length, 1);
   assert.equal(view.unassigned.references.length, 1);
 
-  assert.equal((await post('/api/cast/references/harbor/assign', { character: 'nobody' })).statusCode, 404);
+  assert.equal((await post('/api/cast/references/02/assign', { character: 'nobody' })).statusCode, 404);
 });
 
 test('voices: re-keying links a minted voice to a character without ever destroying the paid id', async () => {
@@ -198,17 +199,16 @@ test('a character never borrows the references of another whose slug it prefixes
   assert.deepEqual(refIds('ann-marie'), ['ann-marie-01']);
   assert.ok(!view.unassigned.references.some((r) => r.id.startsWith('ann')), 'both are claimed, once each');
 
-  // Re-linking reads the old owner by the same rule: "ann-marie-01" is Ann Marie's, so it is her
-  // prefix that comes off — not "ann"'s, which would have made Ann's file out of "marie-01".
+  // Moving a view between overlapping names must use the receiving character's next number.
   const moved = await post('/api/cast/references/ann-marie-01/assign', { character: 'ann' });
-  assert.equal(moved.json().id, 'ann-01-2', 'stripped to "01", re-prefixed for Ann, de-duped against ann-01');
-  assert.equal((await post('/api/cast/references/ann-01-2/assign', { character: 'ann-marie' })).json().id, 'ann-marie-01-2');
+  assert.equal(moved.json().id, 'ann-02', 'the new view follows Ann’s face');
+  assert.equal((await post('/api/cast/references/ann-02/assign', { character: 'ann-marie' })).json().id, 'ann-marie-01');
   assert.equal((await get('/api/cast/characters')).json().characters.find((c) => c.slug === 'ann').refs.length, 1,
     'the round trip left Ann exactly what she started with');
 
   // …and so does a delete that takes its references with it.
   assert.equal((await del('/api/cast/profiles/ann?deleteRefs=1')).json().refsDeleted, 1, 'only Ann\'s own file');
-  assert.ok(fs.existsSync(path.join(dirs.elements, 'references', 'ann-marie-01-2.png')), 'the other character keeps hers');
+  assert.ok(fs.existsSync(path.join(dirs.elements, 'references', 'ann-marie-01.png')), 'the other character keeps hers');
   await del('/api/cast/profiles/ann-marie?deleteRefs=1');
 });
 
@@ -546,4 +546,181 @@ test('"new" is a reserved character name (it is the creator\'s route) — refuse
     assert.equal(r.statusCode, 400, `${JSON.stringify(name)} → ${r.statusCode} ${r.body}`);
   }
   assert.ok(!fs.existsSync(path.join(dirs.profiles, 'new.md')));
+});
+
+test('manual reference uploads reserve an id across extensions and cannot transfer to a longer slug', async () => {
+  for (const name of ['Ivy', 'Ivy 01']) assert.equal((await post('/api/cast/profiles', { name })).statusCode, 201);
+  const root = path.join(dirs.elements, 'references');
+  const newRef = await uploadRef('file.png', 'ivy');
+  assert.equal(newRef.statusCode, 201);
+  assert.equal(newRef.json().added, 'ivy-02.png');
+  assert.equal(fs.existsSync(path.join(root, 'ivy-01.png')), false);
+  const other = await uploadRef('file.jpg', 'ivy');
+  assert.equal(other.statusCode, 201);
+  assert.equal(other.json().added, 'ivy-03.jpg');
+  assert.equal((await uploadRef('ivy-02.webp')).statusCode, 409);
+  assert.deepEqual((await get('/api/cast/characters')).json().characters.find((c) => c.slug === 'ivy').refs.map((r) => r.id), ['ivy-02', 'ivy-03']);
+});
+
+test('manual assignment keeps a distinct owner and leaves existing sidecars alone even with a different extension', async () => {
+  const root = path.join(dirs.elements, 'references');
+  for (const name of ['Joon', 'Joon Old']) assert.equal((await post('/api/cast/profiles', { name })).statusCode, 201);
+  assert.equal((await uploadRef('old.png')).statusCode, 201);
+  fs.writeFileSync(path.join(root, 'old.txt'), 'Keep me');
+  const moved = await post('/api/cast/references/old/assign', { character: 'joon' });
+  assert.equal(moved.statusCode, 200);
+  const id = moved.json().id;
+  const owning = (await get('/api/cast/characters')).json().characters.find((c) => c.refs.some((r) => r.id === id));
+  assert.equal(owning.slug, 'joon');
+  assert.equal(fs.readFileSync(path.join(root, id + '.txt'), 'utf8'), 'Keep me');
+  assert.equal((await uploadRef('new.png')).statusCode, 201);
+  fs.writeFileSync(path.join(root, 'new.txt'), 'My own description');
+  fs.writeFileSync(path.join(root, 'joon-new.txt'), 'Preserved');
+  const next = await post('/api/cast/references/new/assign', { character: 'joon' });
+  assert.equal(next.statusCode, 200);
+  assert.equal(fs.readFileSync(path.join(root, 'joon-new.txt'), 'utf8'), 'Preserved');
+  assert.equal(fs.readFileSync(path.join(root, next.json().id + '.txt'), 'utf8'), 'My own description');
+  assert.equal((await del('/api/cast/references/' + next.json().id)).statusCode, 200);
+  assert.equal(fs.existsSync(path.join(root, next.json().id + '.txt')), false);
+});
+
+test('a bare filename cannot bypass the reference cap or link to a different person when unassigned', async () => {
+  for (const name of ['Lia', 'Moth']) assert.equal((await post('/api/cast/profiles', { name })).statusCode, 201);
+  assert.equal((await uploadRef('lia-moth.png')).statusCode, 201);
+  const moved = await post('/api/cast/references/lia-moth/assign', {});
+  assert.equal(moved.statusCode, 200, moved.body);
+  const loose = (await get('/api/cast/characters')).json().unassigned.references;
+  assert.ok(loose.some((r) => r.id === moved.json().id), moved.body);
+  for (let i = 1; i <= 7; i++) assert.equal((await uploadRef('ref.png', 'Lia')).statusCode, 201);
+  assert.equal((await uploadRef('lia-extra.jpg')).statusCode, 400);
+});
+
+test('legacy duplicate ids and dangling file links are protected against assign and delete', async () => {
+  const root = path.join(dirs.elements, 'references');
+  fs.writeFileSync(path.join(root, 'Same name.png'), PNG);
+  fs.writeFileSync(path.join(root, 'same-name.jpg'), PNG);
+  fs.symlinkSync('missing.png', path.join(root, 'orphan.png'));
+  for (const name of ['same-name', 'orphan']) {
+    assert.equal((await post('/api/cast/references/' + name + '/assign', { character: 'moth' })).statusCode, 409);
+    assert.equal((await del('/api/cast/references/' + name)).statusCode, 409);
+  }
+  assert.equal((await uploadRef('orphan.jpg')).statusCode, 409);
+  assert.ok(fs.lstatSync(path.join(root, 'orphan.png')).isSymbolicLink());
+  assert.deepEqual(fs.readFileSync(path.join(root, 'Same name.png')), PNG);
+  assert.deepEqual(fs.readFileSync(path.join(root, 'same-name.jpg')), PNG);
+});
+
+test('assigned portrait remains first when Studio quotes and appends a view, and unlinks with its caption', async (t) => {
+  const s = await bootCastStudio({ name: 'cast-assigned' });
+  t.after(() => s.close());
+  const file = (name) => path.join(s.dirs.refs, name);
+  const note = Buffer.from('Portrait of Ann\r\nview: front\r\n');
+  fs.writeFileSync(file('portrait.png'), PNG);
+  fs.writeFileSync(file('portrait.txt'), note);
+  assert.equal((await s.api.post('/api/cast/profiles', { name: 'Ann' })).statusCode, 201);
+  const linked = await s.api.post('/api/cast/references/portrait/assign', { character: 'ann' });
+  assert.equal(linked.statusCode, 200, linked.body);
+  const opened = await s.api.post('/api/cast/drafts', { kind: 'extend', target: 'ann' });
+  assert.equal(opened.statusCode, 201, opened.body);
+  const { id, selection } = opened.json().draft;
+  const url = '/api/cast/drafts/' + id;
+  const quote = await s.api.post(url + '/estimate', { kind: 'views', heroId: selection.hero, views: [{ view: 'profile' }] });
+  assert.equal(quote.statusCode, 200, quote.body);
+  assert.equal(linked.json().id, 'ann-01');
+  const [view] = await s.seedImages(id, [{ role: 'view', view: 'profile' }]);
+  const selected = await s.api.put(url + '/selection', { hero: selection.hero, views: [view] });
+  assert.equal(selected.statusCode, 200, selected.body);
+  const d = selected.json().draft;
+  const appended = await s.api.post(url + '/commit', { expect: { name: d.brief.name, style: d.brief.style, ...d.selection, profile: null } });
+  assert.equal(appended.statusCode, 201, appended.body);
+  const { refs } = (await s.api.get('/api/cast/characters')).json().characters[0];
+  assert.deepEqual(refs.map((r) => r.id), ['ann-01', 'ann-02']);
+  assert.deepEqual(fs.readFileSync(file('ann-01.png')), PNG);
+  assert.deepEqual(fs.readFileSync(file('ann-01.txt')), note);
+  assert.equal(fs.existsSync(file('portrait.txt')), false);
+  assert.equal(fs.existsSync(file('portrait.png')), false);
+  fs.writeFileSync(file('01.txt'), 'Reserved');
+  const unlinked = await s.api.post('/api/cast/references/ann-01/assign', {});
+  assert.equal(unlinked.statusCode, 200, unlinked.body);
+  const loose = unlinked.json().id;
+  assert.equal(fs.readFileSync(file('01.txt'), 'utf8'), 'Reserved');
+  assert.deepEqual(fs.readFileSync(file(loose + '.png')), PNG);
+  assert.deepEqual(fs.readFileSync(file(loose + '.txt')), note);
+  assert.equal(fs.existsSync(file('ann-01.txt')), false);
+  assert.equal(fs.existsSync(file('ann-01.png')), false);
+  assert.equal(s.mockRequests(), 0);
+});
+
+for (const action of ['assign', 'upload']) {
+  test('numbered ' + action + ' follows the last owned view across gaps, captions and longer names', async () => {
+    const slug = 'gaps-' + action;
+    const root = path.join(dirs.elements, 'references');
+    const file = (suffix) => path.join(root, slug + suffix);
+    for (const name of [slug, slug + '-05', slug + '-41']) {
+      assert.equal((await post('/api/cast/profiles', { name })).statusCode, 201);
+    }
+    fs.writeFileSync(file('-02.jpg'), 'Original face');
+    fs.writeFileSync(file('-04.png'), 'Later view');
+    fs.writeFileSync(file('-41.png'), 'Another character');
+    fs.writeFileSync(file('-06.txt'), 'Existing caption');
+    if (action === 'assign') {
+      assert.equal((await uploadRef('spare-photo.webp')).statusCode, 201);
+      fs.writeFileSync(path.join(root, 'spare-photo.txt'), 'Keep this caption');
+      const assigned = await post('/api/cast/references/spare-photo/assign', { character: slug });
+      assert.equal(assigned.statusCode, 200, assigned.body);
+      assert.equal(assigned.json().id, slug + '-07');
+      assert.equal(fs.readFileSync(file('-07.txt'), 'utf8'), 'Keep this caption');
+    } else {
+      const uploaded = await uploadRef('extra.webp', slug);
+      assert.equal(uploaded.statusCode, 201, uploaded.body);
+      assert.equal(uploaded.json().added, slug + '-07.webp');
+    }
+    const roster = (await get('/api/cast/characters')).json().characters;
+    assert.deepEqual(roster.find((c) => c.slug === slug).refs.map((r) => r.id), ['-02', '-04', '-07'].map((n) => slug + n));
+    assert.deepEqual(fs.readFileSync(file('-07.webp')), PNG);
+    assert.equal(fs.readFileSync(file('-02.jpg'), 'utf8'), 'Original face');
+    assert.equal(fs.readFileSync(file('-06.txt'), 'utf8'), 'Existing caption');
+    assert.equal(fs.readFileSync(file('-41.png'), 'utf8'), 'Another character');
+  });
+
+  test('numbered ' + action + ' refuses to displace a manually named face', async () => {
+    const slug = 'order-' + action;
+    assert.equal((await post('/api/cast/profiles', { name: slug })).statusCode, 201);
+    const root = path.join(dirs.elements, 'references');
+    fs.writeFileSync(path.join(root, slug + '-front.jpg'), 'Keep this face');
+    if (action === 'assign') {
+      assert.equal((await uploadRef('unlinked.png')).statusCode, 201);
+      fs.writeFileSync(path.join(root, 'unlinked.txt'), 'Keep this note');
+    }
+    // A preceding multipart request may still be removing its staging directory.
+    const files = () => fs.readdirSync(root, { withFileTypes: true }).filter((e) => e.isFile()).map((e) => e.name).sort();
+    const before = files();
+    const result = action === 'assign'
+      ? await post('/api/cast/references/unlinked/assign', { character: slug })
+      : await uploadRef('extra.png', slug);
+    assert.equal(result.statusCode, 409, result.body);
+    assert.match(result.body, /render order/i);
+    assert.deepEqual(files(), before);
+    assert.equal(fs.readFileSync(path.join(root, slug + '-front.jpg'), 'utf8'), 'Keep this face');
+    if (action === 'assign') {
+      assert.deepEqual(fs.readFileSync(path.join(root, 'unlinked.png')), PNG);
+      assert.equal(fs.readFileSync(path.join(root, 'unlinked.txt'), 'utf8'), 'Keep this note');
+    }
+  });
+}
+
+test('reusing a reference filename after unlink gives the new image a fresh media URL', async () => {
+  const name = 'Rhea';
+  assert.equal((await post('/api/cast/profiles', { name })).statusCode, 201);
+  assert.equal((await uploadRef('first.png', name)).statusCode, 201);
+  const current = async () => (await get('/api/cast/characters')).json().characters.find((c) => c.slug === 'rhea').refs[0];
+  const original = await current();
+  assert.equal((await current()).url, original.url, 'do not invalidate unchanged pictures');
+  assert.equal((await post('/api/cast/references/rhea-01/assign', {})).statusCode, 200);
+  assert.equal((await uploadRef('second.png', name)).statusCode, 201);
+  const replacement = await current();
+  assert.equal(replacement.file, original.file);
+  assert.notEqual(replacement.url, original.url, 'a new file at the same path, even with the same length, must reload');
+  assert.equal((await current()).url, replacement.url);
+  assert.deepEqual((await get(replacement.url)).rawPayload, PNG);
 });

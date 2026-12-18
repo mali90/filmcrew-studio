@@ -4,7 +4,7 @@
 // when an image arrives or a batch ends.
 import { useId, type ReactNode } from 'react';
 import type { LookTile } from '../../../lib/cast-tiles';
-import { CandidateTile } from './CandidateTile';
+import { CandidateTile, PictureChoice } from './CandidateTile';
 import type { DraftTerms } from './PaidOrder';
 import type { BatchActions } from './useBatchActions';
 import { useGridRadio } from './useGridRadio';
@@ -71,6 +71,31 @@ export function ImageChoiceGrid({ label, groups, value, onChange, terms = null, 
             />
           ))}
         </Group>
+      ))}
+    </div>
+  );
+}
+
+
+/** Existing references are already local. They use the same radio tiles and
+ * keyboard navigation, in one scrollable row with no batch or payment state. */
+export function SourceGrid({ sources, value, onChange }: {
+  sources: { id: string; url: string; label: string }[];
+  value: string | null;
+  onChange: (id: string) => void;
+}) {
+  const { groupProps, itemProps } = useGridRadio(sources.length, {
+    count: sources.length,
+    selected: sources.findIndex((s) => s.id === value),
+    onSelect: (i) => onChange(sources[i]!.id),
+  });
+  return (
+    <div {...groupProps} aria-label="Drawn from" className="flex gap-3 overflow-x-auto p-1">
+      {sources.map((source, i) => (
+        <div key={source.id} className="flex w-[88px] shrink-0 flex-col gap-1 sm:w-[108px]">
+          <PictureChoice radio={itemProps(i)} label={source.label} url={source.url} />
+          <span className="truncate text-caption text-ink-secondary" title={source.label}>{source.label}</span>
+        </div>
       ))}
     </div>
   );

@@ -10,6 +10,9 @@
 // isRefusedImageResult, imageContentPolicyError, isPreSendError) are NOT re-exported by fal.js:
 // import them from here.
 import crypto from 'node:crypto';
+import { constants } from 'node:fs';
+import { writeExclusive } from './cast-draft.js';
+import { isWholeImage, pngSize, sniffImage } from './image-format.js';
 import fs from 'node:fs/promises';
 import path from 'node:path';
 // logger.js reads LOG_LEVEL off process.env, so it is not itself config-free; queue-transport is in
@@ -225,35 +228,6 @@ export function isRefusedImageResult(result) {
   return empty(result.images) || empty(result.output);
 }
 
-const PNG_SIG = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
-/** The image type of a payload, by its magic bytes alone — never by url, extension or content-type. */
-function sniffImage(buf) {
-  if (buf.length >= 8 && buf.subarray(0, 8).equals(PNG_SIG)) return { ext: '.png', mime: 'image/png' };
-  if (buf.length >= 3 && buf[0] === 0xff && buf[1] === 0xd8 && buf[2] === 0xff) return { ext: '.jpg', mime: 'image/jpeg' };
-  if (buf.length >= 12 && buf.toString('latin1', 0, 4) === 'RIFF' && buf.toString('latin1', 8, 12) === 'WEBP') return { ext: '.webp', mime: 'image/webp' };
-  return null;
-}
-
-/**
- * Whether the payload is a WHOLE image, not just its first bytes: a PNG's IEND chunk, a JPEG's EOI
- * marker (each within the last KiB — some encoders pad after it), a WebP's RIFF size all present. A
- * cut-off download would otherwise be stored as `done`, and saved as a reference no renderer reads.
- */
-function isWholeImage(buf, ext) {
-  const tail = Math.max(0, buf.length - 1024);
-  if (ext === '.png') return buf.indexOf(PNG_END, tail) >= 0;
-  if (ext === '.jpg') return buf.indexOf(JPEG_END, Math.max(3, tail)) >= 0;
-  return buf.length >= 12 && buf.readUInt32LE(4) + 8 <= buf.length;
-}
-const PNG_END = Buffer.from([0x49, 0x45, 0x4e, 0x44, 0xae, 0x42, 0x60, 0x82]); // "IEND" + its CRC
-const JPEG_END = Buffer.from([0xff, 0xd9]);
-
-/** Width/height from a PNG's IHDR, or null. */
-function pngSize(buf) {
-  if (buf.length < 24 || buf.toString('latin1', 12, 16) !== 'IHDR') return null;
-  return { width: buf.readUInt32BE(16), height: buf.readUInt32BE(20) };
-}
-
 /** `retrievable`: the payload was not one we know how to read, so a fixed reader could still fetch
  *  it — the caller keeps the image retrievable rather than final. */
 const downloadError = (message, cause, extra) => Object.assign(new Error(message, cause ? { cause } : undefined), { kind: 'download', ...extra });
@@ -297,7 +271,7 @@ async function fetchImageBytes(url, { timeoutMs, signal, maxBytes = MAX_IMAGE_BY
       let status = null;
       try {
         const res = await fetch(url, { method: 'GET', signal: ctrl.signal });
-        if (res.ok) return await readBodyCapped(res, maxBytes);
+        if (res.ok) return await readBodyCapped(res, maxBytes, ctrl.signal);
         status = res.status;
         await res.body?.cancel().catch(() => {});
       } catch (e) {
@@ -326,7 +300,7 @@ async function fetchImageBytes(url, { timeoutMs, signal, maxBytes = MAX_IMAGE_BY
  *   it is read, never buffered, and a larger inline result is refused too — a final download error.
  * - A payload that is not PNG/JPEG/WebP (an expired link's HTML page, a video, nothing) is refused and
  *   leaves NOTHING behind: the bytes are checked in memory, then written to a temp name in the same
- *   directory and renamed into place. A stored "i003.png" that is really HTML would be copied into
+ *   directory and linked into place without replacing a file. A fake "i003.png" would be copied into
  *   elements/references by the commit and uploaded by the next render.
  * Every failure throws with `kind: 'download'` — the image may be paid for, so the caller keeps the
  * request id and can fetch the result again; it must never resubmit.
@@ -367,13 +341,22 @@ export async function downloadImageResult(result, destBase, label, { timeoutMs =
   if (!isWholeImage(buf, kind.ext)) throw downloadError(`${label}: the ${kind.mime} arrived incomplete (${buf.length} bytes) — refusing to store it`, undefined, { retrievable: true });
 
   const file = path.resolve(`${String(destBase).replace(/\.(png|jpe?g|webp)$/i, '')}${kind.ext}`);
-  const tmp = path.join(path.dirname(file), `.${path.basename(file)}.${process.pid}.${crypto.randomUUID().slice(0, 8)}.tmp`);
   try {
     ensureDir(path.dirname(file));
-    await fs.writeFile(tmp, buf);
-    await fs.rename(tmp, file);
+    if (!(await writeExclusive(file, buf))) {
+      // The file can outlive a crash before its journal entry. A free retrieve
+      // may reuse exactly those bytes, never replace a file or follow a link.
+      const conflict = new Error('the destination already exists. Check the original before retrieving again.');
+      const stat = await fs.lstat(file);
+      if (!stat.isFile() || stat.size !== buf.length) throw conflict;
+      const existing = await fs.open(file, constants.O_RDONLY | constants.O_NOFOLLOW);
+      try {
+        if (!(await existing.readFile()).equals(buf)) throw conflict;
+      } finally {
+        await existing.close();
+      }
+    }
   } catch (e) {
-    await fs.rm(tmp, { force: true }).catch(() => {});
     throw downloadError(`${label}: could not save the image to ${file}: ${e?.message ?? e}`, e);
   }
 

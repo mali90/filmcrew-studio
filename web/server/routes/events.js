@@ -47,7 +47,7 @@ export function registerEventRoutes(app) {
   // Global status changes, forwarded as they are: queue snapshots, run status, and the cast
   // creator's draft status and job ends. A cast draft's own channel (`cast:<draftId>`) is NOT a run:
   // wrapping its events as run-activity would hand the UI a "run id" that no run route knows.
-  const FORWARDED = new Set(['queue', 'run-status', 'cast-status', 'job-status']);
+  const FORWARDED = new Set(['queue', 'run-status', 'cast-status', 'cast-changed', 'job-status']);
   app.get('/api/events', (req, reply) => {
     sseHead(reply);
     send(reply, { type: 'snapshot', queue: mgr.snapshot() });

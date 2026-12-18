@@ -710,7 +710,7 @@ describe('Describe on a draft', () => {
     await priced('≈ $0.21'); // looks do not wait for a profile
   });
 
-  it('once a look is chosen, a style is for what is drawn next — and nothing offers to convert it', async () => {
+  it('once a look is chosen, changing style explains that only an explicit Restyle converts it', async () => {
     const image = makeCastImage({ id: 'i001' });
     serveDraft({ images: [image], batches: [makeCastBatch({ imageIds: ['i001'] })], selection: { hero: 'i001', views: [], descriptions: {} } });
     localStorage.setItem(`kva-cast-step:${D}`, 'describe');
@@ -718,7 +718,7 @@ describe('Describe on a draft', () => {
     expect(screen.getByText(/^New looks will be 3D animated — your chosen look and its views don't change\./)).toBeInTheDocument();
     await userEvent.click(style(/anime/i));
     expect(screen.getByText(/^New looks will be Anime/)).toBeInTheDocument();
-    expect(screen.queryByText(/restyle/i)).not.toBeInTheDocument();
+    expect(screen.getByText(/restyle on the look step/i)).toBeInTheDocument();
   });
 
   it('a draft that was saved takes no more words or orders', async () => {

@@ -39,9 +39,10 @@ function falHeaders(extra = {}) {
 }
 
 /** Upload a local file to fal's CDN and return its public URL (used when FAL_UPLOAD_MODE=storage).
- *  Two-step initiate+PUT flow; verify the endpoint against fal docs if it ever 4xxs. */
-export async function uploadToStorage(filePath) {
-  const buf = await fs.readFile(filePath);
+ *  Two-step initiate+PUT flow; verify the endpoint against fal docs if it ever 4xxs.
+ *  A caller that already verified the file may supply those exact bytes, avoiding a second read. */
+export async function uploadToStorage(filePath, verifiedBytes = null) {
+  const buf = verifiedBytes ?? await fs.readFile(filePath);
   const init = await fetchJson(
     FAL.storageInitiateUrl,
     { method: 'POST', headers: falHeaders({ 'Content-Type': 'application/json' }),

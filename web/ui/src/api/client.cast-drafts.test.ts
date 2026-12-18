@@ -10,11 +10,11 @@
 //   · selection and the profile edit are PUTs, not POSTs
 //   · a 200 {duplicate:true} answer to an order is a result, not an error
 //   · a refusal keeps the server's words (ApiClientError: status, message, hint)
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import type { CastBatchBody, CastCommitExpect } from '../../../shared/api-types';
 import { http, HttpResponse, server } from '../test/msw';
-import { CAST_AT, CAST_DRAFT_ID, castQuote, makeCastBatch, makeCastDraft, makeCastProfile } from '../test/fixtures';
-import { api, ApiClientError } from './client';
+import { CAST_AT, CAST_DRAFT_ID, castQuote, makeCastBatch, makeCastDraft, makeCastImage, makeCastProfile } from '../test/fixtures';
+import { api, ApiClientError, type HistoryConfirmation } from './client';
 
 type Seen = { method: string; path: string; search: string; contentType: string | null; body: string };
 
@@ -149,5 +149,80 @@ describe('api — the cast-draft routes', () => {
     expect((err as ApiClientError).status).toBe(409);
     expect((err as ApiClientError).message).toBe('this is no longer the order that was quoted');
     expect((err as ApiClientError).hint).toBe('get a new estimate for it');
+  });
+});
+
+describe('Cast uploads and bound drafts', () => {
+  it('attaches the consent and the exact view, source and revision before the file', async () => {
+    const image = makeCastDraft().images[0]!;
+    // Inspect the raw FormData. Node's fetch cannot encode a jsdom File stream.
+    const spy = vi.spyOn(globalThis, 'fetch').mockResolvedValue(new Response(JSON.stringify({ draft: makeCastDraft(), image }), { status: 201 }));
+    try {
+      const file = new File(['image'], 'own.png', { type: 'image/png' });
+      await api.uploadCastImage(D, file, {
+        consent: true, expectUpdatedAt: CAST_AT, heroId: 'i001', expectImageId: 'i002', view: { view: 'custom', text: 'waving' },
+      });
+      expect(spy).toHaveBeenCalledOnce();
+      const [path, init] = spy.mock.calls[0]!;
+      expect(path).toBe(`/api/cast/drafts/${D}/uploads`);
+      expect(init?.headers).toBeUndefined();
+      expect(init?.method).toBe('POST');
+      expect(init?.body).toBeInstanceOf(FormData);
+      const entries: [string, FormDataEntryValue][] = [];
+      (init?.body as FormData).forEach((v, k) => entries.push([k, v]));
+      expect(entries).toEqual([['consent', 'true'], ['expectUpdatedAt', CAST_AT], ['view', 'custom'], ['text', 'waving'], ['heroId', 'i001'], ['expectImageId', 'i002'], ['file', file]]);
+    } finally { spy.mockRestore(); }
+  });
+
+  it('reads history, adds a reference and confirms deletion with its count and version', async () => {
+    const version = 'e'.repeat(64);
+    const seen = capture({ refs: ['bea-01.png'], drafts: [], version, draftImages: 2, generated: 1, uploads: 1, unused: 1, used: {} });
+    await api.castHistory('bea');
+    const source = { draftId: D, imageId: 'i004', version };
+    await api.addCastReference('bea', source);
+    await api.deleteProfile('bea', false, { draftImages: 2, version });
+    expect(seen.map(({ method, path }) => [method, path])).toEqual([
+      ['GET', '/api/cast/profiles/bea/history'], ['POST', '/api/cast/profiles/bea/references'], ['DELETE', '/api/cast/profiles/bea'],
+    ]);
+    expect(JSON.parse(seen[1]!.body)).toEqual(source);
+    expect(seen[2]!.search).toBe(`?draftImages=2&historyVersion=${version}`);
+  });
+
+  it('never treats unreadable history as a confirmation to remove no images', async () => {
+    capture({ drafts: [], version: 'c'.repeat(64), draftImages: 0, generated: 0, uploads: 0, unused: 0, used: {} });
+    await expect(api.castHistory('bea')).rejects.toThrow(/history/i);
+  });
+
+  it('sends a positive confirmed request count separately from the number of saved pictures', async () => {
+    const seen = capture();
+    const version = 'f'.repeat(64);
+    await api.deleteProfile('bea', true, { version, draftImages: 0, recoverable: 2 });
+    await api.deleteProfile('bea', false, { version, draftImages: 1, recoverable: 0 });
+    expect(seen[0]).toMatchObject({
+      method: 'DELETE', path: '/api/cast/profiles/bea', body: '',
+      search: `?deleteRefs=1&draftImages=0&historyVersion=${version}&abandonRequests=2`,
+    });
+    expect(seen[1]!.search).toBe(`?draftImages=1&historyVersion=${version}`);
+  });
+
+  it.each([null, -1, 0.5, '1', 2, 0, undefined])('rejects an invalid or inconsistent recoverable count of %j', async (recoverable) => {
+    const images = [
+      makeCastImage({ status: 'abandoned' }),
+      makeCastImage({ status: 'abandoned', provenance: { requestId: null } }),
+    ];
+    capture({
+      drafts: [makeCastDraft({ images })], refs: [], version: 'c'.repeat(64), draftImages: 0,
+      generated: 0, uploads: 0, unused: 0, used: {}, recoverable,
+    });
+    await expect(api.castHistory('bea')).rejects.toThrow(/history/i);
+  });
+
+  it('never downgrades a malformed confirmation into an unconfirmed profile delete', async () => {
+    const seen = capture();
+    const version = 'b'.repeat(64);
+    for (const invalid of [null, { version, draftImages: 0, recoverable: -1 }, { version: '', draftImages: 2 }]) {
+      await expect(api.deleteProfile('bea', false, invalid as HistoryConfirmation)).rejects.toThrow(/history/i);
+    }
+    expect(seen).toHaveLength(0);
   });
 });

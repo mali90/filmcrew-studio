@@ -3,13 +3,15 @@
 // mutex, the writer lock, and what a draft may still do. Nothing here builds a path from the client:
 // a draft folder comes from its id alone, inside the service.
 //
-// No static imports at all. app.js loads this module statically, and nothing on that chain may reach
+// app.js loads this module statically, and nothing on that chain may reach
 // config.js (the demo server points the transports at its mocks after app.js loads).
 //
 // Every route states its own small body ceiling. The largest legitimate body here (a brief: 2000 +
 // 1000 characters, or a profile edit: one text of 6000, or two) is a few dozen KiB; the server-wide
 // 8 MiB is sized for screenplay prompts and would let a stray client post megabytes into a draft. A
 // body past it is refused by the parser before any handler runs, so nothing is written.
+
+import { MAX_UPLOAD_BYTES, readUpload } from '../lib/cast-upload.js';
 
 /** The per-route body ceiling for every cast-draft route (app.js's 413 quotes it). */
 export const CAST_BODY_LIMIT = 64 * 1024;
@@ -37,6 +39,14 @@ export function registerCastDraftRoutes(app) {
   app.post('/api/cast/drafts', opts, async (req, reply) => reply.code(201).send(await castSvc.create(req.body)));
 
   app.get('/api/cast/drafts/:id', opts, async (req) => castSvc.get(req.params.id));
+
+  // Only this route accepts a file. readUpload limits the actual file independently of
+  // the enclosing multipart headers and text fields.
+  app.post('/api/cast/drafts/:id/uploads', { bodyLimit: MAX_UPLOAD_BYTES + CAST_BODY_LIMIT }, async (req, reply) => {
+    castSvc.assertId(req.params.id);
+    const upload = await readUpload(req);
+    return reply.code(201).send(await castSvc.upload(req.params.id, upload));
+  });
 
   app.patch('/api/cast/drafts/:id', opts, async (req) => castSvc.patch(req.params.id, req.body));
 

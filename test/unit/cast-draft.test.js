@@ -1451,3 +1451,42 @@ test('profileJobStatus: the worker decides — its journal\'s pid once claimed, 
   assert.equal(st({ serverPid: 99 }, { unreadable: true }), 'unknown', 'a journal that cannot be read says nothing about its worker');
   assert.equal(st({ serverPid: 99, pid: 20 }, { unreadable: true }), 'running');
 });
+
+test('extend preserves the source revision and the remembered Match flag when creating the manifest', P, async () => {
+  const target = { slug: 'ann', name: 'Ann', heroRef: 'ann-01.png', existingRefs: ['ann-01.png'], revision: 'e'.repeat(64), remembered: true };
+  const { draft } = await newDraft({ kind: 'extend', target, brief: { style: null } });
+  assert.deepEqual(draft.target, target);
+});
+
+test('orders bind each reference to its stored digest without putting image bytes in the request', P, async () => {
+  for (const source of ['generated', 'existing', 'upload']) {
+    const { draft } = await draftWithLooks();
+    const parent = draft.images[0];
+    parent.provenance.sha256 = 'b'.repeat(64);
+    parent.provenance.source = source;
+    if (source !== 'generated') parent.role = source;
+    const views = [{ view: 'back' }, { view: 'profile' }];
+    const orders = [{ kind: 'views', heroId: parent.id, views }, { kind: 'edit', imageId: parent.id, preset: 'clean-front' },
+      { kind: 'more', imageId: parent.id, count: 2 }, { kind: 'restyle', imageId: parent.id }];
+    for (const order of orders) {
+      const { request } = await planBatch(draft, order, { caps: caps(), prices: PRICES, now: LATER });
+      for (const item of request.items) assert.deepEqual(item.inputSha256, [parent.provenance.sha256], order.kind);
+      assert.ok(!JSON.stringify(request).includes('data:image'));
+    }
+    delete parent.provenance.sha256;
+    const legacy = await planBatch(draft, orders[0], { caps: caps(), prices: PRICES, now: LATER });
+    assert.equal(legacy.request.items[0].inputSha256, undefined);
+  }
+});
+
+test('a candidate records the requested style, including explicit Match for a clean front', P, async () => {
+  const { draft } = await draftWithLooks();
+  for (const [order, style] of [
+    [{ kind: 'looks', count: 1 }, draft.brief.style],
+    [{ kind: 'edit', imageId: 'i001', preset: 'clean-front' }, null],
+    [{ kind: 'restyle', imageId: 'i001' }, draft.brief.style],
+  ]) {
+    const { draftPatch } = await planBatch(draft, order, { caps: caps(), prices: PRICES, now: NOW });
+    assert.equal(draftPatch.images.at(-1).provenance.style, style, order.kind);
+  }
+});

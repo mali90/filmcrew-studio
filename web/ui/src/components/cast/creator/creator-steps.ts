@@ -3,6 +3,8 @@
 // reload, a deep link and a click all agree.
 import type { CastBatch, CastDraft } from '../../../../../shared/api-types';
 import { DEFAULT_VIEWS, STYLE_PRESETS } from '../../../../../shared/cast-styles';
+import { MAX_REFS } from '../../../lib/cast-limits';
+import { placesLeft } from '../../../lib/cast-slots';
 import { isPendingBatch, looksOf } from '../../../lib/cast-tiles';
 import type { CreatorStepperStep } from './CreatorStepper';
 
@@ -32,17 +34,21 @@ export function deriveStep(draft: Pick<CastDraft, 'images' | 'selection'>): Crea
   return draft.images.length ? 'look' : 'describe';
 }
 
-/** Per step, why it is locked (null = reachable). Look and Profile need a description; Views needs a
+/** Per step, why it is locked (null = reachable). For a text brief, Look and Profile need a description; Views needs a
  *  chosen look; Describe and Save are always reachable. */
-export function stepLocks({ description, hero }: { description: string; hero: string | null }): Record<CreatorStep, string | null> {
-  const needsDescription = description.trim() ? null : 'Write a description first.';
+export function stepLocks({ description, hero, kind = 'scratch' }: { description: string; hero: string | null; kind?: CastDraft['kind'] }): Record<CreatorStep, string | null> {
+  const needsDescription = kind !== 'scratch' || description.trim() ? null : 'Write a description first.';
   return { describe: null, look: needsDescription, views: hero ? null : 'Choose a look first.', profile: needsDescription, save: null };
 }
 
 /** The step a draft opens on: the one the person left it on, unless that one is locked by now (or is
  *  not a step at all — it comes from this browser's storage). */
 export function resumeStep(draft: CastDraft, remembered: string | null): CreatorStep {
-  const locks = stepLocks({ description: draft.brief.description, hero: draft.selection.hero });
+  if (draft.target) {
+    if (draft.target.existingRefs.length || draft.status === 'committing') return 'views';
+    return draft.selection.hero && remembered !== 'look' ? 'views' : 'look';
+  }
+  const locks = stepLocks({ kind: draft.kind, description: draft.brief.description, hero: draft.selection.hero });
   const known = CREATOR_STEPS.find((s) => s.key === remembered)?.key;
   return known && !locks[known] ? known : deriveStep(draft);
 }
@@ -76,8 +82,9 @@ function defaultViewsHeld(draft: Pick<CastDraft, 'images' | 'selection'>): numbe
 }
 
 /** "3 of 4" — and "4 of 4 + 1" with a view beyond those. */
-export function viewsWord(draft: Pick<CastDraft, 'images' | 'selection'> | null): string {
+export function viewsWord(draft: Pick<CastDraft, 'images' | 'selection' | 'target'> & Partial<Pick<CastDraft, 'batches'>> | null): string {
   if (!draft) return `0 of ${DEFAULT_VIEWS.length}`;
+  if (draft.target) return `${MAX_REFS - placesLeft({ ...draft, batches: draft.batches ?? [] })} of ${MAX_REFS}`;
   const held = defaultViewsHeld(draft);
   const extra = draft.selection.views.length + (draft.selection.hero ? 1 : 0) - held;
   return `${held} of ${DEFAULT_VIEWS.length}${extra > 0 ? ` + ${extra}` : ''}`;
@@ -101,28 +108,30 @@ function looksWord(draft: CastDraft | null): string | undefined {
 }
 
 /** The stepper's five nodes: where the person is, what is done, and why the rest is locked. */
-export function stepperSteps({ draft, brief, current }: {
+export function stepperSteps({ draft, brief, current, previewStyle }: {
+  previewStyle?: string;
   draft: CastDraft | null;
   brief: { description: string; style: string | null };
   current: CreatorStep;
 }): CreatorStepperStep[] {
-  const locks = stepLocks({ description: brief.description, hero: draft?.selection.hero ?? null });
+  const locks = stepLocks({ kind: draft?.kind, description: brief.description, hero: draft?.selection.hero ?? null });
   const drawingViews = !!draft?.batches.some((b) => b.kind === 'views' && isPendingBatch(b));
   const done: Record<CreatorStep, boolean> = {
-    describe: !!brief.description.trim(),
+    describe: !!brief.description.trim() || (draft?.kind === 'upload' && draft.images.length > 0),
     look: !!draft?.selection.hero,
     views: !!draft && !drawingViews && defaultViewsHeld(draft) === DEFAULT_VIEWS.length,
     profile: draft?.profile.state === 'ready' || draft?.profile.state === 'edited',
     save: draft?.status === 'committed',
   };
   const subs: Record<CreatorStep, string | undefined> = {
-    describe: styleName(brief.style) ?? undefined,
+    describe: previewStyle ?? styleName(brief.style) ?? undefined,
     look: looksWord(draft),
     views: drawingViews ? 'generating' : viewsWord(draft),
     profile: profileWord(draft),
     save: undefined,
   };
-  return CREATOR_STEPS.map(({ key, label }) => ({
+  const nodes = draft?.target ? CREATOR_STEPS.filter((s) => s.key === 'look' || s.key === 'views') : CREATOR_STEPS;
+  return nodes.map(({ key, label }) => ({
     key,
     label,
     sub: subs[key],

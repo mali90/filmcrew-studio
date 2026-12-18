@@ -39,15 +39,18 @@
 // billedUsd,error}], submits, estUsd, billedUsd, journal}. stderr: logs, plus the protocol lines
 // (▶ Cast batch … / ◇ / ◆ / ✕), which print at any LOG_LEVEL — they are the job manager's feed.
 import fs from 'node:fs';
+import path from 'node:path';
 import config, { resolvePath } from '../../config.js';
 import log from '../lib/logger.js';
 import { parseArgs } from '../lib/args.js';
 import {
-  LIMITS, createDraft, foldJournals, isPidAlive, planBatch, readDraft, readJournal, withDraftLock, writeDraft, writeRequest,
+  LIMITS, createDraft, foldJournals, isPidAlive, occupiedImageIds, planBatch, readDraft, readJournal,
+  setSelection, withDraftLock, writeDraft, writeRequest,
 } from '../lib/cast-draft.js';
 import { IMAGE_PROVIDER_LABELS, defaultImageModel, imageCapsFor, normalizeImageModel } from '../lib/image-models.js';
 import { STYLE_PRESETS, styleById } from '../lib/cast-prompts.js';
-import { assertNameFree } from '../lib/cast-commit.js';
+import { assertNameFree, withCastSaveLock } from '../lib/cast-commit.js';
+import { assertCliBinding, assertNewReferencesFree } from '../lib/cast-binding.js';
 import { assertImageKeys, hasFalKey, hasSegmindKey, runBatch } from '../lib/image-gen.js';
 import {
   argReader, assertKnownArgs, assertNoActiveBatches, bad, draftBusy, failAndExit, printJson, shown, skipDeadRequests,
@@ -119,7 +122,8 @@ function checkStyle(id) {
  */
 async function savableName(name, draftId) {
   try {
-    await assertNameFree({ name: String(name ?? ''), profilesDir: PROFILES_DIR, refsDir: REFS_DIR });
+    const slug = await assertNameFree({ name: String(name ?? ''), profilesDir: PROFILES_DIR, refsDir: REFS_DIR });
+    if (!draftId) await assertNewReferencesFree(STUDIO_DIR, slug);
     return String(name).trim();
   } catch (e) {
     const what = draftId ? `draft ${draftId} cannot be saved under its name (${JSON.stringify(name ?? '')})` : `--name ${JSON.stringify(name)} cannot be saved`;
@@ -213,7 +217,7 @@ async function settleUnrun(draftDir, batchId, err) {
  * planner that meets one it does not own (a dead run's leftover is skipped beforehand; a live one is
  * another writer) is refused having written nothing at all.
  */
-async function runPlanned(draftDir, draft, { request, draftPatch }, caps, now) {
+async function recordPlanned(draftDir, draft, { request, draftPatch }, now) {
   // The writer's pid rides in the request, for skipDeadRequests if this process dies before the
   // manifest lists the batch.
   try {
@@ -226,6 +230,20 @@ async function runPlanned(draftDir, draft, { request, draftPatch }, caps, now) {
   // yet), the next fold ends the batch instead of leaving it queued forever.
   const batches = draftPatch.batches.map((b) => (b.id === request.batchId ? { ...b, pid: process.pid } : b));
   await writeDraft(draftDir, { ...draft, ...draftPatch, batches }, { now });
+}
+
+async function runPlanned(draftDir, draft, plan, caps, now, body) {
+  const { request } = plan;
+  const record = async () => {
+    const dirs = { refsDir: REFS_DIR, profilesDir: PROFILES_DIR, studioDir: STUDIO_DIR };
+    await assertCliBinding(dirs, draftDir, draft, body);
+    await recordPlanned(draftDir, draft, plan, now);
+  };
+  // The same lock as a character delete or append covers only the recheck and
+  // durable order. Release it before a provider call, just as the server does.
+  if (request.kind !== 'retrieve') {
+    await withCastSaveLock(path.join(STUDIO_DIR, 'characters'), record, { command: 'cast-images' });
+  } else await record();
   let result;
   try {
     announce(request, caps);
@@ -358,7 +376,19 @@ async function followUpLocked(draftDir, action) {
   if (args.style !== undefined) draft = { ...draft, brief: { ...draft.brief, style: checkStyle(text('style')) } };
   const caps = capsFor(draft.model, draft.custom);
 
-  const planned = planBatch(draft, bodyFor(action), { caps, prices: PRICES, now }); // pure: nothing written yet
+  const body = bodyFor(action);
+  // A character without references has no selection command in the CLI. Bind
+  // its first explicit --hero to the order, never replace another choice.
+  // Both land in the same manifest write after validation under the save lock.
+  if (body.kind === 'views' && draft.kind === 'extend' && !draft.target?.existingRefs?.length && !draft.selection.hero) {
+    const look = draft.images.find((i) => i.id === body.heroId);
+    if (draft.selection.views.length || draft.target.heroRef || !['look', 'variation', 'edit', 'upload'].includes(look?.role)) {
+      throw bad('Choose a finished look from this character’s draft with --hero.');
+    }
+    draft = { ...draft, selection: setSelection(draft, { hero: body.heroId }) };
+  }
+  const occupied = body.kind === 'retrieve' ? undefined : await occupiedImageIds(draftDir);
+  const planned = planBatch(draft, body, { caps, prices: PRICES, now, occupied }); // pure: nothing written yet
   if (planned.skipped?.length) {
     log.warn(`Not checked in this run (another provider): ${planned.skipped.join(', ')} — check them with --retrieve ${planned.skipped.join(',')}`);
   }
@@ -367,7 +397,7 @@ async function followUpLocked(draftDir, action) {
   // (An extend draft adds to a character that already has its name.)
   if (planned.request.kind !== 'retrieve' && draft.kind !== 'extend') await savableName(draft.brief?.name, draft.id);
   assertKeysFor(planned.request);
-  return runPlanned(draftDir, draft, planned, caps, now);
+  return runPlanned(draftDir, draft, planned, caps, now, body);
 }
 
 /** Web mode: run the server's request file. draft.json is never touched here. */

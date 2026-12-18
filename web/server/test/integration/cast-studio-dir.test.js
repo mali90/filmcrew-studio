@@ -144,7 +144,10 @@ test('PROFILES_DIR / ELEMENTS_REFERENCES_DIR in the project .env: a character sa
     assert.ok(ref, 'and its reference');
     const img = await inject('GET', ref.url);
     assert.equal(img.statusCode, 200, `${ref.url} → ${img.statusCode}`);
-    assert.match(ref.url, /^\/api\/media\/references\/envy-01\.png$/, 'a references folder outside elements/ has its own media URL');
+    const media = new URL(ref.url, 'http://localhost');
+    assert.equal(media.pathname, '/api/media/references/envy-01.png', 'a references folder outside elements/ has its own media URL');
+    assert.ok(media.searchParams.get('v'), 'external references also refresh when replaced');
+    assert.deepEqual((await inject('GET', media.pathname)).rawPayload, img.rawPayload, 'the original bare URL still works');
     // That folder is the person's own: only the reference images the Cast page lists are served from it.
     fs.writeFileSync(path.join(refs, 'notes.pdf'), 'SECRET pdf');
     fs.writeFileSync(path.join(refs, 'secret.txt'), 'SECRET text');

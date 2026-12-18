@@ -776,3 +776,70 @@ test('--retrieve with --model or --style → exit 1 BEFORE any request, and the 
     assert.equal(d.batches.length, before.batches.length, `${args.join(' ')}: no batch planned`);
   }
 });
+
+// A profile with no references starts in Look, with nothing selected yet.
+// A terminal may be the only client choosing its first face.
+async function firstLookSession(slug, legacy = false) {
+  const { createDraft, writeDraft } = await import('../../src/lib/cast-draft.js');
+  const { readBinding } = await import('../../src/lib/cast-binding.js');
+  const { writeCharacterMeta } = await import('../../src/lib/cast-commit.js');
+  const dirs = { studioDir: STUDIO, profilesDir: env().PROFILES_DIR, refsDir: env().ELEMENTS_REFERENCES_DIR };
+  fs.mkdirSync(dirs.profilesDir, { recursive: true });
+  fs.mkdirSync(dirs.refsDir, { recursive: true });
+  fs.writeFileSync(path.join(dirs.profilesDir, slug + '.md'), '# ' + slug + '\n\nA baker.\n');
+  const { target, brief } = await readBinding(dirs, slug);
+  if (legacy) delete target.revision;
+  const { draft, draftDir } = await createDraft(STUDIO, { kind: 'extend', target, brief, model: 'gpt-image-2.6-sunburst@fal' });
+  if (!legacy) await writeCharacterMeta(path.join(STUDIO, 'characters'), { slug, draftIds: [draft.id] });
+  const run = (...args) => runCli(SCRIPT, ['--draft', draftDir, ...args], { env: env() });
+  const looks = await run('--looks', '--count', '2');
+  assert.equal(looks.code, 0, looks.stderr);
+  const initial = readDraft(draftDir);
+  assert.equal(initial.selection.hero, null);
+  initial.selection.descriptions.i001 = 'Keep this other take.';
+  await writeDraft(draftDir, initial);
+  return { draftDir, dirs, run, before: readDraft(draftDir) };
+}
+
+for (const legacy of [false, true]) {
+  const kind = legacy ? 'legacy' : 'registered';
+  test('bound first look on a ' + kind + ' draft: explicit --hero joins its new views and preserves other work', P, async () => {
+    const { draftDir, run, before } = await firstLookSession('first-' + kind, legacy);
+    const posts = falPosts(fal, EDIT).length;
+    const result = await run('--views', 'profile', '--hero', 'i002');
+    assert.equal(result.code, 0, result.stderr);
+    const after = readDraft(draftDir);
+    assert.deepEqual(after.selection, { hero: 'i002', views: ['i003'], descriptions: before.selection.descriptions });
+    assert.equal(after.images[2].parentId, 'i002');
+    assert.deepEqual(after.images.slice(0, 2), before.images);
+    assert.deepEqual(after.target, before.target);
+    assert.equal(falPosts(fal, EDIT).length, posts + 1);
+    const input = JSON.parse(falPosts(fal, EDIT).at(-1).body).image_urls[0];
+    assert.deepEqual(Buffer.from(input.split(',')[1], 'base64'), fs.readFileSync(path.join(draftDir, 'images/i002.png')));
+    const stale = await run('--views', 'back', '--hero', 'i001');
+    assert.equal(stale.code, 1, stale.stderr);
+    assert.deepEqual(readDraft(draftDir), after);
+    assert.equal(falPosts(fal, EDIT).length, posts + 1);
+    const next = await run('--views', 'back', '--hero', 'i002');
+    assert.equal(next.code, 0, next.stderr);
+    assert.deepEqual(readDraft(draftDir).selection.views, ['i003', 'i004']);
+    assert.equal(falPosts(fal, EDIT).length, posts + 2);
+  });
+
+  for (const issue of ['swapped', 'late-reference', 'over-cap']) {
+    test('bound first look on a ' + kind + ' draft rejects ' + issue + ' before selecting or paying', P, async () => {
+      const slug = kind + '-' + issue;
+      const { draftDir, dirs, run, before } = await firstLookSession(slug, legacy);
+      const file = path.join(draftDir, 'images/i001.png');
+      if (issue === 'swapped') fs.writeFileSync(file, 'replaced bytes');
+      if (issue === 'late-reference') fs.copyFileSync(file, path.join(dirs.refsDir, slug + '-01.png'));
+      const posts = fal.requests.length;
+      const views = issue === 'over-cap' ? 'front,three-quarter,profile,back,full-body,expression,profile' : 'profile';
+      const refused = await run('--views', views, '--hero', 'i001');
+      assert.equal(refused.code, 1, refused.stderr);
+      if (issue === 'over-cap') assert.match(refused.stderr, /at most 7/);
+      assert.deepEqual(readDraft(draftDir), before);
+      assert.equal(fal.requests.length, posts);
+    });
+  }
+}

@@ -188,3 +188,30 @@ describe('CastCreator — what keeps a character from being saved', () => {
     expect(order.lastIndexOf(`PATCH ${DRAFT}`)).toBeLessThan(order.indexOf(`POST ${DRAFT}/commit`));
   });
 });
+
+describe('the pictures and style the character keeps', () => {
+  it.each([['anime', 'Anime'], [null, 'Match my image']] as const)('shows the chosen style %s even after the next order was set differently', async (style, expected) => {
+    const d = readyToSave();
+    const face = d.images[1]!;
+    face.role = 'edit';
+    face.provenance = { ...face.provenance, style };
+    await open(d);
+    expect(screen.getByText('remembered for new views').parentElement).toHaveTextContent(expected);
+    expect(screen.getByRole('complementary', { name: 'Character so far' })).toHaveTextContent(expected);
+    expect(screen.getByRole('group', { name: 'Character so far, in short' })).toHaveTextContent(expected);
+  });
+
+  it('opens the selected set in send order and restores focus to the exact picture', async () => {
+    const seen = recordRequests();
+    await open();
+    const button = screen.getByRole('button', { name: 'View bea-03.png' });
+    await userEvent.click(button);
+    expect(screen.getByRole('dialog')).toHaveTextContent('3 of 4');
+    await userEvent.keyboard('{ArrowRight}');
+    expect(screen.getByRole('dialog')).toHaveTextContent('4 of 4');
+    await userEvent.keyboard('{Escape}');
+    expect(button).toHaveFocus();
+    expect(ordersIn(seen)).toHaveLength(0);
+    expect(commits(seen)).toHaveLength(0);
+  });
+});

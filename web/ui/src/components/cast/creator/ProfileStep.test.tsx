@@ -571,7 +571,9 @@ describe('Profile — the text', () => {
     await working();
     served.land();
     await shows(drafted(2));
-    await userEvent.click(button('Restore your previous text'));
+    // The text GET may land before the corresponding draft event. Restore
+    // is available only once the new profile is also marked ready.
+    await userEvent.click(await ready('Restore your previous text'));
     expect(box().value).toBe('Saved in another tab.');
     await waitFor(() => expect(served.state.edited).toBe('Saved in another tab.'), { timeout: 3000 });
     expect(saves(seen)).toEqual(['Saved here.', 'Saved in another tab.']);

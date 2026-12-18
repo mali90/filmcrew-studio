@@ -35,6 +35,9 @@ export interface Slot {
   view: CastViewId;
   /** An additional picture selected via CLI or API, identified by the image, not the shared view. */
   separate?: string;
+  /** An existing reference stays in its original place, whatever the drawing source. */
+  existing?: string;
+  face?: boolean;
   label: string;
   /** What the view shows, in a few words (for a custom one, the person's own) — or why it was never drawn, or that
    *  there is something to put here. */
@@ -66,7 +69,27 @@ export interface Slot {
   cost: string | null;
 }
 
-type Draft = Pick<CastDraft, 'images' | 'batches' | 'selection'>;
+type Draft = Pick<CastDraft, 'images' | 'batches' | 'selection' | 'target'>;
+
+export const referenceName = (file: string) => file.replace(/\.[^.]+$/, '');
+export function existingSources({ target, images }: Pick<Draft, 'target' | 'images'>): CastImage[] {
+  return target?.existingRefs.flatMap((file) => images.find((i) => i.role === 'existing' && i.provenance?.origin === file) ?? []) ?? [];
+}
+export const addedCount = (draft: Pick<Draft, 'target' | 'selection'>) =>
+  draft.selection.views.length + (draft.selection.hero && !draft.target?.existingRefs.length ? 1 : 0);
+
+function lockedSlots(draft: Draft, sources: CastImage[]): Slot[] {
+  return sources.map((image, k) => {
+    const view = image.view ?? 'front';
+    const existing = image.provenance!.origin!;
+    return {
+      view, label: `On ${draft.target!.name} · ${referenceName(existing)}`, existing, face: k === 0,
+      separate: image.id, hint: '', shape: shapeFor(view), extra: k >= DEFAULT_VIEWS.length,
+      locked: true, request: null, takes: [image], current: image, chosen: image, state: 'done',
+      stale: false, coming: false, open: false, removable: false, troubles: [], cost: null,
+    };
+  });
+}
 
 const textOf = (image: CastImage | null | undefined): string | null => (image?.prompt ? viewTextOfPrompt(image.prompt) : null);
 
@@ -74,12 +97,13 @@ export const slotId = (slot: Slot) => slot.separate ?? slot.view;
 
 /** Like capViewOrder in cast-draft: reserve a place for each different view on its way,
  * including draws the browser did not initiate. A redraw uses its current place. */
-export function placesLeft({ selection: { hero, views }, images, batches }: Draft): number {
+export function placesLeft(draft: Draft): number {
+  const { selection: { hero, views }, images, batches } = draft;
   const held = images.filter((i) => views.includes(i.id));
   const pending = new Set(batches.filter(isPendingBatch).flatMap((b) => b.imageIds));
   const coming = images.filter((i) => i.role === 'view' && i.parentId === hero && pending.has(i.id)
     && ['pending', 'submitted', 'abandoned'].includes(i.status));
-  let free = MAX_REFS - (hero ? 1 : 0) - views.length;
+  let free = MAX_REFS - (draft.target?.existingRefs.length ?? 0) - addedCount(draft);
   for (const image of coming) {
     if (held.some((i) => i.role !== 'existing' && i.view === image.view && (i.view !== 'custom' || textOf(i) === textOf(image)))) continue;
     held.push(image);
@@ -97,11 +121,13 @@ export function buildSlots(draft: Draft, added: CastViewRequest[] = []): Slot[] 
   const selected = views.map((id) => draft.images.find((i) => i.id === id));
   // The save sends the hero and then exactly selection.views. Empty places do not count,
   // and a separately selected picture can push a default view beyond Kling’s four.
-  const beyondFour = (id: string) => views.indexOf(id) + 1 >= DEFAULT_VIEWS.length;
+  const sources = existingSources(draft);
+  const beyondFour = (id: string) => views.indexOf(id) + (sources.length || 1) >= DEFAULT_VIEWS.length;
   const slots = VIEWS.flatMap(({ id: view, label, hint }): Slot[] => {
     const shape = shapeFor(view);
     const extra = !DEFAULT_VIEWS.includes(view);
     if (view === 'front') {
+      if (sources.length) return lockedSlots(draft, sources);
       const face = draft.images.find((i) => i.id === hero) ?? null;
       return [{
         view, label, hint, shape, extra, locked: true, request: null, takes: face ? [face] : [], current: face, chosen: face,
@@ -114,12 +140,14 @@ export function buildSlots(draft: Draft, added: CastViewRequest[] = []): Slot[] 
     const isFromLook = (image: CastImage) => image.parentId === hero;
 
     const drawn = draft.images.filter((i) => i.role === 'view' && i.view === view);
-    const asked = added.find((a) => a.view === view);
+    const tagged = sources.some((i) => i.view === view);
+    // A saved default is only a valid alternative for a missing view of an existing set.
+    const asked = extra || (sources.length > 0 && !tagged) ? added.find((a) => a.view === view) : undefined;
     const chosen = selected.find((i) => i?.role === 'view' && i.view === view
       && (view !== 'custom' || !asked || textOf(i) === asked.text)) ?? null;
     const busy = drawn.filter(isPending).at(-1);
     const lost = drawn.filter(isLost); // of any look, in any words: each was paid for, perhaps, and can still be fetched
-    if (extra && !chosen && !busy && !asked && !lost.length) return [];
+    if ((extra || tagged) && !chosen && !busy && !asked && !lost.length) return [];
     // Custom views of other words are other views: they are not takes of this one.
     // A draw from another look may keep this slot visible, but cannot change the words
     // of a new custom request. A draw already under way for this look still takes precedence.
@@ -191,6 +219,24 @@ export function buildSlots(draft: Draft, added: CastViewRequest[] = []): Slot[] 
       cost: tileCost(image, batchOf(image)),
     });
   }
+  if (sources.length) {
+    // A failed attempt or an older take keeps a tile visible. Neither makes
+    // that view an explicit request after its local addition was removed.
+    const suggested = slots.filter((s) => !s.locked && !s.extra && !s.chosen && !s.coming
+      && !added.some((a) => a.view === s.view));
+    const requested = slots.filter((s) => s.open && !s.chosen && !suggested.includes(s)).length;
+    const capacity = Math.max(0, placesLeft(draft) - requested);
+    let free = capacity;
+    for (const [index, slot] of suggested.entries()) {
+      if (!slot.open) continue;
+      // A skipped suggestion (e.g. Check again) can make room for a fresh
+      // view, but must never pull an omitted retry into the paid batch.
+      const fresh = slot.state === 'empty' && !slot.takes.length && !slot.troubles.length;
+      if (index < capacity || (fresh && free > 0)) { free--; continue; }
+      if (slot.takes.length || slot.troubles.length || slot.state === 'queued' || slot.state === 'drawing') slot.open = false;
+      else slots.splice(slots.indexOf(slot), 1);
+    }
+  }
   // A full set can still redraw selected views. If not every new view fits, let the person
   // choose which to order individually rather than silently choosing a paid subset.
   if (slots.filter((s) => s.open && !s.chosen).length > placesLeft(draft)) {
@@ -210,6 +256,7 @@ export function takeWord({ locked, takes, chosen }: Slot): string | null {
 
 /** The whole of a slot, for someone who cannot see it: "Three-quarter view, done, take 2 of 2". */
 export function slotLabel(slot: Slot): string {
+  if (slot.existing) return slot.label + ', locked reference. View larger';
   return [
     `${slot.label} view`, slot.state === 'unknown' ? 'outcome unknown' : slot.state, takeWord(slot),
     slot.stale && 'from an earlier look', slot.state === 'empty' && slot.takes.length > 0 && slot.hint,
@@ -237,7 +284,8 @@ export function setWith(draft: Pick<CastDraft, 'images' | 'selection'>, was: str
  *  filled like that, while there is room: views that come while another look is chosen join nothing. An extra view
  *  stays out, and is back for nothing once it is added again. (An image is in the set only once, so the look itself
  *  is not also one of its views — and it is the front.) */
-export function setForLook({ images, selection }: Pick<CastDraft, 'images' | 'selection'>, hero: string): string[] {
+export function setForLook({ images, selection, target }: Pick<Draft, 'images' | 'selection' | 'target'>, hero: string): string[] {
+  const sources = existingSources({ images, target });
   const imageOf = (id: string) => images.find((i) => i.id === id);
   const newest = (view: CastImage['view'], text: string | null = null) => images.filter((i) => (
     i.role === 'view' && i.view === view && i.parentId === hero && isUsableLook(i) && (view !== 'custom' || textOf(i) === text))).at(-1);
@@ -249,7 +297,7 @@ export function setForLook({ images, selection }: Pick<CastDraft, 'images' | 'se
     if (take && !views.includes(take.id)) views[k] = take.id;
   });
   return DEFAULT_VIEWS.filter((view) => view !== 'front').reduce((set, view) => {
-    const take = set.some((id) => imageOf(id)?.view === view) ? undefined : newest(view);
-    return take && 1 + set.length < MAX_REFS ? setWith({ images, selection: { ...selection, views: set } }, null, take.id) : set;
+    const take = sources.some((i) => i.view === view) || set.some((id) => imageOf(id)?.view === view) ? undefined : newest(view);
+    return take && (sources.length || 1) + set.length < MAX_REFS ? setWith({ images, selection: { ...selection, views: set } }, null, take.id) : set;
   }, views);
 }

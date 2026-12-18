@@ -91,3 +91,32 @@ export function StyleTileGroup({ value, onChange, styles = STYLE_PRESETS, defaul
     </div>
   );
 }
+
+/** A picture can set the style instead of choosing any of the eight presets. */
+export function MatchImage({ url, selected, onSelect, disabled = false }: {
+  url: string;
+  selected: boolean;
+  onSelect: () => void;
+  disabled?: boolean;
+}) {
+  const hint = useId();
+  return (
+    <button
+      type="button" aria-pressed={selected} aria-label="Match my image" aria-describedby={hint}
+      onClick={onSelect} disabled={disabled}
+      className={clsx('flex w-full items-center gap-3 rounded-r2 border p-1.5 text-left transition-colors duration-[120ms]',
+        selected ? 'border-accent bg-[var(--accent-soft)]' : 'border-line bg-surface-1 enabled:hover:border-line-strong enabled:hover:bg-surface-2')}
+    >
+      <img src={url} alt="" className="h-16 w-16 shrink-0 rounded-r1 bg-stage object-contain" />
+      <span className="flex-1">
+        <span className="block text-label text-ink">Match my image</span>
+        <span id={hint} className="mt-1 block text-caption text-ink-muted">Views follow your image's own style.</span>
+      </span>
+      {selected && (
+        <span className="mr-2 flex h-5 w-5 shrink-0 items-center justify-center rounded-full bg-accent text-onaccent">
+          <Check size={12} strokeWidth={3} aria-hidden />
+        </span>
+      )}
+    </button>
+  );
+}

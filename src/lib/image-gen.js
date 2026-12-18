@@ -19,16 +19,17 @@
 //   * A retrieve sends the provider key only to the provider's own origin, whatever a file on disk says.
 //   * One writer per file: this process writes only its journal and new images/*. draft.json and the
 //     request file are only ever read here; the server (or the standalone CLI) folds the journal in.
+import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import config from '../../config.js';
 import logger from './logger.js';
-import { submitFalOnce, awaitFalJob, toFalInputAs } from './fal.js';
-import { submitSegmind, awaitSegmind, segmindAssetUrl, segmindHeaders } from './segmind.js';
+import { submitFalOnce, awaitFalJob, uploadToStorage } from './fal.js';
+import { submitSegmind, awaitSegmind, segmindHeaders } from './segmind.js';
 import {
-  downloadImageResult, isRefusedImageResult, imageContentPolicyError, isContentPolicyError, resultImageFiles,
+  mimeFor, downloadImageResult, isRefusedImageResult, imageContentPolicyError, isContentPolicyError, resultImageFiles,
 } from './queue-transport.js';
-import { IMAGE_ID_RE, draftImagePath, readDraft, readRequest, readJournal, writeJournal, writeExclusive } from './cast-draft.js';
+import { IMAGE_ID_RE, draftImagePath, occupiedImageIds, readDraft, readRequest, readJournal, writeJournal, writeExclusive } from './cast-draft.js';
 import { IMAGE_PROVIDER_LABELS, imageCapsFor } from './image-models.js';
 import { isUsd as money, sumUsd } from './image-pricing.js';
 
@@ -116,20 +117,27 @@ function blankEntry(item) {
   };
 }
 
-/** Resolve one draft input to a url the provider accepts — WITHOUT the shared upload cache: falRef
- *  caches by basename, and `images/i001.png` exists in every draft (another draft's hero would be
- *  sent instead). `cache` (per batch) only stops one batch uploading the same file twice. */
-function resolveInput(rel, { draftDir, provider, cache }) {
-  const abs = path.join(draftDir, ...rel.split('/'));
-  const key = `${provider}:${abs}`;
-  if (!cache.has(key)) {
-    cache.set(key, draftImagePath(draftDir, rel).then((real) => (provider === 'fal'
-      ? toFalInputAs(real, config.fal.uploadMode)
-      : segmindAssetUrl(real, config.segmind.uploadMode, { cache: false }))));
+// Read once. Hashing a path and asking an uploader to open it again could
+// disclose another picture if the file changed between those operations.
+async function verifiedInput(draftDir, rel, provider, expected) {
+  const real = await draftImagePath(draftDir, rel);
+  const bytes = await fs.promises.readFile(real);
+  if (expected != null && crypto.createHash('sha256').update(bytes).digest('hex') !== expected) {
+    throw Object.assign(new Error(`${rel} changed after it was chosen. Check the source image before ordering again.`), { sourceChanged: true });
   }
-  return cache.get(key);
+  const mode = config[provider].uploadMode;
+  if (mode === (provider === 'fal' ? 'storage' : 'fal-storage')) return uploadToStorage(real, bytes);
+  if (mode !== 'data-uri') throw new Error(`Unknown ${provider} upload mode '${mode}'.`);
+  return `data:${mimeFor(real)};base64,${bytes.toString('base64')}`;
 }
 
+// No cross-draft cache: images/i001.png exists in every draft. One verified
+// result is reusable only in this batch, with the same identity and provider.
+function resolveInput(rel, expected, { draftDir, provider, cache }) {
+  const key = `${provider}:${path.join(draftDir, rel)}:${expected ?? ''}`;
+  if (!cache.has(key)) cache.set(key, verifiedInput(draftDir, rel, provider, expected));
+  return cache.get(key);
+}
 
 /** The "may be billed" sentence, said the same way for both providers. */
 function ambiguousMessage(provider, err, submittedAt) {
@@ -284,7 +292,7 @@ export async function runImageItem(item, opts = {}) {
         // Nothing paid is in flight yet, so a cancel (or an upload that stalls) stops the WAIT at
         // once: the image is not sent. Only the submit below is shielded from a cancel.
         args[item.inputArg || 'image_urls'] = await untilAborted(
-          within(Promise.all(inputs.map((rel) => resolveInput(rel, { draftDir, provider, cache }))), requestTimeoutMs, 'the reference upload'),
+          within(Promise.all(inputs.map((rel, i) => resolveInput(rel, item.inputSha256?.[i], { draftDir, provider, cache }))), requestTimeoutMs, 'the reference upload'),
           signal,
         );
       } catch (e) {
@@ -292,7 +300,7 @@ export async function runImageItem(item, opts = {}) {
         const missing = inputs.some((rel) => !fs.existsSync(path.join(draftDir, ...rel.split('/'))));
         return finish('failed', {
           completedAt: null,
-          error: { kind: missing || e?.notInDraft ? 'validation' : 'transient', message: `Not sent: the reference image could not be prepared — ${oneLine(e?.message, 300)}` },
+          error: { kind: missing || e?.notInDraft || e?.sourceChanged ? 'validation' : 'transient', message: `Not sent: the reference image could not be prepared — ${oneLine(e?.message, 300)}` },
         });
       }
     }
@@ -455,6 +463,10 @@ function validateRequest(request, batchId) {
       // A request names this draft's own images and nothing else: any other path would upload a
       // local file to a provider.
       if (!Array.isArray(inputs) || !inputs.every((p) => typeof p === 'string' && INPUT_FILE_RE.test(p))) throw bad(`${id}: inputs must be this draft's images (images/iNNN.png)`);
+      if (it.inputSha256 !== undefined && (!Array.isArray(it.inputSha256) || it.inputSha256.length !== inputs.length
+        || !it.inputSha256.every((hash) => typeof hash === 'string' && /^[0-9a-f]{64}$/.test(hash)))) {
+        throw bad(`${id}: expected one SHA-256 digest per input`);
+      }
       if (it.mode === 'edit' && !inputs.length) throw bad(`${id}: an edit needs its reference image`);
       if (caps && it.target !== caps[it.mode]) throw bad(`${id}: ${it.target} is not ${request.model}'s ${it.mode} endpoint`);
       if (it.args.num_images !== undefined && it.args.num_images !== 1) throw bad(`${id} asks for ${JSON.stringify(it.args.num_images)} images — one image per request`);
@@ -569,7 +581,8 @@ export async function runBatch(draftDir, batchId, opts = {}) {
   if (prior) {
     throw refuse(409, `batch ${batchId} has already run (its journal exists) — running it again could buy its images twice`, { hint: 'use "Check again" (a retrieve batch) for images that were accepted but never fetched' });
   }
-  const { provider, model, kind, items } = request;
+  const { provider, model, kind } = request;
+  const items = request.items.map((item) => ({ ...item }));
   // The request file is only the work order; the MANIFEST says whether it may still run. Before any
   // request, and before the claim, draft.json must be readable, be this request's draft, and list
   // this batch as still queued: a batch cancelled (or folded as interrupted) before it ever started,
@@ -607,6 +620,18 @@ export async function runBatch(draftDir, batchId, opts = {}) {
       if (!planned || planned.batchId !== batchId || planned.provenance?.target !== it.target) {
         throw refuse(409, `batch ${batchId}: draft.json does not plan ${it.imageId} on ${it.target} — nothing was sent`);
       }
+      // Cast edits have one source. A changed path, parent or digest must not
+      // silently substitute a different approved image from the same draft.
+      if (planned.parentId || it.inputs?.length) {
+        const parent = draft.images.find((img) => img.id === planned.parentId);
+        const hash = parent?.provenance?.sha256;
+        if (!parent || it.parentId !== planned.parentId || it.inputs?.length !== 1 || it.inputs[0] !== parent.file
+          || (hash != null && it.inputSha256 && hash !== it.inputSha256[0])) {
+          throw refuse(409, `batch ${batchId}: the reference for ${it.imageId} changed — nothing was sent`);
+        }
+        // Legacy requests may omit hashes even when the draft knows them.
+        if (!it.inputSha256 && hash != null) it.inputSha256 = [hash];
+      }
     }
   } else {
     // A check fetches the job whose receipt THIS image holds. Another image's receipt — valid, on the
@@ -629,6 +654,13 @@ export async function runBatch(draftDir, batchId, opts = {}) {
   for (const sub of ['images', 'batches']) {
     const st = await fs.promises.lstat(path.join(draftDir, sub)).catch(() => null);
     if (!st?.isDirectory()) throw refuse(409, `batch ${batchId}: the draft's ${sub} folder is missing or links elsewhere — nothing was sent`);
+  }
+  // Another file can appear between reservation and the child starting.
+  // Refuse the whole order before paying. A retrieve only recovers a receipt.
+  if (kind !== 'retrieve') {
+    const occupied = await occupiedImageIds(draftDir);
+    const conflict = ids.find((id) => occupied.has(id));
+    if (conflict) throw refuse(409, `batch ${batchId}: an image for ${conflict} already exists — nothing was sent`);
   }
   assertKeys(request);
 

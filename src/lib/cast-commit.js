@@ -28,7 +28,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { slug as slugify } from './text.js';
 import { refBelongsTo, refOwner } from './cast-refs.js';
-import { profileTemplate, sidecarLine } from './cast-prompts.js';
+import { chosenStyle, profileTemplate, sidecarLine } from './cast-prompts.js';
 import { IMAGE_ID_RE, MAX_REFS, SAFE_NAME, draftImagePath, draftOwnFile, placeExclusive, readDraft, withLock, writeDraft } from './cast-draft.js';
 
 // The name rule lives in cast-draft.js (a draft checks it as soon as a name is given); re-exported
@@ -52,7 +52,7 @@ function refuse(code, message, hint, extra) {
 
 function conflictError(conflicts) {
   return refuse(409, `cannot save: ${conflicts.map((c) => c.reason).join('; ')}`,
-    'existing files are never overwritten — rename the character, or move the files named here out of the way',
+    conflicts.find((c) => c.hint)?.hint ?? 'existing files are never overwritten — rename the character, or move the files named here out of the way',
     { conflicts });
 }
 
@@ -249,6 +249,74 @@ async function rosterOf(profilesDir, given) {
   return [...out];
 }
 
+function firstAppendNumber(slug, existing, roster) {
+  let first = 1;
+  const numbered = new RegExp(`^${slug}-(\\d+)$`);
+  for (const r of existing) {
+    const m = numbered.exec(r.id);
+    if (m && refBelongsTo(r.id, slug, roster)) first = Math.max(first, Number(m[1]) + 1);
+  }
+  if (!Number.isSafeInteger(first + MAX_REFS)) throw refuse(409, 'A reference number is too large to continue the sequence safely.');
+  return first;
+}
+
+// elements.js sorts the raw filenames before choosing the face and subsequent
+// views. All existing images must precede the new ones in selection order.
+// A resumed save may already have placed some of its own files.
+function appendOrderConflicts(files, slug, existing, roster, recorded = false) {
+  const names = files.map((f) => path.basename(f.to));
+  const last = existing.findLast((r) => IMAGE_EXT.test(r.file) && !names.includes(r.file) && refBelongsTo(r.id, slug, roster));
+  let previous = last?.file;
+  for (const file of names) {
+    if (previous && file <= previous) {
+      // A saved plan is immutable. A partial copy can already occupy -01, and
+      // renaming its original source would also invalidate the draft binding.
+      if (recorded) return [{
+        file, status: 409,
+        reason: `The interrupted save puts ${file} before ${previous} in render order. Stop all writers and archive the studio, profiles and references, including captions. Keep the original filenames and recorded plan intact.`,
+        hint: 'Only set aside a verified later addition before retrying. For an original conflict, inspect a complete pre-save backup separately.',
+      }];
+      return [{
+        file, status: 409,
+        reason: `Adding ${file} before ${previous} would change the render order. Number the existing references and matching .txt files in their current order from ${slug}-01, then reopen the character.`,
+        hint: 'The first reference supplies the face for renders.',
+      }];
+    }
+    previous = file;
+  }
+  return [];
+}
+
+// An order for new views needs the same roster and ownership rule as the append.
+// A shorter slug may own the drawing source but not the file that would come next.
+export async function appendInventory({ profilesDir, refsDir }, slug) {
+  const roster = await rosterOf(profilesDir, []);
+  const existing = await scanRefs(refsDir, []);
+  return {
+    refs: existing.filter((r) => IMAGE_EXT.test(r.file) && refBelongsTo(r.id, slug, roster)),
+    async assertAppendable(count, checkReservations) {
+      const first = firstAppendNumber(slug, existing, roster);
+      const files = Array.from({ length: count }, (_, k) => ({ to: path.join(refsDir, slug + '-' + pad2(first + k) + '.png') }));
+      // A stopped save may temporarily make a longer character’s face appear
+      // to be ours. Resolve that reservation before suggesting any renaming.
+      await checkReservations?.(files);
+      const conflicts = [...claimedTargets(files, slug, roster), ...appendOrderConflicts(files, slug, existing, roster)];
+      // The eventual caption is editable. Reserve its name before charging,
+      // including when a previous reference was removed without its .txt.
+      for (const f of files) {
+        const dest = sidecarPath(f);
+        const occupied = await fs.promises.lstat(dest).catch((e) => {
+          if (e.code !== 'ENOENT') throw e;
+          return null;
+        });
+        if (occupied) conflicts.push(differentSidecar(path.basename(dest)));
+      }
+      if (conflicts.length) throw conflictError(conflicts);
+      return files;
+    },
+  };
+}
+
 /**
  * Cap a profile at `max` characters (newline included), cut at a line boundary so no heading or
  * bullet is left half-written. A single enormous line falls back to a word boundary.
@@ -390,6 +458,21 @@ function selectedImages(draft) {
   });
 }
 
+// The recorded digest wins over both a changed local file and a stale plan.
+// Earlier images without provenance hashes are still hash-checked at copy time.
+function checkProvenance(img, digest) {
+  if (img?.provenance?.sha256 != null && img.provenance.sha256 !== digest) {
+    throw refuse(409, `the image ${img.id} changed since it was added to the draft`, 'restore the original image or choose another one');
+  }
+}
+
+function checkPlannedSources(draft, files) {
+  for (const file of files) {
+    const source = draft.images.find((img) => file.imageId ? img.id === file.imageId : img.file === file.from);
+    checkProvenance(source, file.sha256);
+  }
+}
+
 /** Two spellings of one folder (a symlinked tmp dir, a relative env path) are the same folder. */
 function sameDir(a, b) {
   if (path.resolve(a) === path.resolve(b)) return true;
@@ -509,7 +592,7 @@ async function recordedPlan(draft, dirs, { roster, existingRefs, now } = {}) {
       conflicts.push(...await appendTargetGone(slug, dirs.profilesDir));
     }
     conflicts.push(...claimedTargets(files, slug, rosterList));
-    conflicts.push(...await inventoryConflicts(files, slug, dirs.refsDir, rosterList));
+    conflicts.push(...await inventoryConflicts({ files, slug, refsDir: dirs.refsDir, mode, recorded: true }, rosterList));
     for (const f of files) {
       const have = await shaIfExists(f.to);
       if (have != null && have !== f.sha256) conflicts.push(differentContent(path.basename(f.to)));
@@ -568,14 +651,7 @@ export async function planCommit({ draft, draftDir, refsDir, profilesDir, roster
 
   // create: <slug>-01 is the hero (the face Kling sends), then the views in selection order.
   // append: after the highest number on disk; a gap is never filled and no existing file is touched.
-  let first = 1;
-  if (mode === 'append') {
-    const numbered = new RegExp(`^${slug}-(\\d+)$`);
-    for (const r of existing) {
-      const m = numbered.exec(r.id);
-      if (m) first = Math.max(first, Number(m[1]) + 1);
-    }
-  }
+  const first = mode === 'append' ? firstAppendNumber(slug, existing, rosterList) : 1;
   const descriptions = draft.selection?.descriptions ?? {};
   const files = [];
   for (const [k, img] of chosen.entries()) {
@@ -590,11 +666,15 @@ export async function planCommit({ draft, draftDir, refsDir, profilesDir, roster
       if (e.notInDraft) throw refuse(400, `${img.id}: ${e.message} — it cannot be saved`, 'remove it from the set');
       throw e;
     }
+    const digest = sha256(bytes);
+    checkProvenance(img, digest);
     // A look is framed as the front view, the face; sidecars name the view so the planner can tell them apart.
-    const view = img.view ?? (mode === 'create' && k === 0 ? 'front' : null);
+    const view = img.view ?? (k === 0 && (mode === 'create' || first === 1) ? 'front' : null);
+    const line = sidecarLine({ name, view, description: descriptions[img.id] });
     files.push({
-      imageId: img.id, from: img.file, to: path.join(dirs.refsDir, base), sha256: sha256(bytes), view,
-      sidecar: sidecarLine({ name, view, description: descriptions[img.id] }),
+      imageId: img.id, from: img.file, to: path.join(dirs.refsDir, base), sha256: digest, view,
+      // A readable caption plus a stable tag: an imported character may have no studio file.
+      sidecar: mode === 'append' && view ? line + ' · view: ' + view : line,
       source: img.provenance?.source ?? (img.role === 'upload' ? 'upload' : 'generated'),
       model: img.provenance?.model ?? draft.model ?? null,
     });
@@ -625,6 +705,7 @@ export async function planCommit({ draft, draftDir, refsDir, profilesDir, roster
     ...profileClash,
     ...(mode === 'create' ? takeovers(existing, slug, rosterList) : await appendTargetGone(slug, dirs.profilesDir)),
     ...claimedTargets(files, slug, rosterList),
+    ...(mode === 'append' ? appendOrderConflicts(files, slug, existing, rosterList) : []),
   ];
   const named = () => new Set(conflicts.map((c) => c.file));
   for (const f of files) {
@@ -658,10 +739,10 @@ export async function planCommit({ draft, draftDir, refsDir, profilesDir, roster
  * days): another file with a planned reference id (bea-01.jpg beside a new bea-01.png — the planner
  * would see only one), and the 7-reference cap counting what the character owns on disk today.
  */
-async function inventoryConflicts(files, slug, refsDir, roster) {
+async function inventoryConflicts({ files, slug, refsDir, mode, recorded }, roster) {
   const existing = await scanRefs(refsDir, []);
   const targets = new Map(files.map((f) => [refId(f.to), path.basename(f.to)]));
-  const out = [];
+  const out = mode === 'append' ? appendOrderConflicts(files, slug, existing, roster, recorded) : [];
   for (const r of existing) {
     const base = targets.get(r.id);
     if (base && r.file !== base) out.push({ file: r.file, status: 409, reason: `${r.file} already exists — ${base} would give a second reference the id "${r.id}"` });
@@ -680,7 +761,7 @@ async function inventoryConflicts(files, slug, refsDir, roster) {
  */
 async function freshConflicts(plan) {
   const roster = await rosterOf(plan.profilesDir, []);
-  const out = await inventoryConflicts(plan.files, plan.slug, plan.refsDir, roster);
+  const out = await inventoryConflicts(plan, roster);
   if (plan.mode === 'create') out.push(...takeovers(await scanRefs(plan.refsDir, []), plan.slug, roster, new Set(plan.files.map((f) => path.basename(f.to)))));
   else out.push(...await appendTargetGone(plan.slug, plan.profilesDir));
   out.push(...claimedTargets(plan.files, plan.slug, roster));
@@ -716,16 +797,26 @@ async function characterFileLists(file, draftId) {
   }
 }
 
+// Shared by the commit itself and the studio's changes to a character's remembered
+// source, style or draft list. Take a draft lock first, never the other way round.
+export async function withCastSaveLock(charactersDir, fn, { command = 'the web studio' } = {}) {
+  await fs.promises.mkdir(charactersDir, { recursive: true });
+  return withLock(path.join(charactersDir, '.saves.lock'), fn, { command, what: 'the cast (another save)' });
+}
+
 /**
  * Carry out a plan from planCommit, in the A.3 order: mark `committing` with the planned list →
  * copy each image (temp name, then an exclusive link) → sidecars → the profile (exclusive create,
  * create mode only) → the character file → `committed`. Idempotent: a committed draft returns the
  * same result and writes nothing, and a `committing` one resumes its RECORDED plan.
  * @param {object} plan
- * @param {{draftDir?:string, now?:string}} [opts]
+ * @param {{draftDir?:string, now?:string, guard?:(draft:object)=>Promise<void>, register?:(draft:object)=>Promise<void>}} [opts]
+ * The service's optional guard verifies the original drawing sources under the same lock as
+ * the copies, on first application and on crash recovery. Registration runs only after
+ * the initial plan is durable and before the first copy. A committed replay writes nothing.
  * @returns {Promise<{ok:true, slug:string, files:object[], profile:string|null, mode:'create'|'append'}>}
  */
-export async function applyCommit(plan, { draftDir, now } = {}) {
+export async function applyCommit(plan, { draftDir, now, guard, register } = {}) {
   if (!plan || typeof plan !== 'object' || !Array.isArray(plan.files)) throw refuse(500, 'applyCommit needs a plan from planCommit');
   if (typeof (draftDir ?? plan.draftDir) !== 'string') throw refuse(500, 'applyCommit needs the draft folder');
   const dir = path.resolve(draftDir ?? plan.draftDir);
@@ -745,8 +836,8 @@ export async function applyCommit(plan, { draftDir, now } = {}) {
   // run under it, against the folders as they are.
   const slug = str(draft.status === 'committing' ? draft.commit?.slug : plan.slug);
   if (!SLUG_RE.test(slug) || typeof plan.charactersDir !== 'string') throw refuse(500, 'this save names no valid character', 'plan the save again');
-  await fs.promises.mkdir(plan.charactersDir, { recursive: true });
-  return withLock(path.join(plan.charactersDir, '.saves.lock'), async () => {
+  return withCastSaveLock(plan.charactersDir, async () => {
+    if (guard) await guard(draft);
     let p = plan;
     let current = draft;
     if (draft.status === 'committing') {
@@ -755,10 +846,12 @@ export async function applyCommit(plan, { draftDir, now } = {}) {
       // this save held the folders: a character whose profile went since must not gain orphan views.
       p = await recordedPlan(draft, { draftDir: dir, refsDir: plan.refsDir, profilesDir: plan.profilesDir, charactersDir: plan.charactersDir }, { now: at });
       if (p.conflicts?.length) throw conflictError(p.conflicts);
+      checkPlannedSources(draft, p.files);
     } else if (draft.status === 'open') {
       if (plan.recorded) throw refuse(409, 'the draft changed since the save was planned', 'plan the save again');
       const conflicts = p.conflicts?.length ? p.conflicts : await freshConflicts(p);
       if (conflicts.length) throw conflictError(conflicts); // nothing written, not even `committing`
+      checkPlannedSources(draft, p.files);
       // Where files cannot be placed without risking an overwrite (no hard links, placeExclusive), say
       // so now: a draft marked `committing` can only be resumed, never discarded.
       await assertLinkable(p.refsDir);
@@ -774,6 +867,7 @@ export async function applyCommit(plan, { draftDir, now } = {}) {
         startedAt: at, committedAt: null,
       };
       current = await writeDraft(dir, { ...draft, status: 'committing', commit: record, lastError: null }, { now: at });
+      if (register) await register(current);
     } else {
       throw refuse(409, `this draft is ${draft.status} — it cannot be saved`);
     }
@@ -793,20 +887,30 @@ export async function applyCommit(plan, { draftDir, now } = {}) {
 
     const done = await writeDraft(dir, { ...current, status: 'committed', commit: { ...current.commit, committedAt: at }, lastError: null }, { now: at });
     return resultOf(done.commit);
-  }, { command: `a save of ${slug}`, what: 'the cast (another save)' });
+  }, { command: `a save of ${slug}` });
 }
 
 function characterMeta(draft, plan) {
+  const promote = draft.target?.promote;
+  const face = draft.images.find((img) => img.id === draft.selection?.hero);
+  const existing = face?.role === 'existing';
+  const source = existing ? face.provenance?.origin ?? draft.target?.heroRef : path.basename(plan.files[0].to);
+  // The style picked for the next batch may have changed since the chosen look was
+  // generated. An existing character explicitly chooses a style for additional views.
+  const style = chosenStyle(face, draft.brief?.style ?? null);
   return {
     v: 1,
     slug: plan.slug,
-    name: plan.name,
-    style: draft.brief?.style ?? null,
-    imageModel: draft.model ?? null,
-    brief: { description: str(draft.brief?.description), look: str(draft.brief?.look) },
+    // Promoting a picture from history changes only the references and their provenance.
+    // Its temporary draft is retained for the same idempotent append recovery as a batch.
+    ...(!promote ? {
+      name: plan.name,
+      style, hero: source, imageModel: draft.model ?? null,
+      brief: { description: str(draft.brief?.description), look: str(draft.brief?.look) },
+    } : {}),
     refs: plan.files.map((f) => ({
-      file: path.basename(f.to), view: f.view ?? null, source: f.source ?? 'generated', draftId: draft.id,
-      imageId: f.imageId ?? null, sha256: f.sha256, model: f.model ?? draft.model ?? null,
+      file: path.basename(f.to), view: f.view ?? null, source: f.source ?? 'generated', draftId: promote?.draftId ?? draft.id,
+      imageId: promote?.imageId ?? f.imageId ?? null, sha256: f.sha256, model: f.model ?? draft.model ?? null,
     })),
     draftIds: [draft.id],
   };
@@ -817,7 +921,8 @@ function characterMeta(draft, plan) {
  * {v, slug, name, style, imageModel, brief:{description, look}, refs:[{file, view, source, draftId,
  * imageId, sha256, model}], draftIds, createdAt, updatedAt}.
  * With `merge` (the default) an existing file for the slug is kept and extended: refs are merged by
- * file name, draftIds are unioned, createdAt stays, and a blank new field never erases a known one.
+ * file name, draftIds are unioned, createdAt stays. Omitted fields retain their values.
+ * An explicit null style means “match the image”, even if an earlier order used a preset.
  * @returns {Promise<object>} what was written
  */
 export async function writeCharacterMeta(charactersDir, meta, { now, merge = true } = {}) {
@@ -852,7 +957,8 @@ export async function writeCharacterMeta(charactersDir, meta, { now, merge = tru
     v: 1,
     slug,
     name: pick(meta.name, prev?.name) || slug,
-    style: pick(meta.style, prev?.style) ?? null,
+    style: meta.style === null ? null : pick(meta.style, prev?.style) ?? null,
+    hero: pick(meta.hero, prev?.hero) ?? null,
     imageModel: pick(meta.imageModel, prev?.imageModel) ?? null,
     brief: {
       description: pick(meta.brief?.description, prev?.brief?.description) ?? '',
@@ -868,4 +974,4 @@ export async function writeCharacterMeta(charactersDir, meta, { now, merge = tru
   return next;
 }
 
-export default { SAFE_NAME, MAX_PROFILE_CHARS, capProfile, profileFor, characterSlug, assertNameFree, planCommit, applyCommit, writeCharacterMeta };
+export default { SAFE_NAME, MAX_PROFILE_CHARS, capProfile, profileFor, characterSlug, assertNameFree, planCommit, applyCommit, writeCharacterMeta, withCastSaveLock };

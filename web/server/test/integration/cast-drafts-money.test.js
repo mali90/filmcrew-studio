@@ -250,7 +250,13 @@ test('an order for views is bound to the takes the draft holds of them: another 
   const a = await orderAt(d.id, views, shown);
   assert.equal(a.statusCode, 202, a.body);
   const A = a.json().batch.id;
-  await waitAccepted(d.id, A);
+  const accepted = await waitAccepted(d.id, A);
+  // A journal snapshot can already include both receipts while the second
+  // atomic write is still finishing. Each job polls only after its own write.
+  // Wait for both polls before comparing the entire directory, including temps.
+  const receipts = a.json().batch.imageIds.map((id) => accepted.images.find((i) => i.id === id).provenance.requestId);
+  await waitFor(() => receipts.every((id) => fal.requests.some((r) => r.method === 'GET' && r.path === '/img/st/' + id)),
+    { what: 'both accepted views to start polling' });
   await staleTab('while they are being drawn');
   const whileDrawn = await quoteFor(d.id, views);
   assert.notEqual(whileDrawn, shown);

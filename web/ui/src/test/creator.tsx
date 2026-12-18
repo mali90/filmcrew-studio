@@ -29,6 +29,7 @@ export function renderCreator(path: string) {
             <Route path="/cast/new" element={<CastCreatorPage />} />
             <Route path="/cast/new/blank" element={<h1>blank character form</h1>} />
             <Route path="/cast/drafts/:id" element={<CastCreatorPage />} />
+            <Route path="/cast/:slug/generate" element={<CastCreatorPage />} />
             <Route path="/cast/:slug" element={<CharacterProbe />} />
             <Route path="/settings" element={<h1>settings</h1>} />
           </Routes>

@@ -4,7 +4,7 @@
 // at a time. A store that is missing or refuses (private mode) means "nothing remembered", and anything read
 // back is checked: it may be from another version, or edited.
 import type { CastViewRequest } from '../../../../../shared/api-types';
-import { EXTRA_VIEWS, STYLE_PRESETS } from '../../../../../shared/cast-styles';
+import { STYLE_PRESETS, VIEWS } from '../../../../../shared/cast-styles';
 import { CLIENT_TOKEN_RE, DRAFT_ID_RE, LIMITS } from '../../../lib/cast-limits';
 import type { CreatorStep } from './creator-steps';
 
@@ -59,14 +59,14 @@ export const writeCandidate = (draftId: string, imageId: string) => write(candid
 export const readVisit = (draftId: string): string | null => read(visitKey(draftId));
 export const writeVisit = (draftId: string, at: string) => write(visitKey(draftId), at);
 
-/** The extra slots the person added to a draft's set that no view has filled yet: the draft has no place for a
- *  wish. Null when nothing is kept (or it cannot be read). */
+/** Unfilled additions include defaults chosen instead of an automatic suggestion.
+ *  The front is always the chosen look and can never be added as a new slot. */
 export function readAddedSlots(draftId: string): CastViewRequest[] | null {
   let stored: unknown = null;
   try { stored = JSON.parse(read(slotsKey(draftId)) ?? 'null'); } catch { /* damaged: nothing remembered */ }
   if (!Array.isArray(stored)) return null;
   return stored.flatMap((a: { view?: unknown; text?: unknown } | null): CastViewRequest[] => {
-    const view = EXTRA_VIEWS.find((v) => v === a?.view);
+    const view = VIEWS.find((v) => v.id !== 'front' && v.id === a?.view)?.id;
     if (!view || view !== 'custom') return view ? [{ view }] : [];
     const text = typeof a!.text === 'string' ? a!.text.trim() : '';
     return text && text.length <= LIMITS.viewText ? [{ view, text }] : []; // without its words it cannot be ordered

@@ -5,6 +5,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import config, { ROOT, resolvePath } from '../../config.js';
 import { slug } from './util.js';
+import { mayBeUnpublished, unpublishedReferencesSync } from './cast-binding.js';
 import { refBelongsTo } from './cast-refs.js';
 
 const IMAGE_EXTS = new Set(['.png', '.jpg', '.jpeg', '.webp']);
@@ -44,7 +45,14 @@ export function buildInventory() {
       out.push({ id, type, file: path.relative(ROOT, abs), abs, description: descriptionFor(abs) });
     }
   }
-  return out;
+  // A stopped Cast save can publish the copies before its profile. Without
+  // this guard a shorter name could send the new face as its first image.
+  const refs = out.filter((e) => e.type === 'reference');
+  if (!refs.length) return out;
+  const roster = new Set(knownCastSlugs());
+  if (!mayBeUnpublished(refs, roster)) return out;
+  const pending = unpublishedReferencesSync(resolvePath(config.cast.studioDir), roster);
+  return out.filter((e) => e.type !== 'reference' || !pending.has(e.id));
 }
 
 /** Every character slug this install knows about (profiles/<slug>.md, the same files the cast page

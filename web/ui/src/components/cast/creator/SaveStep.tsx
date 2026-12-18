@@ -1,15 +1,16 @@
 // Step 5 — what will be in the cast (ux-spec §3.5): the name, the files a save writes, in the order they are
 // sent to a video model, and what still stands in the way. The save itself (useCharacterSave) is the button
 // in the rail; it writes local files and buys nothing.
-import { useId, type ReactNode } from 'react';
+import { useId, useState, type ReactNode } from 'react';
 import { Link } from 'react-router-dom';
 import type { CastDraft } from '../../../../../shared/api-types';
-import { VIEWS } from '../../../../../shared/cast-styles';
+import { chosenStyle, VIEWS } from '../../../../../shared/cast-styles';
 import { PROFILE_SAVE_MAX } from '../../../lib/cast-limits';
 import { profileNameNote } from '../../../lib/character-name';
 import { savedImages } from '../../../lib/character-slug';
 import { castSpendLabel } from '../../../lib/format';
 import { Button } from '../../ui/Button';
+import { CastImageViewer } from '../CastImageViewer';
 import { excerptOf } from '../CharacterCard';
 import { AutosaveTrouble } from './AutosaveTrouble';
 import { TEXT_LINK } from './common';
@@ -30,6 +31,8 @@ export function SaveStep({ draft, brief, onBrief, go, locks, autosave, first, na
     );
   }
   const text = profile?.text;
+  const hero = draft?.images.find((i) => i.id === draft.selection.hero);
+  const style = chosenStyle(hero, brief.style);
   const blockers = saveBlockers(draft, brief, { autosave, text });
   const halfSaved = draft?.status === 'committing'; // its files carry this name already
   const issue = nameIssue(brief.name);
@@ -47,7 +50,7 @@ export function SaveStep({ draft, brief, onBrief, go, locks, autosave, first, na
 
       <dl className="divide-y divide-line border-y border-line">
         <Row label="Style">
-          {styleName(brief.style) ?? '—'} <span className="text-caption text-ink-muted">remembered for new views</span>
+          {styleName(style) ?? (hero ? 'Match my image' : '—')} <span className="text-caption text-ink-muted">remembered for new views</span>
         </Row>
         <Row label="Images">{draft?.selection.hero ? <Images draft={draft} name={issue ? '' : brief.name} /> : '—'}</Row>
         <Row label="Profile">
@@ -84,21 +87,37 @@ function Row({ label, children }: { label: string; children: ReactNode }) {
 
 /** Each image of the set with the file it becomes and what it shows; before there is a name, with that alone. */
 function Images({ draft, name }: { draft: CastDraft; name: string }) {
+  const [viewer, setViewer] = useState<{ images: { label: string; url: string }[]; index: number }>();
+  const files = savedImages(draft, name);
+  const show = (imageId: string) => {
+    const group = files.filter(({ image }) => image.url);
+    setViewer({
+      images: group.map(({ image, file, view }) => ({ label: name.trim() ? file : view ?? 'Extra', url: image.url! })),
+      index: group.findIndex(({ image }) => image.id === imageId),
+    });
+  };
   return (
-    <ul aria-label="Files a save writes" className="flex flex-wrap gap-3">
-      {savedImages(draft, name).map(({ image, view, file }) => {
-        const shows = VIEWS.find((v) => v.id === view)?.label ?? 'Extra';
-        return (
-          <li key={image.id} className="min-w-28 max-w-full">
-            {image.url && <img src={image.url} alt={`${shows} view`} className="h-[72px] w-[72px] rounded-r1 border border-line bg-stage object-contain" />}
-            <div className="mt-1 text-caption text-ink-muted">
-              {name.trim() && <p className="break-words font-mono text-ink-secondary">{file}</p>}
-              <p>{shows.toLowerCase()}</p>
-            </div>
-          </li>
-        );
-      })}
-    </ul>
+    <>
+      <ul aria-label="Files a save writes" className="flex flex-wrap gap-3">
+        {files.map(({ image, view, file }) => {
+          const shows = VIEWS.find((v) => v.id === view)?.label ?? 'Extra';
+          return (
+            <li key={image.id} className="min-w-28 max-w-full">
+              {image.url && (
+                <button type="button" className="block cursor-zoom-in rounded-r1" aria-label={`View ${name.trim() ? file : shows}`} onClick={() => show(image.id)}>
+                  <img src={image.url} alt={`${shows} view`} className="h-[72px] w-[72px] rounded-r1 border border-line bg-stage object-contain" />
+                </button>
+              )}
+              <div className="mt-1 text-caption text-ink-muted">
+                {name.trim() && <p className="break-words font-mono text-ink-secondary">{file}</p>}
+                <p>{shows.toLowerCase()}</p>
+              </div>
+            </li>
+          );
+        })}
+      </ul>
+      {viewer && <CastImageViewer {...viewer} onClose={() => setViewer(undefined)} />}
+    </>
   );
 }
 

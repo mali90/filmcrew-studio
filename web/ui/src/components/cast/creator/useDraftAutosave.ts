@@ -81,9 +81,9 @@ const without = <T extends Partial<Record<Field, unknown>>>(source: T, fields: F
 
 /** Fields the server would certainly refuse as they stand are kept here until they are right: a half-typed
  *  name must not turn away the description that goes with it. */
-const isSendable = (field: Field, value: string | null | undefined, nameIssue: NameIssue) => {
+const isSendable = (field: Field, value: string | null | undefined, nameIssue: NameIssue, kind: CastDraft['kind']) => {
   if (field === 'name') return !nameIssue(value ?? '');
-  return field === 'description' ? !!asStored(value) : true;
+  return field !== 'description' || kind !== 'scratch' || !!asStored(value);
 };
 
 const patchOf = (fields: Field[], typed: Partial<CreatorBrief>): PatchCastDraftBody => {
@@ -120,7 +120,7 @@ export function useDraftAutosave(draft: CastDraft, nameIssue: NameIssue = namePr
       const typed = w.typed[f];
       if (typed !== undefined && (behind.includes(f) || isStored(f))) (shown as Record<Field, string | null>)[f] = typed;
     }
-    return { latest, shown, behind, sendable: behind.filter((f) => isSendable(f, w.typed[f], issue)) };
+    return { latest, shown, behind, sendable: behind.filter((f) => isSendable(f, w.typed[f], issue, latest.kind)) };
   };
   const update = (change: Partial<Work>) => {
     now.current.work = { ...now.current.work, ...change };

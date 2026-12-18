@@ -82,7 +82,7 @@ export const MAX_QUEUE_BODY_BYTES = 96 * 1024 * 1024;
  * length when there is one, and counted chunk by chunk either way — so nothing larger is ever held
  * in memory: several cast requests run at once, beside other paid jobs.
  */
-export async function readBodyCapped(res, maxBytes) {
+export async function readBodyCapped(res, maxBytes, signal) {
   const tooLarge = () => Object.assign(new Error(`the answer is larger than ${maxBytes} bytes`), { tooLarge: true });
   const declared = Number(res.headers.get('content-length'));
   if (Number.isFinite(declared) && declared > maxBytes) {
@@ -91,17 +91,28 @@ export async function readBodyCapped(res, maxBytes) {
   }
   if (!res.body) return Buffer.alloc(0);
   const reader = res.body.getReader();
+  // After the headers arrive Node 20 can lose fetch's abort listener to GC.
+  // Cancel the active reader too. A cancelled read can resolve as done, so
+  // check the signal before treating the bytes as a complete response.
+  const cancel = () => { void reader.cancel().catch(() => {}); };
+  if (signal?.aborted) cancel();
+  else signal?.addEventListener('abort', cancel, { once: true });
   const chunks = [];
   let total = 0;
-  for (;;) {
-    const { done, value } = await reader.read();
-    if (done) break;
-    total += value.byteLength;
-    if (total > maxBytes) {
-      await reader.cancel().catch(() => {});
-      throw tooLarge();
+  try {
+    for (;;) {
+      const { done, value } = await reader.read();
+      signal?.throwIfAborted();
+      if (done) break;
+      total += value.byteLength;
+      if (total > maxBytes) {
+        cancel();
+        throw tooLarge();
+      }
+      chunks.push(value);
     }
-    chunks.push(value);
+  } finally {
+    signal?.removeEventListener('abort', cancel);
   }
   return Buffer.concat(chunks);
 }
@@ -135,7 +146,7 @@ export async function fetchTextRetry(url, opts = {}, { retries = 4, baseDelay = 
       // redirect:'error' — these calls carry the provider key, and fetch keeps a custom header such as
       // Segmind's x-api-key across a redirect to ANOTHER host. A queue API answers in place.
       const res = await fetch(url, { ...opts, redirect: 'error', signal: ctrl.signal });
-      got = { status: res.status, ok: res.ok, text: (await readBodyCapped(res, maxBytes)).toString('utf8'), retryAfter: Number(res.headers.get('retry-after')) || 0 };
+      got = { status: res.status, ok: res.ok, text: (await readBodyCapped(res, maxBytes, ctrl.signal)).toString('utf8'), retryAfter: Number(res.headers.get('retry-after')) || 0 };
     } catch (err) {
       if (err?.tooLarge) throw err; // asking again gets the same body
       lastErr = signal?.aborted ? pollAborted(shortUrl(url)) : err;

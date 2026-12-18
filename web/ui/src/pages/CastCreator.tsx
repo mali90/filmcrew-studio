@@ -4,15 +4,16 @@
 // middle. The frame itself never buys anything, and deletes nothing without asking first. What outlives
 // a step is held here: the words not saved yet, and the purchase that creates the draft.
 import { useCallback, useEffect, useRef, useState, type ComponentType, type ReactNode } from 'react';
-import { Link, useNavigate, useParams } from 'react-router-dom';
-import { useQuery, useQueryClient } from '@tanstack/react-query';
+import { Link, Navigate, useNavigate, useParams } from 'react-router-dom';
+import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import { ArrowLeft, UserX } from 'lucide-react';
 import type { CastDraft } from '../../../shared/api-types';
+import { chosenStyle } from '../../../shared/cast-styles';
 import { api, ApiClientError } from '../api/client';
 import { draftQuery } from '../api/draft-query';
 import { useDraftEvents } from '../api/useDraftEvents';
 import { CharacterRail, ForwardButton, RailFooter, UNNAMED, type ForwardAction } from '../components/cast/creator/CharacterRail';
-import { TEXT_LINK } from '../components/cast/creator/common';
+import { TEXT_LINK, wordsOf } from '../components/cast/creator/common';
 import { CreatorStepper } from '../components/cast/creator/CreatorStepper';
 import { clearBrief, forgetDraft, readBrief, readLastDraft, readStep, readVisit, writeBrief, writeLastDraft, writeStep, writeVisit, type CreatorBrief } from '../components/cast/creator/creator-storage';
 import { isPendingBatch, isProfilePending, isUnfinished, resumeStep, stepLocks, stepperSteps, stuckReport, type CreatorStep } from '../components/cast/creator/creator-steps';
@@ -39,7 +40,9 @@ import { ViewsStep } from '../components/cast/creator/ViewsStep';
 import { Button } from '../components/ui/Button';
 import { EmptyState } from '../components/ui/EmptyState';
 import { Spinner } from '../components/ui/Spinner';
-import { draftModelNames } from '../lib/cast-tiles';
+import { addedCount, setForLook } from '../lib/cast-slots';
+import { useToast } from '../components/ui/Toast';
+import { draftModelNames, plural } from '../lib/cast-tiles';
 
 const HEADINGS: Record<CreatorStep, string> = {
   describe: 'Describe them', look: 'Pick a look', views: 'Reference views', profile: 'Profile', save: 'Save to your cast',
@@ -62,7 +65,57 @@ const NEXT: Partial<Record<CreatorStep, { label: string; step: CreatorStep }>> =
 const retryUnanswered = (failures: number, e: Error) => !isRefusal(e) && failures < 1;
 
 export default function CastCreatorPage() {
-  const { id } = useParams();
+  const { id, slug } = useParams();
+  return slug ? <CharacterCreator key={slug} slug={slug} /> : <UnboundCreator id={id} />;
+}
+
+// Starting a session is a local write. The service returns the character's
+// current session on repeat visits, including two tabs opening it at once.
+// Never run this POST from a refetch or reconnect.
+function CharacterCreator({ slug }: { slug: string }) {
+  const qc = useQueryClient();
+  const replacing = useRef(false);
+  const open = useMutation({
+    retry: false,
+    networkMode: 'always',
+    onSettled: () => { replacing.current = false; },
+    mutationFn: async (previous?: CastDraft) => {
+      const { draft } = await api.createCastDraft({
+        kind: 'extend', target: slug,
+        ...(previous && { replace: previous.id, expectUpdatedAt: previous.updatedAt }),
+      });
+      if (draft.kind !== 'extend' || draft.target?.slug !== slug) throw new Error('The studio did not return this character’s draft.');
+      qc.setQueryData<{ draft: CastDraft }>(['cast-draft', draft.id], (held) =>
+        held && held.draft.updatedAt > draft.updatedAt ? held : { draft });
+      return draft.id;
+    },
+  });
+  const started = useRef(false);
+  const begin = open.mutate;
+  useEffect(() => {
+    if (!started.current) { started.current = true; begin(undefined); }
+  }, [begin]);
+  const { outcome: _outcome, ...first } = useFirstBatch(open.data);
+  const startFresh = (previous: CastDraft) => {
+    if (replacing.current || open.data !== previous.id || !previous.target?.restartReason) return;
+    replacing.current = true;
+    begin(previous);
+  };
+  if (open.data) return <DraftCreator key={open.data} id={open.data} slug={slug} first={first} landing={null} startFresh={startFresh} />;
+  if (open.error) return (
+    <EmptyState icon={<UserX size={18} />} title="Couldn’t open this character’s views" action={
+      <div className="flex items-center gap-4">
+        <Button onClick={() => begin(undefined)}>Try again</Button>
+        <Link to={`/cast/${slug}`} className={TEXT_LINK}>Back to character</Link>
+      </div>
+    }>
+      {wordsOf(open.error)}
+    </EmptyState>
+  );
+  return <p role="status" className="flex items-center gap-2 text-caption text-ink-muted"><Spinner size={12} /> Opening character…</p>;
+}
+
+function UnboundCreator({ id }: { id?: string }) {
   const { outcome, ...first } = useFirstBatch(id);
   // React Router keeps one instance across these addresses; a step or a dialog must not outlive its draft.
   return id
@@ -104,21 +157,26 @@ function NewCreator({ first }: { first: FirstBatch }) {
 function LastDraftLink() {
   const [id] = useState(readLastDraft);
   const q = useQuery({ ...draftQuery(id ?? ''), enabled: !!id, retry: retryUnanswered });
-  if (!id || !q.isSuccess || !isUnfinished(q.data.draft)) return null;
+  if (!id || !q.isSuccess || q.data.draft.target || !isUnfinished(q.data.draft)) return null;
   return <Link to={`/cast/drafts/${id}`} className={TEXT_LINK}>Pick up your last draft</Link>;
 }
 
 /** `landing` is what the click that created the draft came to, when it has just been created. */
-interface Opened { first: FirstBatch; landing: { notice: CastOrderNotice | null; profile?: ProfileProblem | null } | null }
+interface Opened { first: FirstBatch; startFresh?: (draft: CastDraft) => void; landing: { notice: CastOrderNotice | null; profile?: ProfileProblem | null } | null }
 
-function DraftCreator({ id, ...rest }: { id: string } & Opened) {
+function DraftCreator({ id, slug, ...rest }: { id: string; slug?: string } & Opened) {
   const q = useQuery({ ...draftQuery(id), retry: retryUnanswered });
   useDraftEvents(id);
   const gone = q.error instanceof ApiClientError && (q.error.status === 404 || q.error.status === 400);
 
   // A draft deleted in another tab is gone here too, whatever this page still has cached. Any other
   // failed re-read keeps the page: the next event reads it again.
-  if (q.data && !gone) return <OpenDraft draft={q.data.draft} {...rest} />;
+  if (q.data && !gone) {
+    const { draft } = q.data;
+    if (draft.target && !slug) return <Navigate to={`/cast/${draft.target.slug}/generate`} replace />;
+    if (slug && (draft.target?.slug !== slug || draft.status === 'committed')) return <Navigate to={`/cast/${slug}`} replace />;
+    return <OpenDraft draft={draft} {...rest} />;
+  }
   if (q.isPending) {
     return (
       <p className="flex items-center gap-2 text-caption text-ink-muted" aria-live="polite">
@@ -142,20 +200,21 @@ function DraftCreator({ id, ...rest }: { id: string } & Opened) {
   );
 }
 
-function OpenDraft({ draft, first, landing }: { draft: CastDraft } & Opened) {
+function OpenDraft({ draft, first, landing, startFresh }: { draft: CastDraft } & Opened) {
   const navigate = useNavigate();
   const qc = useQueryClient();
   const [step, setStep] = useState(() => resumeStep(draft, readStep(draft.id)));
-  const checkName = useNameCheck(settlesName(step));
-  const nameIssue: NameIssue = (name) => (draft.status === 'open' ? checkName(name) : null); // once it is being saved, that name in the cast is its own
+  const checkName = useNameCheck(!draft.target && settlesName(step));
+  const nameIssue: NameIssue = (name) => (!draft.target && draft.status === 'open' ? checkName(name) : null); // once it is being saved, that name in the cast is its own
   const autosave = useDraftAutosave(draft, nameIssue);
-  const text = useProfileText(draft, settlesName(step));
+  const text = useProfileText(draft, !draft.target && settlesName(step));
   const profileDraft = useProfileDraft(draft, text, landing?.profile ?? null);
   const [notice, setNotice] = useState(landing?.notice ?? null);
   const go = (next: CreatorStep) => {
+    if (draft.target && next !== 'views' && (next !== 'look' || draft.target.existingRefs.length)) return;
     // asked of the newest draft: a look chosen this very moment opens Views before this page has it
-    const { selection } = qc.getQueryData<{ draft: CastDraft }>(['cast-draft', draft.id])?.draft ?? draft;
-    if (stepLocks({ description: autosave.brief.description, hero: selection.hero })[next]) return;
+    const { selection, kind } = qc.getQueryData<{ draft: CastDraft }>(['cast-draft', draft.id])?.draft ?? draft;
+    if (stepLocks({ kind, description: autosave.brief.description, hero: selection.hero })[next]) return;
     autosave.flush(); // the next step works on the draft, so it must not wait for the typing to rest
     text.flush();
     setNotice(null);
@@ -168,11 +227,42 @@ function OpenDraft({ draft, first, landing }: { draft: CastDraft } & Opened) {
   const write = useSelectionWriter(draft.id);
   const look = useLookChoice(draft, { open: step === 'look', onChosen: () => go('views'), write });
   const set = useViewSet(draft, write);
-  const save = useCharacterSave(draft, { open: step === 'save', autosave, text });
-
+  const save = useCharacterSave(draft, { open: draft.target ? step === 'views' : step === 'save', autosave, text });
+  const { toast } = useToast();
+  const [sourceSaving, setSourceSaving] = useState(false);
+  // The selection writer serializes the PUTs. A later keypress follows only
+  // our own preceding move, never an unrelated change from another tab.
+  const lastSource = useRef<{ hero: string; failed: boolean }>();
+  const chooseSource = async (hero: string) => {
+    const previous = lastSource.current;
+    const from = previous?.hero ?? draft.selection.hero;
+    if (draft.status !== 'open' || hero === from) return;
+    const move = { hero, failed: false };
+    lastSource.current = move;
+    setSourceSaving(true);
+    try {
+      await write((current) => {
+        if (previous?.failed) { move.failed = true; return null; }
+        if (current.selection.hero === hero) return null;
+        if (current.selection.hero !== from) throw new Error('Another tab changed the drawing source. Check the references and choose again.');
+        return { hero, views: setForLook(current, hero) };
+      });
+    } catch (e) {
+      move.failed = true;
+      toast({ kind: 'error', text: wordsOf(e) });
+    } finally {
+      if (lastSource.current === move) {
+        lastSource.current = undefined;
+        setSourceSaving(false);
+      }
+    }
+  };
   const unfinished = isUnfinished(draft);
   const [away] = useState(() => { const since = readVisit(draft.id); return since ? { since, until: new Date().toISOString() } : null; });
-  useEffect(() => { if (unfinished) writeLastDraft(draft.id); else forgetDraft(draft.id); }, [draft.id, unfinished]);
+  useEffect(() => {
+    if (!unfinished) forgetDraft(draft.id);
+    else if (!draft.target) writeLastDraft(draft.id);
+  }, [draft.id, draft.target, unfinished]);
   // Whatever the draft shows while it is open here has been seen; what ends after this page goes has not.
   useEffect(() => { if (unfinished) writeVisit(draft.id, new Date().toISOString()); }, [draft, unfinished]);
 
@@ -184,6 +274,21 @@ function OpenDraft({ draft, first, landing }: { draft: CastDraft } & Opened) {
       <CreatorFrame
         draft={draft}
         brief={autosave.brief}
+        beside={startFresh && draft.status === 'open' && draft.target?.restartReason && (
+          <div className="flex w-full flex-wrap items-center gap-3 rounded-r2 bg-surface-2 p-3">
+            <p className="min-w-0 flex-1 basis-60 text-dense text-ink-secondary">
+              {draft.target.restartReason === 'one-left'
+                ? 'One image left in this session. A cropped or transparent upload needs room for the original and a prepared copy.'
+                : draft.target.restartReason === 'orders'
+                  ? 'This session has reached the order limit.'
+                  : 'This session is full. You can still add selected views.'}
+              {' '}If you start again, your earlier pictures stay in Studio history.
+            </p>
+            <Button size="sm" variant="secondary"
+              disabled={!!pending || !autosave.saved || save.saving || sourceSaving || first.ordering}
+              onClick={() => startFresh(draft)}>Start a new session</Button>
+          </div>
+        )}
         onBrief={autosave.edit}
         step={step}
         go={go}
@@ -191,14 +296,20 @@ function OpenDraft({ draft, first, landing }: { draft: CastDraft } & Opened) {
         nameIssue={nameIssue}
         first={first}
         landing={notice}
+        afterUpload={(imageId, next, message) => {
+          look.pick(imageId);
+          go(next);
+          setNotice(message);
+        }}
         look={look}
         set={set}
+        source={draft.target ? { choose: (id) => void chooseSource(id), saving: sourceSaving } : undefined}
         profile={{ text, draft: profileDraft }}
         save={save}
         away={away}
         keptAs={text.status ?? autosave.status}
         // a draft that was (or is being) saved goes with its character: the server refuses to delete it
-        onDiscard={draft.status === 'open' ? () => setDiscarding(true) : undefined}
+        onDiscard={!draft.target && draft.status === 'open' ? () => setDiscarding(true) : undefined}
       />
       <LiveAnnouncer draft={draft} />
       <DiscardDraftDialog
@@ -221,6 +332,7 @@ function CreatorFrame({ step, go: goTo, keptAs, onDiscard, beside, ...stepProps 
   beside?: ReactNode;
 }) {
   const { draft, brief, look, save, nameIssue, autosave, profile } = stepProps;
+  const [previewStyle, setPreviewStyle] = useState<string>();
   const navigate = useNavigate();
   const models = useQuery({ queryKey: ['cast-image-models'], queryFn: api.castImageModels });
   // Every step starts at its heading — the first one shown, too: a reader hears where they are, and a
@@ -234,37 +346,62 @@ function CreatorFrame({ step, go: goTo, keptAs, onDiscard, beside, ...stepProps 
   }, [step]);
   const go: StepProps['go'] = (next, focus) => { toDescription.current = focus === 'description'; goTo(next); };
 
-  const locks = stepLocks({ description: brief.description, hero: draft?.selection.hero ?? null });
+  const locks = stepLocks({ kind: draft?.kind, description: brief.description, hero: draft?.selection.hero ?? null });
+  const bound = draft?.target;
+  const sources = !!bound?.existingRefs.length;
   const next = NEXT[step];
   const saveForward = (): ForwardAction | null => {
     if (draft?.status === 'committed') return null;
-    const missing = !!nameIssue(brief.name) || saveBlockers(draft, brief, { autosave, text: profile?.text }).length > 0;
+    const blockers = saveBlockers(draft, brief, { autosave, text: bound ? undefined : profile?.text });
+    if (bound && draft) return {
+      label: `Add ${plural(addedCount(draft), 'view')} to ${bound.name}`,
+      onClick: () => save?.save(), blocked: blockers[0] ?? null,
+      loading: !blockers.length && (save?.saving || save?.settling || stepProps.source?.saving),
+    };
+    const missing = !!nameIssue(brief.name) || blockers.length > 0;
     return { label: 'Save character', onClick: () => save?.save(), blocked: missing ? 'Not ready to save — this step says what is missing.' : null, loading: !missing && (save?.saving || save?.settling) };
   };
-  const forward: ForwardAction | null = step === 'save' ? saveForward() : step === 'look'
+  const forward: ForwardAction | null = step === 'save' || (bound && step === 'views') ? saveForward() : step === 'look'
     ? { label: 'Use this look', onClick: () => look?.use(), blocked: look?.image ? null : 'Pick a look first.', loading: look?.using }
     : next ? { label: next.label, onClick: () => go(next.step), blocked: locks[next.step] } : null;
   // Once a look is chosen, the other steps are about that one; the one being weighed is the Look step's.
   const selected = step === 'look' || !draft?.selection.hero ? look?.image : null;
+  // Save previews the style of the chosen image. Its freshness guard
+  // still sends the actual draft setting used for subsequent orders.
+  const summary = step === 'save' && draft
+    ? { ...brief, style: chosenStyle(draft.images.find((i) => i.id === draft.selection.hero), brief.style) }
+    : brief;
   const modelId = brief.model ?? models.data?.default;
   const { model, provider } = modelId ? draftModelNames(modelId, draft, models.data?.custom) : { model: null, provider: null };
   const stuck = draft && stuckReport(draft, step);
   const Body = STEP_BODY[step];
   return (
     <div className="cast-creator">
-      <Button variant="ghost" icon={<ArrowLeft size={14} aria-hidden />} onClick={() => navigate('/cast')}>Cast</Button>
+      <Button variant="ghost" icon={<ArrowLeft size={14} aria-hidden />} onClick={() => navigate(bound ? `/cast/${bound.slug}` : '/cast')}>{bound ? 'Back to character' : 'Cast'}</Button>
       <div className="mb-4 mt-2 flex flex-wrap items-baseline justify-between gap-x-4 gap-y-1">
-        <h1 className="min-w-0 truncate text-display text-ink">{brief.name.trim() || UNNAMED}</h1>
+        <h1 className="min-w-0 truncate text-display text-ink">{bound ? `${sources ? 'More views of' : 'A look for'} ${bound.name}` : brief.name.trim() || UNNAMED}</h1>
         {beside}
       </div>
-      <CreatorStepper steps={stepperSteps({ draft, brief, current: step })} current={step} onSelect={go} />
+      {!sources && <CreatorStepper steps={stepperSteps({ draft, brief, current: step, previewStyle })} current={step} onSelect={go} />}
       <div className="flex flex-col gap-6 pt-6 lg:flex-row">
-        <RailSummary draft={draft} brief={brief} selected={selected} />
+        <RailSummary draft={draft} brief={summary} selected={selected} previewStyle={previewStyle} />
         <div className="min-w-0 flex-1 space-y-6">
           {/* the margin keeps the heading clear of the two sticky bars when focus scrolls it into view */}
           <h2 ref={heading} tabIndex={-1} className="scroll-mt-32 text-title text-ink outline-none">{HEADINGS[step]}</h2>
+          {bound?.unavailableModel && draft && (
+            <p role="status" className="max-w-[640px] break-words text-caption text-status-warn">
+              {bound.unavailableModel} is no longer available. This session uses {draft.model}. Check the model before generating.
+            </p>
+          )}
           {stuck && <p role="alert" className="max-w-[640px] text-caption text-status-warn">{stuck}</p>}
-          <Body {...stepProps} go={go} locks={locks} descriptionRef={description} />
+          <Body {...stepProps} onPreviewStyle={setPreviewStyle} go={go} locks={locks} descriptionRef={description} />
+          {bound && step === 'views' && (
+            <div className="max-w-[640px] space-y-2 text-caption text-ink-muted">
+              <p>Adding references is free. The existing images, profile and voice stay as they are.</p>
+              {draft?.status === 'committing' && <p className="text-status-warn">An earlier save stopped halfway. Add the views again to finish it.</p>}
+              {save?.problem && <p role="alert" className="text-status-failed">{save.problem}</p>}
+            </div>
+          )}
           {/* what ends the rail, where there is no rail */}
           <div className="space-y-4 lg:hidden">
             {forward && <ForwardButton forward={forward} />}
@@ -273,7 +410,8 @@ function CreatorFrame({ step, go: goTo, keptAs, onDiscard, beside, ...stepProps 
         </div>
         <CharacterRail
           draft={draft}
-          brief={brief}
+          brief={summary}
+          previewStyle={previewStyle}
           selected={selected}
           modelName={model && provider ? `${model} on ${provider}` : model} // "GPT Image 2.6 Sunburst on fal.ai"
           forward={forward}

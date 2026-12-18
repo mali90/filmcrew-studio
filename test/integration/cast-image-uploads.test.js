@@ -62,3 +62,50 @@ test('two drafts with the same input basename (and an OLDER, same-size second fi
     || !Object.keys(JSON.parse(fs.readFileSync(path.join(TMP, 'cache', 'cloud-refs.json'), 'utf8'))).some((k) => k.includes('i001')),
   'draft images are never written into the shared upload cache');
 });
+
+test('standalone paid batches skip image ids left by a stopped upload, even across formats', P, async () => {
+  const { runCli, jsonTail } = await import('../helpers/cli.js');
+  const { createDraft, readDraft } = await import('../../src/lib/cast-draft.js');
+  const { draftDir } = await createDraft(STUDIO, {
+    kind: 'scratch', name: 'Orchid', description: 'A painter in a green coat.', model: 'gpt-image-2.6-sunburst@fal',
+  });
+  const original = png.solidPng(520, 540);
+  const left = path.join(draftDir, 'images/i001.png');
+  const more = path.join(draftDir, 'images/i003.webp');
+  fs.writeFileSync(left, original);
+  fs.writeFileSync(more, 'another picture');
+  const { code, stdout, stderr } = await runCli('src/cli/cast-images.js', ['--draft', draftDir, '--looks', '--count', '2'], {
+    env: {
+      FAL_BASE_URL: fal.baseUrl, FAL_KEY: 'fal-test', FAL_UPLOAD_MODE: 'data-uri', CAST_STUDIO_DIR: STUDIO,
+      ELEMENTS_REFERENCES_DIR: path.join(TMP, 'refs'), PROFILES_DIR: path.join(TMP, 'profiles'),
+    },
+  });
+  assert.equal(code, 0, stderr);
+  const result = jsonTail(stdout);
+  assert.deepEqual(result.images.map((i) => i.imageId), ['i002', 'i004']);
+  assert.equal(result.submits, 2);
+  assert.equal((await readDraft(draftDir)).seq.image, 4);
+  assert.deepEqual(fs.readFileSync(left), original);
+  assert.equal(fs.readFileSync(more, 'utf8'), 'another picture');
+});
+
+test('a queued job is refused before any POST when an output id is now occupied', P, async () => {
+  const { draftDir, request } = await makeBatch(STUDIO, { model: 'gpt-image-2.6-sunburst@fal', body: { kind: 'looks', count: 2 } });
+  const before = fal.requests.length;
+  const original = path.join(draftDir, 'images/i002.webp');
+  fs.writeFileSync(original, 'interrupted');
+  await assert.rejects(runBatch(draftDir, request.batchId), (e) => e.statusCode === 409 && /i002/.test(e.message));
+  assert.equal(fal.requests.length, before);
+  assert.equal(fs.readFileSync(original, 'utf8'), 'interrupted');
+});
+
+test('a file arriving during a paid request stays intact and the accepted result is retrievable', P, async () => {
+  const { draftDir, request } = await makeBatch(STUDIO, { model: 'gpt-image-2.6-sunburst@fal', body: { kind: 'looks', count: 1 } });
+  const original = path.join(draftDir, 'images/i001.png');
+  const bytes = png.solidPng(512, 512, [33, 99, 75]);
+  const result = await runBatch(draftDir, request.batchId, { beforeSubmit() { fs.writeFileSync(original, bytes, { flag: 'wx' }); } });
+  assert.equal(result.images[0].status, 'abandoned');
+  assert.ok(result.images[0].requestId);
+  assert.equal(result.submits, 1);
+  assert.deepEqual(fs.readFileSync(original), bytes);
+});

@@ -59,18 +59,9 @@ export function ModelsUnread({ query }: { query: UseQueryResult<CastImageModelsR
   );
 }
 
-export function GenerateLooks({ label, onPlaced, className, footer, ...props }: StepProps & {
-  /** The button's words for a batch of this many. */
-  label: (count: LooksCount) => string;
-  /** The order is in (on a draft; the first one opens its draft by itself). */
-  onPlaced?: () => void;
-  className?: string;
-  /** Other ways on. Left out where there is no key: that message has its own. */
-  footer?: ReactNode;
-}) {
-  const { draft, brief, onBrief, first, autosave, nameIssue } = props;
+export function useImageChoice(draft: CastDraft | null, brief: CreatorBrief) {
   const modelsQ = useQuery({ queryKey: ['cast-image-models'], queryFn: api.castImageModels, refetchOnMount: !draft });
-  const [count, setCount] = useState(readLooksCount);
+
   const models = modelsQ.data;
   const inUse = models && modelInUse(models, brief, draft);
   // A cached catalog (or an earlier read still in flight) may predate a key
@@ -87,6 +78,54 @@ export function GenerateLooks({ label, onPlaced, className, footer, ...props }: 
   }, [check, refetch]);
   const canReplace = (!draft || checked === brief.model) && modelsQ.isSuccess && modelsQ.fetchStatus === 'idle';
 
+  return { modelsQ, models, inUse, canReplace };
+}
+
+type ModelPickerProps = Pick<StepProps, 'brief' | 'onBrief'> & { disabled?: boolean };
+
+/** A drawing with a fixed number of images can still use another model or provider. */
+export function DraftModelOptions({ draft, ...props }: Pick<StepProps, 'draft'> & ModelPickerProps) {
+  const choice = useImageChoice(draft, props.brief);
+  return <ImageModelPicker {...props} choice={choice} />;
+}
+
+export function ImageModelPicker({ choice, brief, onBrief, disabled }: ModelPickerProps & { choice: ReturnType<typeof useImageChoice> }) {
+  const { modelsQ, models, inUse, canReplace } = choice;
+  return (
+    <>
+      <ModelsUnread query={modelsQ} />
+      {models && inUse && (
+        models.keys.fal || models.keys.segmind ? (
+          <fieldset className="min-w-0" disabled={disabled}>
+            <CreatorOptions
+              models={models} options={inUse.options} model={inUse.model} canReplace={!disabled && canReplace}
+              onModel={(id) => onBrief({ ...brief, model: id })}
+            />
+          </fieldset>
+        ) : (
+          <p className="text-caption text-ink-secondary">
+            Generating needs a fal.ai or Segmind key. You can use your own images without one.{' '}
+            <Link to="/settings" className={TEXT_LINK}>Open Settings</Link>
+          </p>
+        )
+      )}
+    </>
+  );
+}
+
+export function GenerateLooks({ label, onPlaced, className, footer, ...props }: StepProps & {
+  /** The button's words for a batch of this many. */
+  label: (count: LooksCount) => string;
+  /** The order is in (on a draft; the first one opens its draft by itself). */
+  onPlaced?: () => void;
+  className?: string;
+  /** Other ways on. Left out where there is no key: that message has its own. */
+  footer?: ReactNode;
+}) {
+  const { draft, brief, onBrief, first, autosave, nameIssue } = props;
+  const choice = useImageChoice(draft, brief);
+  const { modelsQ, models, inUse, canReplace } = choice;
+  const [count, setCount] = useState(readLooksCount);
   let bar: ReactNode;
   if (draft && draft.status !== 'open') {
     bar = <p className="text-caption text-ink-muted">{CLOSED}</p>;
@@ -98,6 +137,7 @@ export function GenerateLooks({ label, onPlaced, className, footer, ...props }: 
       </>
     );
   } else if (!models.keys.fal && !models.keys.segmind) {
+    if (draft && draft.kind !== 'scratch') return <ImageModelPicker choice={choice} brief={brief} onBrief={onBrief} />;
     return (
       <div className="max-w-[640px] rounded-r2 bg-surface-2 px-3 py-2.5 text-dense text-ink-secondary">
         <ModelsUnread query={modelsQ} />
@@ -111,8 +151,8 @@ export function GenerateLooks({ label, onPlaced, className, footer, ...props }: 
   } else {
     const { model, options, option, maker, blocked: unavailable } = inUse;
     // On a draft the server asks for the description itself; before one, either field will do (first-batch.ts).
-    const undescribed = draft ? !brief.description.trim() : isBlank(brief);
-    const blocked = undescribed ? DESCRIBE_FIRST : nameIssue(brief.name) ? FIX_NAME : null;
+    const undescribed = draft?.kind === 'scratch' ? !brief.description.trim() : isBlank(brief);
+    const blocked = undescribed ? DESCRIBE_FIRST : !brief.style ? 'Choose an art style for new looks.' : nameIssue(brief.name) ? FIX_NAME : null;
     const perUsd = option?.prices?.square ?? null; // a look is square
     const shown = { usd: perUsd == null ? null : perUsd * count, unknown: perUsd == null };
     // The id of a custom model stays the same when Settings points it at another endpoint. Only the

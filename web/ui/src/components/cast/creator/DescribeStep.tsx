@@ -2,7 +2,8 @@
 // stands on /cast/new, where the click also creates the draft (first-batch.ts), and on a saved draft,
 // where every change is saved on the way and the price is the server's quote for the draft as it stands.
 // Nothing here costs anything until Generate is pressed.
-import { useId } from 'react';
+import { useId, useState } from 'react';
+import { ImagePlus } from 'lucide-react';
 import { Link } from 'react-router-dom';
 import { useQuery } from '@tanstack/react-query';
 import { api } from '../../../api/client';
@@ -15,7 +16,8 @@ import { GenerateLooks, isBlank } from './GenerateLooks';
 import { GrowingText, lengthNote } from './GrowingText';
 import { NameField } from './NameField';
 import type { StepProps } from './step-props';
-import { StyleTileGroup } from './StyleTileGroup';
+import { MatchImage, StyleTileGroup } from './StyleTileGroup';
+import { StartFromImage } from './StartFromImage';
 
 const HELP = 'mt-1 text-caption text-ink-muted';
 
@@ -59,12 +61,20 @@ export function DescribeStep(props: StepProps) {
   const profilePending = !!draft && isProfilePending(draft.profile);
   // A draft that is (being) saved changes no more, and the server would refuse these under a profile draft.
   const readOnly = props.first.ordering || profilePending || (!!draft && draft.status !== 'open');
+  const [upload, setUpload] = useState(!!props.first.uploadWarning);
+  const chosen = draft?.images.find((i) => i.id === draft.selection.hero);
+  const original = chosen?.role === 'upload' ? chosen : draft?.images.find((i) => i.role === 'upload' && i.url);
+  const withImage = upload || chosen?.role === 'upload';
+  const canUpload = (!draft || draft.status === 'open') && !draft?.target?.existingRefs.length;
   const blank = isBlank(brief);
   const set = (change: Partial<CreatorBrief>) => onBrief({ ...brief, ...change });
 
   return (
     <>
-      <p className="max-w-[640px] text-body text-ink-secondary">Write who they are and pick how they're drawn. Nothing is generated until you press Generate.</p>
+      <p className="max-w-[640px] text-body text-ink-secondary">
+        {upload ? 'Start with your own image. Add any details a drawing from another angle should keep.'
+          : "Write who they are and pick how they're drawn. Nothing is generated until you press Generate."}
+      </p>
 
       <div className="max-w-[640px] space-y-5">
         {profilePending && <p className="rounded-r2 bg-surface-2 px-3 py-2.5 text-caption text-ink-secondary">{PROFILE_PENDING}</p>}
@@ -92,7 +102,7 @@ export function DescribeStep(props: StepProps) {
           <p id={`${id}-who-help`} className={HELP}>{lengthNote(brief.description, LIMITS.description)}Personality, role, a quirk or two. This feeds both the look and the profile.</p>
         </div>
         <div>
-          <label htmlFor={`${id}-look`} className="mb-1 block text-label text-ink-secondary">How do they look? (optional)</label>
+          <label htmlFor={`${id}-look`} className="mb-1 block text-label text-ink-secondary">{withImage ? "Anything your image doesn't show?" : 'How do they look? (optional)'}</label>
           <GrowingText
             id={`${id}-look`}
             min={2}
@@ -101,14 +111,15 @@ export function DescribeStep(props: StepProps) {
             value={brief.look}
             readOnly={readOnly}
             onChange={(e) => set({ look: e.target.value })}
-            placeholder="e.g. short silver hair, round glasses, flour-dusted yellow apron"
+            placeholder={withImage ? 'e.g. the back of her coat is patched' : 'e.g. short silver hair, round glasses, flour-dusted yellow apron'}
             aria-describedby={`${id}-look-help`}
           />
           <p id={`${id}-look-help`} className={HELP}>
-            {lengthNote(brief.look, LIMITS.look)}Leave it out and the model decides. Describe an original character — not a real person, or someone from an existing film, show or game.
+            {lengthNote(brief.look, LIMITS.look)}{withImage ? 'Optional. These details help with full-body and back views.'
+              : 'Leave it out and the model decides. Describe an original character — not a real person, or someone from an existing film, show or game.'}
           </p>
         </div>
-        {blank && !readOnly && (
+        {blank && !readOnly && !withImage && (
           <div role="group" aria-labelledby={`${id}-spark`}>
             <p id={`${id}-spark`} className="mb-2 text-caption text-ink-muted">Need a spark?</p>
             <div className="flex flex-wrap gap-2">
@@ -128,32 +139,54 @@ export function DescribeStep(props: StepProps) {
         )}
       </div>
 
-      <div>
-        <p className="mb-2 text-label text-ink-secondary" aria-hidden>Art style</p>
-        <StyleTileGroup value={brief.style} onChange={(style) => set({ style })} defaultBackend={defaults.data?.backend} disabled={readOnly} />
-        {draft?.selection.hero && (
-          // The views are asked for in the draft's style, whichever look they are drawn from.
-          <p className="mt-2 max-w-[640px] text-caption text-ink-muted">
-            New looks will be {styleName(brief.style) ?? 'in the style picked here'} — your chosen look and its views don't change. Views you draw from now on are asked for in this style, too.
-          </p>
-        )}
-      </div>
-
-      <GenerateLooks
-        {...props}
-        label={generateLabel}
-        onPlaced={() => props.go('look')}
-        className="space-y-3 border-t border-line pt-5"
-        footer={(
-          <p className="flex flex-wrap items-center gap-x-4 gap-y-1">
-            <Link to="/cast/new/blank" className={TEXT_LINK}>Create a blank character instead — you add images yourself.</Link>
-            {onStartOver && !(blank && !brief.name) && (
-              // its words line up with the link's when there is no room beside it
-              <Button variant="quiet" size="sm" className="-ml-2.5" disabled={props.first.ordering} onClick={() => { onStartOver(); whoRef.current?.focus(); }}>Start over</Button>
+      {!upload && (
+        <>
+          <div>
+            <p className="mb-2 text-label text-ink-secondary" aria-hidden>Art style</p>
+            {original?.url && <div className="mb-2">
+              <MatchImage url={original.url} selected={brief.style === null} onSelect={() => set({ style: null })} disabled={readOnly} />
+            </div>}
+            <StyleTileGroup value={brief.style} onChange={(style) => set({ style })} defaultBackend={defaults.data?.backend} disabled={readOnly} />
+            {draft?.selection.hero && (
+              // The views are asked for in the draft's style, whichever look they are drawn from.
+              <p className="mt-2 max-w-[640px] text-caption text-ink-muted">
+                {brief.style
+                  ? `New looks will be ${styleName(brief.style)} — your chosen look and its views don't change. Views you draw from now on are asked for in this style, too. To convert your chosen look, use Restyle on the Look step. The original stays.`
+                  : "New views follow the style of your chosen look. Your existing images stay the same."}
+              </p>
             )}
-          </p>
-        )}
-      />
+          </div>
+
+          <GenerateLooks
+            {...props}
+            label={generateLabel}
+            onPlaced={() => props.go('look')}
+            className="space-y-3 border-t border-line pt-5"
+            footer={(
+              <p className="flex flex-wrap items-center gap-x-4 gap-y-1">
+                <Link to="/cast/new/blank" className={TEXT_LINK}>Create a blank character instead — you add images yourself.</Link>
+                {onStartOver && !(blank && !brief.name) && (
+                  // its words line up with the link's when there is no room beside it
+                  <Button variant="quiet" size="sm" className="-ml-2.5" disabled={props.first.ordering} onClick={() => { onStartOver(); whoRef.current?.focus(); }}>Start over</Button>
+                )}
+              </p>
+            )}
+          />
+        </>
+      )}
+      {canUpload && (
+        <div className="max-w-[640px] space-y-3">
+          <Button
+            variant="secondary" icon={<ImagePlus size={15} aria-hidden />} aria-expanded={upload} aria-controls={`${id}-upload`}
+            disabled={readOnly} onClick={() => setUpload((visible) => !visible)}
+          >
+            {upload ? 'Back to generating from words' : 'Use my own image'}
+          </Button>
+          <div id={`${id}-upload`} hidden={!upload}>
+            {upload && <StartFromImage props={props} defaultBackend={defaults.data?.backend} disabled={readOnly} />}
+          </div>
+        </div>
+      )}
     </>
   );
 }

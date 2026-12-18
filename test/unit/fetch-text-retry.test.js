@@ -93,3 +93,20 @@ test('an answer larger than the limit is refused as it is read — declared leng
   assert.equal(hits, 1);
   assert.equal((await fetchTextRetry(url, {}, { maxBytes: 22 })).text, '{"status":"COMPLETED"}', 'at the limit it is read');
 });
+
+test('the queue deadline cancels the body reader even if fetch stops forwarding abort after headers', async (t) => {
+  // Simulate Node 20 dropping the abort listener during collection. A complete
+  // JSON prefix is still not an answer until the response body actually ends.
+  let cancelled = false;
+  let finish;
+  const fetch = t.mock.method(globalThis, 'fetch', async () => new Response(new ReadableStream({
+    start(controller) {
+      controller.enqueue(Buffer.from('{"status":"COMPLETED"}'));
+      finish = setTimeout(() => controller.close(), 300);
+    },
+    cancel() { cancelled = true; clearTimeout(finish); },
+  })));
+  await assert.rejects(fetchTextRetry(url, { method: 'POST' }, { retries: 0, timeoutMs: 30 }), { name: 'AbortError' });
+  assert.equal(cancelled, true);
+  assert.equal(fetch.mock.callCount(), 1);
+});

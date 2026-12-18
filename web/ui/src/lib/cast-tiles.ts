@@ -6,7 +6,7 @@
 // so it may be bought again. An unknown one may exist, and may have been billed: it is never offered as
 // a failure, only as something to look up (the engine's own isUnconfirmed, src/lib/cast-draft.js).
 import type { CastBatch, CastBatchBody, CastDraft, CastImage, CastImageRole } from '../../../shared/api-types';
-import { STYLE_PRESETS, styleOfPrompt, VIEWS } from '../../../shared/cast-styles';
+import { STYLE_PRESETS, chosenStyle, VIEWS } from '../../../shared/cast-styles';
 import { IMAGE_PROVIDER_LABELS, imageModelLabel, providerOf, type CustomImageModel } from '../../../shared/image-models';
 import { castSpendLabel, usd, usdFine } from './format';
 
@@ -82,10 +82,16 @@ export function tileCost(image: CastImage, batch: CastBatch | undefined): string
 
 /** The order that asks for one more of the same: a NEW purchase, for an image that certainly failed. Null
  *  when this page cannot make one. */
-export function retryBody(image: CastImage, batch: CastBatch | undefined): CastBatchBody | null {
+export function retryBody(image: CastImage, batch: CastBatch | undefined, style?: string | null): CastBatchBody | null {
   if (batch?.kind === 'looks') return { kind: 'looks', count: 1 };
   if (batch?.kind === 'more' && image.parentId) return { kind: 'more', imageId: image.parentId, count: 1 };
   if (batch?.kind === 'edit' && image.parentId && batch.instruction) return { kind: 'edit', imageId: image.parentId, instruction: batch.instruction };
+  // A clean front is the engine's only instruction-less edit. Check both source ids and
+  // the batch before presenting a new paid request, including on drafts from disk.
+  if (image.role === 'edit' && !image.view && image.parentId && image.parentId === batch?.parentId && image.batchId === batch.id) {
+    if (batch.kind === 'edit' && batch.instruction === null) return { kind: 'edit', imageId: image.parentId, preset: 'clean-front' };
+    if (batch.kind === 'restyle' && style) return { kind: 'restyle', imageId: image.parentId };
+  }
   return null;
 }
 
@@ -202,7 +208,7 @@ export interface LookTile {
 
 export interface LookBatch {
   id: string;
-  /** Its place among the batches of looks. */
+  /** Its place among the batches of looks, or zero for an upload without a batch. */
   number: number;
   /** What was asked for: "4 looks", "More like look 3 · 4 images". */
   title: string;
@@ -225,7 +231,7 @@ function titleOf(batch: CastBatch | undefined, count: number, parent: number): s
 }
 
 /** The sum of a batch's tiles, worded as the rail words the draft's total. */
-function costOf(images: CastImage[], batch: CastBatch | undefined): string {
+export function costOf(images: CastImage[], batch: CastBatch | undefined): string {
   const totals = { billedUsd: 0, estUsd: 0, mayHaveBilledUsd: 0, unpriced: false, submits: 0, counts: { refused: 0, unconfirmed: 0 } };
   for (const image of images) {
     const { billedUsd, estUsd } = image.provenance ?? {};
@@ -242,19 +248,27 @@ function costOf(images: CastImage[], batch: CastBatch | undefined): string {
 export function lookBatches(draft: Pick<CastDraft, 'images' | 'batches' | 'brief'>): LookBatch[] {
   const looks = looksOf(draft);
   const numberOf = (id: string | null | undefined) => looks.findIndex((i) => i.id === id) + 1;
-  return lookBatchIds(looks).map((id, k) => {
+  // Uploads have no order or batch id. Give each a row in arrival order, keeping the numbers
+  // of the paid batches the same as in the rail and the rest of the creator.
+  const paid = lookBatchIds(looks);
+  const rows = new Set(looks.map((i) => i.batchId ?? i.id));
+  return [...rows].map((id) => {
+    const batchNumber = paid.indexOf(id) + 1;
     const batch = draft.batches.find((b) => b.id === id);
-    const images = looks.filter((i) => i.batchId === id);
+    const images = looks.filter((i) => (i.batchId ?? i.id) === id);
+    const local = images[0]!.provenance?.originalId ? 'Prepared image'
+      : looks.some((i) => i.provenance?.originalId === id) ? 'Your original' : 'Your image';
     const tiles = images.map((image): LookTile => {
       const number = numberOf(image.id);
-      const style = image.prompt ? styleOfPrompt(image.prompt) : STYLE_PRESETS.find((s) => s.id === draft.brief.style);
+      const preset = chosenStyle(image, image.prompt ? null : draft.brief.style);
+      const style = STYLE_PRESETS.find((s) => s.id === preset);
       const state = tileStateOf(image, batch);
       const { model, provider } = makerOf(image, batch);
       const { checking, answered } = checksOn(draft, image.id);
       return {
         id: image.id, image, batch, number, state, model,
         name: `Look ${number}`,
-        label: [`Look ${number}`, style?.label, `batch ${k + 1}`].filter(Boolean).join(', '),
+        label: [`Look ${number}`, style?.label, batchNumber ? `batch ${batchNumber}` : local.toLowerCase()].filter(Boolean).join(', '),
         style: style?.label ?? null,
         usable: isUsableLook(image),
         cost: tileCost(image, batch),
@@ -262,13 +276,13 @@ export function lookBatches(draft: Pick<CastDraft, 'images' | 'batches' | 'brief
         checking,
         checked: state === 'unknown' && answered,
         provider: provider ?? 'the provider',
-        retry: state === 'failed' ? retryBody(image, batch) : null,
+        retry: state === 'failed' ? retryBody(image, batch, draft.brief.style) : null,
       };
     });
     return {
       id, batch, tiles,
-      number: k + 1,
-      title: titleOf(batch, images.length, numberOf(batch?.parentId)),
+      number: batchNumber,
+      title: batchNumber ? titleOf(batch, images.length, numberOf(batch?.parentId)) : local,
       cost: costOf(images, batch),
       pending: !!batch && isPendingBatch(batch),
     };
@@ -306,7 +320,7 @@ function newsBatches(draft: CastDraft): NewsBatch[] {
     tiles: draft.images.filter((i) => i.batchId === batch.id).map((image) => (
       { id: image.id, name: `${VIEWS.find((v) => v.id === image.view)?.label ?? 'Extra'} view`, state: tileStateOf(image, batch) })),
   }));
-  return [...lookBatches(draft).map((b): NewsBatch => ({ ...b, noun: 'look' })), ...views];
+  return [...lookBatches(draft).filter((b) => b.number > 0).map((b): NewsBatch => ({ ...b, noun: 'look' })), ...views];
 }
 
 function settledNews(now: NewsBatch): string {

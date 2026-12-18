@@ -35,8 +35,8 @@ const description = (next: string, base = WHO) => ({ brief: { description: next 
 
 /** The draft as the server keeps it. `answer(n)` is what becomes of the n-th PATCH: it is kept, unless the answer is
  *  a refusal or the request never got there (`offline`); `elsewhere` is another tab's save, of which this one is told. */
-async function open(step: 'describe' | 'save' = 'describe', answer: (n: number) => Promise<void | Response | 'offline'> = async () => {}) {
-  const state = { draft: makeCastDraft({ images: [], batches: [] }) };
+async function open(step: 'describe' | 'save' = 'describe', answer: (n: number) => Promise<void | Response | 'offline'> = async () => {}, kind: CastDraft['kind'] = 'scratch') {
+  const state = { draft: makeCastDraft({ kind, images: [], batches: [] }) };
   let revision = 0;
   let calls = 0;
   const change = (brief: Partial<CastDraft['brief']>) => {
@@ -363,4 +363,12 @@ describe('autosave — a name that was kept back', () => {
     await waitFor(() => expect(patches(seen)).toEqual([{ brief: { name: 'Wren' }, expect: { brief: { name: 'Bea' } } }]), { timeout: 500 });
     await waitFor(() => expect(status()).toHaveTextContent(/^Draft saved · /));
   });
+});
+
+it('upload notes are optional and clearing one autosaves the empty value', async () => {
+  const { state, seen } = await open('describe', undefined, 'upload');
+  type(who(), '');
+  leave();
+  await waitFor(() => expect(patches(seen)).toEqual([description('')]));
+  expect(state.draft.brief.description).toBe('');
 });

@@ -14,10 +14,13 @@ import { buildSlots, openForBatch, placesLeft, slotId, takeWord, type Slot } fro
 import { isPendingBatch, plural } from '../../../lib/cast-tiles';
 import { PILL_CLASS } from '../../run/JobCards';
 import { PaidButton } from '../../run/review/PaidButton';
+import { CastImageViewer } from '../CastImageViewer';
+import { DrawingSource } from './ExistingCharacter';
 import { Button } from '../../ui/Button';
 import { CancelBatch, Elapsed, PILL } from './BatchProgress';
 import { CARD } from './common';
-import { CLOSED, draftTerms, ModelsUnread } from './GenerateLooks';
+import { ViewUpload } from './ViewUpload';
+import { CLOSED, draftTerms, DraftModelOptions, ModelsUnread } from './GenerateLooks';
 import { DraftOrder, type DraftTerms } from './PaidOrder';
 import { SlotGrid } from './SlotGrid';
 import type { StepProps } from './step-props';
@@ -25,9 +28,10 @@ import { useBatchActions, type BatchActions } from './useBatchActions';
 import { rootItself, useKeptFocus } from './useKeptFocus';
 import type { ViewSet } from './useViewSet';
 
-export function ViewsStep({ draft, brief, go, locks, autosave, set }: StepProps) {
+export function ViewsStep({ draft, brief, onBrief, go, locks, autosave, set, source }: StepProps) {
   const modelsQ = useQuery({ queryKey: ['cast-image-models'], queryFn: api.castImageModels });
   const actions = useBatchActions(draft?.id);
+  const [viewer, setViewer] = useState<{ images: { url: string; label: string }[]; index: number }>();
   const [picked, setPicked] = useState<string | null>(null);
   const [placed, setPlaced] = useState<string | null>(null);
   const kept = useKeptFocus<HTMLDivElement>(rootItself);
@@ -35,20 +39,33 @@ export function ViewsStep({ draft, brief, go, locks, autosave, set }: StepProps)
   if (!draft || !autosave || !set || !hero) return null; // the step is locked without a chosen look
 
   const isOpen = draft.status === 'open';
+  const noKeys = modelsQ.data && !modelsQ.data.keys.fal && !modelsQ.data.keys.segmind;
   const slots = buildSlots(draft, set.added);
   const slot = slots.find((s) => slotId(s) === picked);
-  const full = placesLeft(draft) === 0;
+  const remaining = placesLeft(draft);
+  const full = remaining === 0;
+  const bound = !!draft.target?.existingRefs.length;
+  const show = (picture: Slot) => {
+    const group = slots.filter((s) => s.chosen?.url);
+    const index = group.indexOf(picture);
+    if (index >= 0) setViewer({ index, images: group.map((s) => ({ url: s.chosen!.url!, label: s.label })) });
+  };
+  const select = (id: string | null) => {
+    const selected = slots.find((s) => slotId(s) === id);
+    if (selected?.existing) show(selected);
+    else setPicked(id);
+  };
   const open = openForBatch(slots);
   const views = plural(open.length, 'view');
   const label = open.every((s) => s.stale) ? `Redraw ${views} from the new look` : `Generate ${views}`;
 
-  const read = isOpen ? draftTerms(draft, brief, autosave, modelsQ.data) : null;
+  const read = isOpen && !noKeys ? draftTerms(draft, brief, autosave, modelsQ.data) : null;
   // An order that is in, on a page that does not show it yet: its slots still look open, and must not be
   // bought again.
   const settling = !!placed && !draft.batches.some((b) => b.id === placed);
   const terms = read && {
     ...read,
-    blocked: settling ? 'Your order is in — it shows here in a moment.'
+    blocked: source?.saving ? 'Saving the drawing source…' : settling ? 'Your order is in — it shows here in a moment.'
       : autosave.refusal ? 'Your last change to the description is not on the draft yet.'
         : read.blocked,
   };
@@ -59,21 +76,33 @@ export function ViewsStep({ draft, brief, go, locks, autosave, set }: StepProps)
   const last = ordered.at(-1);
   return (
     <>
+      {bound && <DrawingSource draft={draft} brief={brief} onBrief={onBrief} source={source} autosave={autosave} />}
       <div className="flex items-baseline justify-between gap-4">
         <p className="max-w-[640px] text-body text-ink-secondary">Each view is drawn from your chosen look, one per image, so the face stays large and on-model.</p>
-        <p className="tnum shrink-0 text-caption text-ink-muted">{1 + draft.selection.views.length} of {MAX_REFS}</p>
+        <p className="tnum shrink-0 text-caption text-ink-muted">{draft.target ? MAX_REFS - remaining : 1 + draft.selection.views.length} of {MAX_REFS}</p>
       </div>
 
-      <SlotGrid slots={slots} full={full} selected={slot ? slotId(slot) : null} onSelect={setPicked} onAdd={isOpen ? set.add : undefined} actions={actions}>
-        {slot && <PickedSlot key={slotId(slot)} full={full} slot={slot} set={isOpen ? set : null} order={order} onChangeLook={() => go('look')} lookLock={locks.look} />}
+      <SlotGrid slots={slots} full={full} selected={slot ? slotId(slot) : null} onSelect={select} onAdd={isOpen ? set.add : undefined} actions={actions}>
+        {slot && <PickedSlot draft={draft} onShow={() => show(slot)} key={slotId(slot)} full={full} slot={slot} set={isOpen ? set : null} order={order} onChangeLook={() => go('look')} lookLock={locks.look} />}
       </SlotGrid>
-      <p className="max-w-[640px] text-caption text-ink-muted">Kling uses the first four per character — Front as the face. Seedance can carry more.</p>
+      {viewer && <CastImageViewer {...viewer} onClose={() => setViewer(undefined)} />}
+      <p className="max-w-[640px] text-caption text-ink-muted">
+        {bound ? 'Kling uses the first four references. The first stays the face. Seedance can carry more.'
+          : 'Kling uses the first four per character — Front as the face. Seedance can carry more.'}
+      </p>
 
       {/* stays on the page when its buttons go, so that the keyboard keeps its place */}
       <div {...kept} role="group" aria-label="Drawing the views" tabIndex={-1} className="space-y-3 outline-none">
         {!isOpen && <p className="text-caption text-ink-muted">{CLOSED}</p>}
-        {isOpen && open.length > 0 && (
+        {isOpen && (draft.kind !== 'scratch' || noKeys) && <DraftModelOptions draft={draft} brief={brief} onBrief={onBrief} />}
+        {isOpen && !noKeys && open.length > 0 && (
           <div className={clsx(CARD, 'space-y-3')}>
+            {bound && (
+              <p className="flex flex-wrap gap-x-2 text-caption text-ink-secondary" aria-live="polite">
+                <span className="text-ink-muted">Views in this order</span>
+                <span>{open.map((s) => s.label).join(', ')}</span>
+              </p>
+            )}
             {terms ? (
               <DraftOrder
                 terms={terms}
@@ -93,7 +122,7 @@ export function ViewsStep({ draft, brief, go, locks, autosave, set }: StepProps)
         )}
         {pending.map((b) => <UnderWay key={b.id} batch={b} draft={draft} actions={actions} />)}
         {last?.error && !isPendingBatch(last) && last.state !== 'cancelled' && <p className="max-w-[640px] text-caption text-status-warn">{last.error}</p>}
-        {(pending.length > 0 || (isOpen && open.length > 0)) && <p className="text-caption text-ink-muted">Views keep generating while you write.</p>}
+        {(pending.length > 0 || (isOpen && !noKeys && open.length > 0)) && <p className="text-caption text-ink-muted">{draft.target ? 'You can leave while views generate. Find them on the character’s page.' : 'Views keep generating while you write.'}</p>}
       </div>
     </>
   );
@@ -120,7 +149,9 @@ function UnderWay({ batch, draft, actions }: { batch: CastBatch; draft: CastDraf
 
 /** What can be done about the picked slot. A redraw is always drawn from the chosen look, never from the view
  *  it replaces: each step away from the look would drift a little further from the face. */
-function PickedSlot({ slot, full, set, order, onChangeLook, lookLock }: {
+function PickedSlot({ draft, onShow, slot, full, set, order, onChangeLook, lookLock }: {
+  draft: CastDraft;
+  onShow: () => void;
   slot: Slot;
   full: boolean;
   /** Null where the set takes no more changes. */
@@ -134,6 +165,10 @@ function PickedSlot({ slot, full, set, order, onChangeLook, lookLock }: {
   const { view, label, locked, takes, current, chosen, stale, coming, request, removable } = slot;
   const customText = slot.separate ? slot.hint : request?.text;
   const at = takes.findIndex((i) => i.id === chosen?.id);
+  // If another removal made room for this default, releasing the browser's
+  // choice makes it a suggestion again. It does not remove it from the order.
+  const staysSuggested = set && removable && !chosen && !slot.extra && slot.open
+    && openForBatch(buildSlots(draft, set.added.filter((item) => item.view !== view))).some((item) => item.view === view);
   const step = (by: -1 | 1, name: string, Icon: typeof ChevronLeft) => {
     const there = !!takes[at + by];
     return (
@@ -146,19 +181,32 @@ function PickedSlot({ slot, full, set, order, onChangeLook, lookLock }: {
     <section aria-labelledby={`${id}-name`} className={clsx(CARD, 'space-y-3')}>
       <div className="flex flex-wrap items-center gap-x-3 gap-y-2">
         <p id={`${id}-name`} className="tnum min-w-0 text-label text-ink">{[label, locked ? 'your chosen look' : takeWord(slot)].filter(Boolean).join(' · ')}</p>
+        {chosen?.url && <Button size="sm" variant="ghost" onClick={onShow}>View larger</Button>}
         {set && chosen && !locked && takes.length > 1 && <div className="flex">{step(-1, 'Previous take', ChevronLeft)}{step(1, 'Next take', ChevronRight)}</div>}
         {view === 'custom' && customText && <p className="min-w-0 truncate text-caption text-ink-muted" title={customText}>“{customText}”</p>}
         {set && (
-          <div className="ml-auto flex items-center gap-2">
+          <div className="ml-auto flex flex-wrap items-center gap-2">
             {locked && lookLock && <p id={`${id}-lock`} className="text-caption text-ink-muted">{lookLock}</p>}
             {locked && <Button variant="ghost" size="sm" disabled={!!lookLock} aria-describedby={lookLock ? `${id}-lock` : undefined} onClick={onChangeLook}>Change look</Button>}
             {!locked && !chosen && !full && takes.length > 0 && <Button variant="ghost" size="sm" onClick={() => set.keep(view)}>Put it in the set</Button>}
-            {removable && <Button variant="destructive" size="sm" onClick={() => slot.separate ? set.removeImage(slot.separate) : set.remove(view)}>Remove from set</Button>}
+            {staysSuggested ? (
+              <Button variant="secondary" size="sm" aria-describedby={`${id}-suggestion`} onClick={() => set.remove(view)}>
+                Allow another view instead
+              </Button>
+            ) : removable && <Button variant="destructive" size="sm" onClick={() => slot.separate ? set.removeImage(slot.separate) : set.remove(view)}>Remove from set</Button>}
           </div>
         )}
       </div>
+      {staysSuggested && (
+        <p id={`${id}-suggestion`} className="text-caption text-ink-secondary">
+          {label} stays in this order until you choose another view.
+        </p>
+      )}
       {!locked && !chosen && takes.length > 0 && <p className="text-caption text-ink-muted">{plural(takes.length, 'take')} kept in this draft, not in the set.</p>}
       {chosen && stale && current && <p className="text-caption text-ink-muted">Take {takes.indexOf(current) + 1} is from your chosen look.</p>}
+      {set && !locked && !slot.separate && request && (
+        <ViewUpload draft={draft} request={request} expectImageId={chosen?.id ?? null} disabled={!!coming || (full && !chosen)} />
+      )}
       {!locked && !slot.separate && terms && (
         <DraftOrder
           terms={terms}

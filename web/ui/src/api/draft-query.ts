@@ -23,7 +23,7 @@ export const draftQuery = (id: string) => ({
 // while the cache is empty. A write or event may have overtaken that GET. Cancel only
 // the affected cold reads, including any profile keyed by the draft's current name.
 export async function refreshCastQuery(qc: QueryClient, queryKey: QueryKey) {
-  if (queryKey[0] === 'cast-drafts' || queryKey[0] === 'cast-characters' || queryKey[0] === 'cast-draft-profile') {
+  if (['cast-drafts', 'cast-characters', 'cast-draft-profile', 'cast-history', 'cast-references'].includes(String(queryKey[0]))) {
     const cold: QueryFilters = { queryKey, fetchStatus: 'fetching', predicate: (query) => query.state.data === undefined };
     if (qc.isFetching(cold)) await qc.cancelQueries(cold);
   }

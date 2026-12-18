@@ -5,7 +5,7 @@
 //                                   the FIRST image → <destBase>.<ext from the SIGNATURE>; data: urls
 //                                   are decoded locally (no request); http(s) GETs carry NO auth
 //                                   (Segmind's CDN rejects the key); a payload that is not PNG/JPEG/
-//                                   WebP is refused and leaves NOTHING behind (temp + rename)
+//                                   WebP is refused and leaves NOTHING behind (temp + exclusive link)
 //   isRefusedImageResult(result)    no image, or an NSFW flag
 //   imageContentPolicyError(…)      the "generated image" sentence, keeping the content_policy_violation
 //                                   token the web banner keys off
@@ -108,6 +108,34 @@ test('a data: url is decoded locally — ZERO http requests — and lands with t
     assert.equal(r.bytes, disk.length);
     assert.equal(r.width, 1024, 'width/height from the result entry when present');
     assert.equal(r.height, 1024);
+  } finally { cleanup(); }
+});
+
+test('a recovered download can reuse identical bytes without replacing the original file', P, async () => {
+  const { dir, cleanup } = mkTmp('qt-img');
+  try {
+    const base = path.join(dir, 'i001');
+    const file = base + '.png';
+    fs.writeFileSync(file, PNG);
+    const before = fs.lstatSync(file);
+    const result = await downloadImageResult({ output: dataUrl(PNG) }, base, 'test');
+    assert.equal(result.file, file);
+    assert.equal(result.sha256, sha(PNG));
+    assert.equal(fs.lstatSync(file).ino, before.ino);
+    assert.deepEqual(fs.readdirSync(dir), ['i001.png']);
+  } finally { cleanup(); }
+});
+
+test('a download never follows or replaces a link even to the same image', P, async () => {
+  const { dir, cleanup } = mkTmp('qt-img');
+  try {
+    const base = path.join(dir, 'i001');
+    fs.writeFileSync(path.join(dir, 'other.png'), PNG);
+    fs.symlinkSync('other.png', base + '.png');
+    await assert.rejects(downloadImageResult({ output: dataUrl(PNG) }, base, 'test'),
+      (e) => e.kind === 'download' && /already exists/.test(e.message));
+    assert.equal(fs.readlinkSync(base + '.png'), 'other.png');
+    assert.deepEqual(fs.readdirSync(dir).sort(), ['i001.png', 'other.png']);
   } finally { cleanup(); }
 });
 
@@ -331,4 +359,25 @@ test('an INLINE result (a data: url, bare base64) larger than an image can be is
       assert.deepEqual(fs.readFileSync(ok.file), PNG, `${label}: at the limit it is stored`);
     } finally { cleanup(); }
   }
+});
+
+test('cancelling a stalled image body never installs its bytes even if fetch lost the abort listener', P, async (t) => {
+  const { dir, cleanup } = mkTmp('qt-img');
+  t.after(cleanup);
+  const ctrl = new AbortController();
+  let cancelled = false;
+  let finish;
+  const fetch = t.mock.method(globalThis, 'fetch', async () => new Response(new ReadableStream({
+    start(controller) {
+      controller.enqueue(PNG);
+      setTimeout(() => ctrl.abort(), 30);
+      finish = setTimeout(() => controller.close(), 300);
+    },
+    cancel() { cancelled = true; clearTimeout(finish); },
+  })));
+  await assert.rejects(downloadImageResult({ output: CDN + '/a.png' }, path.join(dir, 'i001'), 'test', { signal: ctrl.signal }),
+    (e) => e.kind === 'download' && /cancelled/.test(e.message));
+  assert.equal(cancelled, true);
+  assert.equal(fetch.mock.callCount(), 1);
+  assert.deepEqual(fs.readdirSync(dir), []);
 });

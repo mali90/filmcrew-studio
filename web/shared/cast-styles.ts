@@ -5,11 +5,12 @@
 import {
   STYLE_PRESETS as ENGINE_PRESETS,
   VIEWS as ENGINE_VIEWS,
+  chosenStyle as engineChosenStyle,
   profileTemplate as engineProfileTemplate,
   styleById as engineStyleById,
   viewTextOfPrompt as engineViewTextOfPrompt,
 } from '../../src/lib/cast-prompts.js';
-import type { CastViewId } from './api-types';
+import type { CastImage, CastViewId } from './api-types';
 
 // The engine is untyped JS; describe here only the fields the UI reads (the prompt fragments a preset
 // and a view also carry are for the image model, not for the page).
@@ -29,6 +30,9 @@ export interface ViewInfo { id: CastViewId; label: string; hint: string }
 export const STYLE_PRESETS = ENGINE_PRESETS as unknown as StylePreset[];
 /** The preset for an id. Throws on anything else. */
 export const styleById = engineStyleById as (id: string) => StylePreset;
+
+/** The style recorded when this picture is saved as the character's face. */
+export const chosenStyle = engineChosenStyle as (face: CastImage | undefined, fallback: string | null) => string | null;
 
 /** The style an image was asked for in, read back from its prompt (each one carries its preset's own
  *  fragment, word for word): a draft keeps only the style its NEXT images get. Null when it names none. */

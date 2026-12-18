@@ -22,8 +22,9 @@ export function CreatorOptions({ models, options = modelOptions(models), canRepl
   /** The chosen `<model>@<provider>`. */
   model: string;
   onModel: (id: string) => void;
-  count: LooksCount;
-  onCount: (count: LooksCount) => void;
+  /** Omitted for single edits and views, where there is no looks batch size. */
+  count?: LooksCount;
+  onCount?: (count: LooksCount) => void;
 }) {
   const panelId = useId();
   const [open, setOpen] = useState(false);
@@ -70,15 +71,17 @@ export function CreatorOptions({ models, options = modelOptions(models), canRepl
                 <SegmentedControl label="Provider" value={provider} onChange={(p) => pick(providers.find((s) => s.value === p)!.id!)} segments={providers} />
                 {providers.filter((p) => p.disabled).map((p) => <p key={p.value} className="text-caption text-ink-muted">{p.hint}</p>)}
               </div>
-              <div className="flex flex-col items-start gap-1.5">
-                <p className={LABEL}>Looks per batch</p>
-                <SegmentedControl
-                  label="Looks per batch"
-                  value={String(count)}
-                  onChange={(n) => onCount(LOOKS_COUNTS.find((c) => String(c) === n)!)}
-                  segments={LOOKS_COUNTS.map((c) => ({ value: String(c), label: String(c) }))}
-                />
-              </div>
+              {count && onCount && (
+                <div className="flex flex-col items-start gap-1.5">
+                  <p className={LABEL}>Looks per batch</p>
+                  <SegmentedControl
+                    label="Looks per batch"
+                    value={String(count)}
+                    onChange={(n) => onCount(LOOKS_COUNTS.find((c) => String(c) === n)!)}
+                    segments={LOOKS_COUNTS.map((c) => ({ value: String(c), label: String(c) }))}
+                  />
+                </div>
+              )}
             </div>
           </>
         )}

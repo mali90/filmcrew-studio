@@ -148,3 +148,17 @@ describe('lookName', () => {
     expect(lookName(draft, later), 'the refused one keeps its number').toBe('Look 4, batch 2');
   });
 });
+
+describe('a local look without a written brief', () => {
+  it('opens Look, Views and Profile, and can be saved without paying for a description', async () => {
+    const { saveBlockers } = await import('./useCharacterSave');
+    const { resumeStep } = await import('./creator-steps');
+    const draft = makeCastDraft({
+      kind: 'upload', batches: [], brief: { name: 'Kai', style: null, description: '', look: '' },
+      images: [makeCastImage({ id: 'i001', role: 'upload' })], selection: { hero: 'i001', views: [], descriptions: {} },
+    });
+    expect(resumeStep(draft, 'look')).toBe('look');
+    expect(stepsOf(draft, 'views').profile?.state).toBe('available');
+    expect(saveBlockers(draft, { ...draft.brief, model: draft.model })).toEqual([]);
+  });
+});

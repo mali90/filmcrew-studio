@@ -44,6 +44,10 @@ export const handlers = [
   http.get('/api/cast/references', () => HttpResponse.json({ references: [] })),
   http.get('/api/cast/voices', () => HttpResponse.json({ mintUsd: 0.007, voices: [] })),
   http.get('/api/cast/profiles', () => HttpResponse.json({ profiles: [] })),
+  http.get('/api/cast/profiles/:slug/history', ({ params }) => HttpResponse.json({
+    refs: params.slug === 'keeper' ? ['keeper-01.png'] : [],
+    drafts: [], draftImages: 0, generated: 0, uploads: 0, unused: 0, version: '0'.repeat(64), used: {},
+  })),
   http.get('/api/cast/characters', () => HttpResponse.json({ characters: [], unassigned: { references: [], voices: [] } })),
   http.get('/api/environments', () => HttpResponse.json({ environments: [] })),
   // The cast creator's READS and its free estimate only. Every paid or changing route (batches,

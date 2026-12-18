@@ -2,8 +2,7 @@
 // character, same totals — including what may still be billed, which must not depend on a wide screen.
 import { UserPlus } from 'lucide-react';
 import { castSpendLabel, mayHaveBilledLabel } from '../../../lib/format';
-import { shownLook, UNNAMED, type CharacterSoFar } from './CharacterRail';
-import { styleName } from './creator-steps';
+import { shownLook, shownStyle, UNNAMED, type CharacterSoFar } from './CharacterRail';
 
 export function RailSummary(props: CharacterSoFar) {
   const { draft, brief } = props;
@@ -21,7 +20,7 @@ export function RailSummary(props: CharacterSoFar) {
       )}
       <div className="min-w-24 flex-1">
         <p className="truncate text-label text-ink">{brief.name.trim() || UNNAMED}</p>
-        <p className="truncate text-caption text-ink-muted">{styleName(brief.style) ?? '—'}</p>
+        <p className="truncate text-caption text-ink-muted">{shownStyle(props)}</p>
       </div>
       <div className="tnum text-right text-caption text-ink-secondary">
         <p>spent so far: {castSpendLabel(draft?.totals)}</p>

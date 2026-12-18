@@ -28,6 +28,7 @@ const NEW_FILES = [
   'src/lib/cast-prompts.js',
   'src/lib/cast-draft.js',
   'src/lib/cast-commit.js',
+  'src/lib/cast-binding.js',
   'src/lib/image-gen.js',
   'src/lib/cast-cli.js',
   'src/cli/cast-images.js',
@@ -70,7 +71,7 @@ function staticGraph(entry) {
   return seen;
 }
 
-for (const rel of ['src/lib/cast-draft.js', 'src/lib/cast-commit.js']) {
+for (const rel of ['src/lib/cast-draft.js', 'src/lib/cast-commit.js', 'src/lib/cast-binding.js']) {
   test(`${rel}: the STATIC import graph never reaches config.js or dotenv`, () => {
     const abs = path.join(ROOT, rel);
     assert.ok(fs.existsSync(abs), `${rel} exists`);

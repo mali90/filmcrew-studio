@@ -248,6 +248,21 @@ export function cleanFrontPrompt({ brief } = {}) {
   ].join('\n');
 }
 
+/** The style of the selected look for both the browser and the saved character.
+ *  The next batch's preset is only a fallback for earlier drafts. */
+export function chosenStyle(face, fallback) {
+  if (face?.role === 'existing') return fallback;
+  if (face?.role === 'upload') return null;
+  if (face?.provenance?.style !== undefined) return face.provenance.style;
+  // Older candidates only recorded the prompt. Its final style line is the
+  // engine's own, even if the description happens to quote another preset.
+  const prompt = face?.prompt ?? '';
+  if (face?.role === 'edit' && prompt.startsWith(cleanFrontPrompt().split('\n')[0])) return null;
+  const line = prompt.match(/^(?:New art style|Art style): .+$/gm)?.at(-1);
+  if (!line) return fallback;
+  return STYLE_PRESETS.find((preset) => line.endsWith(': ' + preset.fragment))?.id ?? null;
+}
+
 /**
  * The `.txt` sidecar beside a committed reference. ONE line, because elements.js reads only line 1
  * into the planner's inventory. A chosen description wins (named if it does not already name the

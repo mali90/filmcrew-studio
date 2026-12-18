@@ -23,7 +23,8 @@ export default function CastPage() {
   // All of them, and the creator's own rule for which are unfinished: the server filters on one status, and a
   // draft whose save stopped half way is not `open` any more.
   const draftsQ = useQuery({ queryKey: ['cast-drafts'], queryFn: () => api.castDrafts() });
-  const drafts = (draftsQ.data?.drafts ?? []).filter(isUnfinished);
+  // Work on an existing character belongs to its own page, even during append recovery.
+  const drafts = (draftsQ.data?.drafts ?? []).filter((d) => d.kind !== 'extend' && !d.target && isUnfinished(d));
 
   return (
     <div className="mx-auto max-w-[880px]">
@@ -57,7 +58,7 @@ export default function CastPage() {
       )}
 
       {/* with no characters, wait for the drafts too: either one ends the empty state */}
-      {q.isSuccess && (characters.length > 0 || !draftsQ.isPending) && (
+      {q.data && (characters.length > 0 || !draftsQ.isPending) && (
         characters.length === 0 && drafts.length === 0 ? (
           <EmptyState
             icon={<UserPlus size={18} aria-hidden />}

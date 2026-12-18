@@ -9,6 +9,9 @@ import fs from 'node:fs';
 import path from 'node:path';
 import os from 'node:os';
 import { pipeline } from 'node:stream/promises';
+import { mayBeUnpublished } from '../../../src/lib/cast-binding.js';
+import { placeExclusive } from '../../../src/lib/cast-draft.js';
+import { CAST_BODY_LIMIT } from './cast-drafts.js';
 import { VOICE_MINT_USD } from '../lib/estimator.js';
 
 const SAFE_NAME = /^[A-Za-z0-9][A-Za-z0-9 ._-]{0,63}$/;
@@ -31,7 +34,13 @@ export async function registerCastRoutes(app) {
   const refUrl = (abs) => {
     const rel = path.relative(elementsRoot, abs);
     const [base, r] = !rel.startsWith('..') && !path.isAbsolute(rel) ? ['elements', rel] : ['references', path.relative(refsDir, abs)];
-    return `/api/media/${base}/${r.split(path.sep).map(encodeURIComponent).join('/')}`;
+    // An unlinked number can be reused. Even with a fresh roster, browsers
+    // can keep painting the old picture for the same URL. Distinguish file
+    // replacements without reading every reference body on every roster GET.
+    const stat = fs.lstatSync(abs, { bigint: true, throwIfNoEntry: false });
+    if (!stat?.isFile()) return null;
+    const version = [stat.ino, stat.mtimeNs, stat.size].map((n) => n.toString(36)).join('-');
+    return `/api/media/${base}/${r.split(path.sep).map(encodeURIComponent).join('/')}?v=${version}`;
   };
 
   // ——— shared local scans (ctx paths, no host-config coupling) ———
@@ -44,7 +53,10 @@ export async function registerCastRoutes(app) {
     return files.map((f) => {
       const abs = path.join(refsDir, f);
       let description = '';
-      try { description = fs.readFileSync(abs.replace(IMAGE_EXT, '.txt'), 'utf8').trim().split('\n')[0]; } catch { /* optional */ }
+      try {
+        const txt = abs.replace(IMAGE_EXT, '.txt');
+        if (fs.lstatSync(txt).isFile()) description = fs.readFileSync(txt, 'utf8').trim().split('\n')[0];
+      } catch { /* optional */ }
       return {
         id: slug(path.basename(f, path.extname(f))),
         type: 'reference',
@@ -126,77 +138,152 @@ export async function registerCastRoutes(app) {
 
   // ——— references ———
 
-  app.get('/api/cast/references', async () => ({ references: await scanRefs() }));
+  // The inventory is keyed by normalized basename. Different extensions
+  // still share an id and a .txt caption. Choose names under the save lock.
+  const refConflict = (message) => Object.assign(new Error(message), { statusCode: 409 });
+  const caption = (file) => file.replace(IMAGE_EXT, '.txt');
+  function referenceById(refs, id) {
+    const matches = refs.filter((r) => r.id === id);
+    if (!matches.length) throw Object.assign(new Error('no such reference'), { statusCode: 404, hint: 'GET /api/cast/references lists ids' });
+    if (matches.length > 1) throw refConflict('More than one reference has this id. Rename the files first.');
+    const hit = matches[0];
+    const note = fs.lstatSync(caption(hit.abs), { throwIfNoEntry: false });
+    if (!fs.lstatSync(hit.abs).isFile() || (note && !note.isFile())) throw refConflict('This reference and its caption must be regular files.');
+    return { ...hit, note: note ? caption(hit.abs) : null };
+  }
+
+  function rejectFull(refs, owner, character) {
+    if (!character) return;
+    if (!fs.existsSync(profilePath(character))) throw Object.assign(new Error('no such character'), { statusCode: 404, hint: 'create the character first' });
+    if (refs.filter((r) => owner(r.id) === character).length >= MAX_CHAR_REFS) {
+      throw Object.assign(new Error(`${character} already has ${MAX_CHAR_REFS} reference images`), { statusCode: 400, hint: `a render can use at most ${MAX_CHAR_REFS} per job — unlink one first (1–4 clean images work best)` });
+    }
+  }
+
+  function referenceNames({ slug, owner }) {
+    const used = new Set(fs.readdirSync(refsDir).filter((file) => IMAGE_EXT.test(file) || /\.txt$/i.test(file))
+      .map((file) => slug(path.basename(file, path.extname(file)))));
+    // Match cast-commit's append order. Filling a gap could silently replace
+    // the first image sent to the renderer, even when its bytes never changed.
+    const numbered = (character, refs, ext) => {
+      const owned = refs.filter((r) => owner(r.id) === character);
+      const sequence = new RegExp('^' + character + '-([0-9]+)$');
+      let next = 1;
+      for (const ref of owned) {
+        const match = sequence.exec(ref.id);
+        if (match) next = Math.max(next, Number(match[1]) + 1);
+      }
+      // scanRefs sorts the raw filenames just like the render inventory.
+      const last = owned.length ? path.basename(owned.at(-1).abs) : null;
+      for (; Number.isSafeInteger(next + MAX_CHAR_REFS); next++) {
+        const id = character + '-' + String(next).padStart(2, '0');
+        if (used.has(id) || owner(id) !== character) continue;
+        if (last && id + ext <= last) {
+          throw refConflict(`Adding ${id + ext} before ${last} would change render order. Number the existing references and matching .txt files in their current order from ${character}-01, then try again.`);
+        }
+        return id;
+      }
+      throw refConflict('A reference number is too large to continue the sequence safely.');
+    };
+    const loose = (preferred) => {
+      const base = !owner(preferred) && preferred;
+      for (let n = 1; ; n++) {
+        const id = base ? (n === 1 ? base : base + '-' + n) : 'ref' + n;
+        if (!used.has(id) && !owner(id)) return id;
+      }
+    };
+    return { used, numbered, loose };
+  }
+
+  // Only a numbered image whose exact profile is missing can be an
+  // unpublished create. Keep raw scans for the locked write checks.
+  const availableRefs = async () => {
+    const refs = await scanRefs();
+    const roster = new Set((await ownership()).roster);
+    if (!mayBeUnpublished(refs, roster)) return refs;
+    const pending = await castSvc.unpublishedReferences(roster);
+    return refs.filter((r) => !pending.has(r.id));
+  };
+
+  app.get('/api/cast/references', async () => ({ references: await availableRefs() }));
 
   app.post('/api/cast/references', async (req, reply) => {
     const part = await req.file();
     if (!part) throw Object.assign(new Error('no file uploaded'), { statusCode: 400, hint: 'send multipart form data with an image file' });
-    const { slug, linked: refLinked } = await ownership();
     let name = path.basename(part.filename ?? 'reference.png');
     if (!IMAGE_EXT.test(name) || !SAFE_NAME.test(name.replace(IMAGE_EXT, ''))) {
       throw Object.assign(new Error('not an acceptable image name'), { statusCode: 400, hint: 'png/jpg/webp with a simple filename' });
     }
     fs.mkdirSync(refsDir, { recursive: true });
-    // uploaded from a character card: name the file <slug>-NN.ext so the engine's filename
-    // matching links it — exactly what a CLI user would have done by hand
-    const character = part.fields?.character?.value;
-    if (character) {
-      const cslug = slug(String(character));
-      const linked = (await scanRefs()).filter((r) => refLinked(r.id, cslug)).length;
-      if (linked >= MAX_CHAR_REFS) {
-        throw Object.assign(new Error(`${character} already has ${MAX_CHAR_REFS} reference images`), { statusCode: 400, hint: `a render can use at most ${MAX_CHAR_REFS} per job — unlink one first (1–4 clean images work best)` });
-      }
-      const ext = name.match(IMAGE_EXT)[0].toLowerCase();
-      let n = 1;
-      while (fs.existsSync(path.join(refsDir, `${cslug}-${String(n).padStart(2, '0')}${ext}`))) n++;
-      name = `${cslug}-${String(n).padStart(2, '0')}${ext}`;
+    // Receive the bytes outside the save lock. The final name, owner and
+    // limit are chosen inside it. An interrupted stream never publishes a file.
+    const temporary = await fs.promises.mkdtemp(path.join(refsDir, '.upload-'));
+    const file = path.join(temporary, 'upload');
+    try {
+      await pipeline(part.file, fs.createWriteStream(file, { flags: 'wx' }));
+      if (part.file.truncated) throw Object.assign(new Error('image too large'), { statusCode: 413 });
+      const result = await castSvc.changeCharacter(async (check) => {
+        const directory = await ownership();
+        const { slug, owner } = directory;
+        const names = referenceNames(directory);
+        const refs = await scanRefs();
+        const requested = part.fields?.character?.value;
+        const id = slug(path.basename(name, path.extname(name)));
+        const character = requested ? slug(requested) : owner(id);
+        if (requested && !character) throw Object.assign(new Error('not a character id'), { statusCode: 400 });
+        rejectFull(refs, owner, character);
+        if (requested) {
+          const ext = path.extname(name).toLowerCase();
+          name = names.numbered(character, refs, ext) + ext;
+        } else if (names.used.has(id)) throw refConflict(`A reference or caption named "${id}" already exists.`);
+        await check(character, { refs: [name] });
+        const dest = path.join(refsDir, name);
+        if (!await placeExclusive(file, dest)) throw Object.assign(new Error('reference already exists'), { statusCode: 409 });
+        return { added: name };
+      });
+      return reply.code(201).send(result);
+    } finally {
+      await fs.promises.rm(temporary, { recursive: true, force: true });
     }
-    const dest = path.join(refsDir, name);
-    if (fs.existsSync(dest)) throw Object.assign(new Error(`"${name}" already exists`), { statusCode: 409, hint: 'rename the file or delete the existing reference first' });
-    await pipeline(part.file, fs.createWriteStream(dest));
-    return reply.code(201).send({ added: name });
   });
 
-  app.delete('/api/cast/references/:id', async (req, reply) => {
-    const hit = (await scanRefs()).find((e) => e.id === req.params.id);
-    if (!hit) return reply.code(404).send({ error: 'no such reference', hint: 'ids come from GET /api/cast/references' });
-    fs.rmSync(hit.abs, { force: true });
+  app.delete('/api/cast/references/:id', async (req) => castSvc.changeCharacter(async (check) => {
+    const hit = referenceById(await scanRefs(), req.params.id);
+    await check((await ownership()).owner(hit.id), { refs: [hit.id] });
+    fs.rmSync(hit.abs);
+    if (hit.note) fs.rmSync(hit.note);
     return { deleted: hit.id };
-  });
+  }));
 
-  // Link/unlink an existing reference by RENAMING it — the engine matches by filename, so the
-  // disk artifact stays exactly what a CLI user would have produced.
-  app.post('/api/cast/references/:id/assign', async (req) => {
-    const { slug, linked: refLinked, owner: refOwner } = await ownership();
-    const hit = (await scanRefs()).find((e) => e.id === req.params.id);
-    if (!hit) throw Object.assign(new Error('no such reference'), { statusCode: 404, hint: 'GET /api/cast/references lists ids' });
+  // Link/unlink by changing the filename. Claim the image and sidecar
+  // exclusively before removing either original, including across formats.
+  app.post('/api/cast/references/:id/assign', async (req) => castSvc.changeCharacter(async (check) => {
+    const directory = await ownership();
+    const { slug, owner } = directory;
+    const refs = await scanRefs();
+    const hit = referenceById(refs, req.params.id);
     const character = req.body?.character ? slug(String(req.body.character)) : null;
+    if (character === '') throw Object.assign(new Error('not a character id'), { statusCode: 400 });
+    const prior = owner(hit.id);
+    if (prior === character) return { id: hit.id };
+    await check(prior, { refs: [hit.id] });
+    rejectFull(refs, owner, character);
+    const names = referenceNames(directory);
     const ext = path.extname(hit.abs).toLowerCase();
-    // Whose prefix comes OFF: the character the roster actually awards this file to, so re-linking
-    // "ann-marie-01" strips Ann Marie's name and not Ann's (which would leave "marie-01" behind).
-    const owner = refOwner(hit.id);
-    let base;
-    if (character) {
-      if (!fs.existsSync(profilePath(character))) throw Object.assign(new Error('no such character'), { statusCode: 404, hint: 'create the character first' });
-      if (refLinked(hit.id, character)) return { id: hit.id }; // already theirs
-      const linked = (await scanRefs()).filter((r) => refLinked(r.id, character)).length;
-      if (linked >= MAX_CHAR_REFS) {
-        throw Object.assign(new Error(`that character already has ${MAX_CHAR_REFS} reference images`), { statusCode: 400, hint: `a render can use at most ${MAX_CHAR_REFS} per job — unlink one first (1–4 clean images work best)` });
-      }
-      const stripped = owner ? hit.id.slice(owner.length + 1) || 'ref' : hit.id;
-      base = `${character}-${stripped}`;
-    } else {
-      if (!owner) return { id: hit.id }; // already unassigned
-      base = hit.id.slice(owner.length + 1) || `ref-${hit.id}`;
+    const id = character ? names.numbered(character, refs, ext) : names.loose(hit.id.slice(prior.length + 1) || 'ref');
+    await check(character, { refs: [id] });
+    const dest = path.join(refsDir, id + ext);
+    if (!await placeExclusive(hit.abs, dest)) throw refConflict('Reference already exists.');
+    try {
+      if (hit.note && !await placeExclusive(hit.note, caption(dest))) throw refConflict('Caption already exists.');
+    } catch (e) {
+      fs.rmSync(dest);
+      throw e;
     }
-    let dest = path.join(refsDir, `${base}${ext}`);
-    for (let n = 2; fs.existsSync(dest); n++) dest = path.join(refsDir, `${base}-${n}${ext}`);
-    fs.renameSync(hit.abs, dest);
-    // the sidecar description travels with its image
-    const sidecar = hit.abs.replace(IMAGE_EXT, '.txt');
-    if (fs.existsSync(sidecar)) fs.renameSync(sidecar, dest.replace(IMAGE_EXT, '.txt'));
-    return { id: path.basename(dest, ext) };
-  });
+    fs.rmSync(hit.abs);
+    if (hit.note) fs.rmSync(hit.note);
+    return { id };
+  }));
 
   // ——— voices ———
 
@@ -295,8 +382,8 @@ export async function registerCastRoutes(app) {
   // ——— characters: the assembled, character-first view of profiles + refs + voices ———
 
   app.get('/api/cast/characters', async () => {
+    const refs = await availableRefs();
     const { slug, linked: refLinked } = await ownership();
-    const refs = await scanRefs();
     const voices = voiceRows(voicesWithClips());
     const claimedRefs = new Set();
     const claimedVoices = new Set();
@@ -309,6 +396,11 @@ export async function registerCastRoutes(app) {
       if (voice) claimedVoices.add(voice.key);
       return { slug: cslug, name: displayName(content, cslug), description: content, refs: linkedRefs, voice };
     });
+    for (const character of characters) {
+      const files = new Set(character.refs.map((r) => path.basename(r.abs)));
+      const waiting = await castSvc.waitingViews(character.slug, files).catch(() => 0);
+      if (waiting) character.waitingViews = waiting;
+    }
     return {
       characters,
       unassigned: {
@@ -318,7 +410,7 @@ export async function registerCastRoutes(app) {
     };
   });
 
-  app.post('/api/cast/profiles', async (req, reply) => {
+  app.post('/api/cast/profiles', async (req, reply) => castSvc.changeCharacter(async (check) => {
     const { slug } = await host('util.js');
     const name = String(req.body?.name ?? '').trim();
     const description = String(req.body?.description ?? '').trim();
@@ -332,20 +424,29 @@ export async function registerCastRoutes(app) {
     }
     const file = profilePath(cslug);
     if (fs.existsSync(file)) throw Object.assign(new Error(`"${name}" already exists`), { statusCode: 409, hint: 'edit the existing character, or pick another name' });
+    const { owner, linked } = await ownership();
+    // A new legacy profile may adopt loose references, but never take a
+    // longer prefix away from the current owner of a picture.
+    const owned = (await scanRefs()).filter((r) => linked(r.id, cslug));
+    await check(cslug, { claiming: true, refs: owned.map((r) => r.id) });
+    if (owned.some((r) => owner(r.id))) throw refConflict('That name would take a reference from another character.');
+    if (owned.length > MAX_CHAR_REFS) throw refConflict('That name would attach more than seven reference images.');
     fs.mkdirSync(profilesDir, { recursive: true });
     fs.writeFileSync(file, `# ${name}\n\n${stripLeadingHeading(description, name)}\n`.replace(/\n+$/, '\n'));
-    return reply.code(201).send({ slug: cslug });
-  });
+    reply.code(201);
+    return { slug: cslug };
+  }));
 
-  app.put('/api/cast/profiles/:slug', async (req) => {
+  app.put('/api/cast/profiles/:slug', async (req) => castSvc.changeCharacter(async (check) => {
     const file = profilePath(req.params.slug);
     if (!fs.existsSync(file)) throw Object.assign(new Error('no such character'), { statusCode: 404, hint: 'GET /api/cast/characters lists them' });
+    await check(req.params.slug);
     const current = fs.readFileSync(file, 'utf8');
     const name = String(req.body?.name ?? '').trim() || displayName(current, req.params.slug);
     const description = String(req.body?.description ?? '').trim();
     fs.writeFileSync(file, `# ${name}\n\n${stripLeadingHeading(description, name)}\n`.replace(/\n+$/, '\n'));
     return { slug: req.params.slug };
-  });
+  }));
 
   // A character made in the creator also has a studio file (<castStudioDir>/characters/<slug>.json),
   // which goes with it, and the drafts it was saved from — which hold PAID images (the looks and views
@@ -356,6 +457,14 @@ export async function registerCastRoutes(app) {
   // the whole delete, so a draft a terminal command holds, one with work still pending, or a save
   // under way is a 409 and NOTHING is deleted — the profile included. A character made by hand has
   // neither, and deletes as before.
+  app.get('/api/cast/profiles/:slug/history', async (req) => {
+    profilePath(req.params.slug);
+    return castSvc.history(req.params.slug);
+  });
+  app.post('/api/cast/profiles/:slug/references', { bodyLimit: CAST_BODY_LIMIT }, async (req, reply) => {
+    profilePath(req.params.slug);
+    return reply.code(201).send(await castSvc.addReference(req.params.slug, req.body));
+  });
   app.get('/api/cast/profiles/:slug/drafts', async (req) => {
     profilePath(req.params.slug); // the id rule, as the delete applies it
     return castSvc.characterDrafts(req.params.slug);
@@ -383,7 +492,10 @@ export async function registerCastRoutes(app) {
         }
       }
       fs.rmSync(file);
-    }, { draftImages: req.query?.draftImages });
+    }, {
+      draftImages: req.query?.draftImages, historyVersion: req.query?.historyVersion,
+      abandonRequests: req.query?.abandonRequests,
+    });
     return { deleted: req.params.slug, refsDeleted, draftsDeleted, draftImages, draftsKept };
   });
 

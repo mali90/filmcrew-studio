@@ -440,3 +440,345 @@ test('commit --hero <id> without --views keeps the views the draft stores', P, a
   assert.deepEqual(fs.readFileSync(path.join(REFS, 'pip-01.png')), fs.readFileSync(path.join(dir, 'images', 'i003.png')), '-01 is the hero given');
   assert.deepEqual(fs.readFileSync(path.join(REFS, 'pip-02.png')), fs.readFileSync(path.join(dir, 'images', 'i002.png')), '-02 is the view that was stored');
 });
+
+// A session created by the Studio has copied and hashed owned references, plus a
+// registration in its character's metadata. CLI paths must honor the same binding.
+async function studioSession(slug, { legacy = false, file = slug + '-01.png' } = {}) {
+  const cd = await import('../../src/lib/cast-draft.js');
+  const { writeCharacterMeta } = await import('../../src/lib/cast-commit.js');
+  const { createHash } = await import('node:crypto');
+  const sha = (data) => createHash('sha256').update(data).digest('hex');
+  const { id, dir } = await seededDraft(slug, 2);
+  const draft = readDraft(dir);
+  const bytes = fs.readFileSync(path.join(dir, 'images/i001.png'));
+  const ref = path.join(REFS, file);
+  fs.writeFileSync(ref, bytes);
+  fs.writeFileSync(path.join(PROFILES, slug + '.md'), '# ' + slug + '\n');
+  draft.kind = 'extend';
+  draft.target = { slug, name: slug, heroRef: file, existingRefs: [file] };
+  draft.images[0].role = 'existing';
+  draft.images[0].provenance = { source: 'existing', origin: file, sha256: sha(bytes), submits: 0 };
+  draft.images[1].role = 'view';
+  draft.images[1].parentId = 'i001';
+  draft.images[1].view = 'profile';
+  draft.selection = { ...draft.selection, hero: 'i001', views: ['i002'] };
+  if (!legacy) {
+    draft.target.revision = sha(JSON.stringify([[file, sha(bytes)]]));
+    await writeCharacterMeta(path.join(STUDIO, 'characters'), { slug, draftIds: [id] });
+  }
+  await cd.writeDraft(dir, draft);
+  return { id, dir, ref, meta: path.join(STUDIO, 'characters', slug + '.json') };
+}
+
+for (const action of ['order', 'commit']) {
+  for (const legacy of [false, true]) {
+    test('CLI ' + action + ' preserves render order for ' + (legacy ? 'legacy' : 'registered') + ' extensions', P, async () => {
+      const slug = 'manual-' + action + (legacy ? '-old' : '-studio');
+      const { dir } = await studioSession(slug, { legacy, file: slug + '-front.png' });
+      const before = readDraft(dir);
+      const files = refsFor(slug);
+      const requests = fal.requests.length;
+      const result = action === 'commit'
+        ? await runCli(SCRIPT, ['commit', '--draft', dir], { env: env() })
+        : await runCli('src/cli/cast-images.js', ['--draft', dir, '--views', 'back', '--hero', 'i001'], { env: env() });
+      assert.equal(result.code, 1, result.stderr);
+      assert.match(result.stderr, /render order/);
+      assert.doesNotMatch(result.stderr, /rename the character/);
+      assert.deepEqual(readDraft(dir), before);
+      assert.deepEqual(refsFor(slug), files);
+      assert.equal(fal.requests.length, requests);
+    });
+  }
+  for (const problem of ['registry', 'source', 'sidecar']) {
+    test('bound CLI ' + action + ' refuses a stale ' + problem + ' without writing or paying', P, async () => {
+      const slug = 'bound-' + action + '-' + problem;
+      const { dir, ref, meta } = await studioSession(slug);
+      if (problem === 'registry') fs.rmSync(meta);
+      if (problem === 'source') fs.copyFileSync(path.join(dir, 'images/i002.png'), ref);
+      if (problem === 'sidecar') fs.writeFileSync(path.join(REFS, slug + '-02.txt'), 'Earlier notes');
+      const before = fs.readFileSync(path.join(dir, 'draft.json'));
+      const files = refsFor(slug);
+      const requests = fal.requests.length;
+      const result = action === 'commit'
+        ? await runCli(SCRIPT, ['commit', '--draft', dir], { env: env() })
+        : await runCli('src/cli/cast-images.js', ['--draft', dir, '--views', 'back', '--hero', 'i001'], { env: env() });
+      assert.equal(result.code, 1, result.stderr);
+      assert.match(result.stderr, /character|reference|\.txt/i);
+      assert.deepEqual(fs.readFileSync(path.join(dir, 'draft.json')), before);
+      assert.deepEqual(fs.readdirSync(path.join(dir, 'batches')), []);
+      assert.deepEqual(refsFor(slug), files);
+      assert.equal(fal.requests.length, requests);
+    });
+  }
+}
+
+for (const partial of [false, true]) {
+  test('recorded append CLI preserves a manual face ' + (partial ? 'after one copy' : 'before any copies'), P, async () => {
+    const { planCommit } = await import('../../src/lib/cast-commit.js');
+    const { writeDraft } = await import('../../src/lib/cast-draft.js');
+    const slug = partial ? 'unsafe-partial' : 'unsafe-stopped';
+    const { dir, meta } = await studioSession(slug, { file: slug + '-front.png' });
+    const draft = readDraft(dir);
+    const plan = await planCommit({ draft, draftDir: dir, refsDir: REFS, profilesDir: PROFILES, studioDir: STUDIO });
+    const commit = { slug, name: slug, mode: 'append', files: plan.files, startedAt: new Date().toISOString() };
+    await writeDraft(dir, { ...draft, status: 'committing', commit });
+    if (partial) fs.copyFileSync(path.join(dir, plan.files[0].from), plan.files[0].to);
+    const bytes = () => [path.join(dir, 'draft.json'), meta, ...refsFor(slug).map((f) => path.join(REFS, f))].map((f) => fs.readFileSync(f));
+    const before = bytes();
+    const requests = fal.requests.length;
+    const result = await runCli(SCRIPT, ['commit', '--draft', dir], { env: env() });
+    assert.equal(result.code, 1, result.stderr);
+    assert.match(result.stderr, /interrupted save.*render order/i);
+    assert.match(result.stderr, /archive.*studio.*profiles.*references.*captions/i);
+    assert.match(result.stderr, /verified later addition/);
+    assert.doesNotMatch(result.stderr, /Number the existing|reopen the character/);
+    assert.deepEqual(bytes(), before);
+    assert.equal(fal.requests.length, requests);
+  });
+}
+
+test('bound CLI order uses the same character lock as deletion and never sends on contention', P, async () => {
+  const { withCastSaveLock } = await import('../../src/lib/cast-commit.js');
+  const { dir } = await studioSession('bound-locked');
+  const requests = fal.requests.length;
+  await withCastSaveLock(path.join(STUDIO, 'characters'), async () => {
+    const result = await runCli('src/cli/cast-images.js', ['--draft', dir, '--views', 'back', '--hero', 'i001'], { env: env() });
+    assert.equal(result.code, 1, result.stderr);
+    assert.match(result.stderr, /\.saves.lock/);
+    assert.deepEqual(fs.readdirSync(path.join(dir, 'batches')), []);
+  });
+  assert.equal(fal.requests.length, requests);
+});
+
+test('bound CLI preserves an intact session and a pre-Studio extension without a revision', P, async () => {
+  for (const legacy of [false, true]) {
+    const slug = legacy ? 'earlier-extension' : 'registered-extension';
+    const { dir } = await studioSession(slug, { legacy });
+    const requests = fal.imageJobs.length;
+    const paid = await runCli('src/cli/cast-images.js', ['--draft', dir, '--views', 'back', '--hero', 'i001'], { env: env() });
+    assert.equal(paid.code, 0, paid.stderr);
+    assert.equal(fal.imageJobs.length, requests + 1);
+    const saved = await runCli(SCRIPT, ['commit', '--draft', dir], { env: env() });
+    assert.equal(saved.code, 0, saved.stderr);
+    assert.equal(jsonTail(saved.stdout).mode, 'append');
+    assert.equal(fs.existsSync(path.join(REFS, slug + '-02.png')), true);
+  }
+});
+
+async function reserveNextSlot(slug, { promotion = true, registered = true } = {}) {
+  const cd = await import('../../src/lib/cast-draft.js');
+  const { writeCharacterMeta, planCommit } = await import('../../src/lib/cast-commit.js');
+  const session = await studioSession(slug);
+  const source = readDraft(session.dir);
+  const stopped = await seededDraft(slug, 3);
+  const draft = readDraft(stopped.dir);
+  draft.kind = 'extend';
+  draft.target = { ...source.target };
+  if (promotion) {
+    draft.target.promote = { draftId: session.id, imageId: 'i003' };
+    draft.selection = { ...draft.selection, hero: 'i003', views: [] };
+  } else {
+    draft.images[0] = source.images[0];
+    draft.selection = { ...draft.selection, hero: 'i001', views: ['i003'] };
+  }
+  const plan = await planCommit({ draft, draftDir: stopped.dir, refsDir: REFS, profilesDir: PROFILES, studioDir: STUDIO });
+  assert.deepEqual(plan.files.map(fileName), [slug + '-02.png']);
+  draft.commit = { slug, name: slug, mode: 'append', files: plan.files, startedAt: new Date().toISOString() };
+  draft.status = 'committing';
+  await cd.writeDraft(stopped.dir, draft);
+  if (registered) await writeCharacterMeta(path.join(STUDIO, 'characters'), { slug, draftIds: [stopped.id] });
+  return { session, stopped };
+}
+
+for (const action of ['commit', 'order']) {
+  for (const registered of [true, false]) {
+    test('reserved slot: CLI ' + action + ' cannot overtake ' + (registered ? 'a registered' : 'an unlisted') + ' stopped promotion', P, async () => {
+      const slug = 'reserved-' + action + (registered ? '-known' : '-new');
+      const { session, stopped } = await reserveNextSlot(slug, { registered });
+      const original = [session, stopped].map((s) => readDraft(s.dir));
+      const meta = fs.readFileSync(session.meta);
+      const files = refsFor(slug);
+      const requests = fal.requests.length;
+      const result = action === 'commit'
+        ? await runCli(SCRIPT, ['commit', '--draft', session.dir], { env: env() })
+        : await runCli('src/cli/cast-images.js', ['--draft', session.dir, '--views', 'back', '--hero', 'i001'], { env: env() });
+      assert.equal(result.code, 1, result.stderr);
+      assert.match(result.stderr, /finish|mid-save/i);
+      assert.deepEqual([session, stopped].map((s) => readDraft(s.dir)), original);
+      assert.deepEqual(fs.readFileSync(session.meta), meta);
+      assert.deepEqual(fs.readdirSync(path.join(session.dir, 'batches')), []);
+      assert.deepEqual(refsFor(slug), files);
+      assert.equal(fal.requests.length, requests);
+    });
+  }
+}
+
+test('reserved slot: the same stopped append may resume, while a different draft is refused', P, async () => {
+  const slug = 'reserved-resume';
+  const { session, stopped } = await reserveNextSlot(slug, { promotion: false });
+  const denied = await runCli(SCRIPT, ['commit', '--draft', session.dir], { env: env() });
+  assert.equal(denied.code, 1, denied.stderr);
+  assert.match(denied.stderr, /finish|mid-save/i);
+  const restored = await runCli(SCRIPT, ['commit', '--draft', stopped.dir], { env: env() });
+  assert.equal(restored.code, 0, restored.stderr);
+  assert.equal(readDraft(stopped.dir).status, 'committed');
+  assert.deepEqual(fs.readFileSync(path.join(REFS, slug + '-02.png')), fs.readFileSync(path.join(stopped.dir, 'images/i003.png')));
+});
+
+test('reserved slot: the shared scan skips bad entries, observes exemptions and distinguishes reopening from writing', P, async () => {
+  const { interruptedSave } = await import('../../src/lib/cast-binding.js');
+  const scan = (studio, slug, ...opts) => interruptedSave(studio, slug, ...opts);
+  const root = path.join(TMP, 'scan-studio');
+  const drafts = path.join(root, 'drafts');
+  assert.equal(await scan(root, 'ann'), null);
+  fs.mkdirSync(drafts, { recursive: true });
+  const id = (n) => '20261212-120000-000' + n;
+  const data = (n, extra = {}) => JSON.stringify({
+    v: 1, id: id(n), status: 'committing', kind: 'extend', commit: { slug: 'ann' }, ...extra,
+  });
+  const write = (n, bytes) => {
+    const dir = path.join(drafts, id(n));
+    fs.mkdirSync(dir, { recursive: true });
+    if (bytes) fs.writeFileSync(path.join(dir, 'draft.json'), bytes);
+    return dir;
+  };
+  write(1);
+  write(2, '{bad');
+  write(3, data(8));
+  const outside = path.join(TMP, 'elsewhere');
+  fs.mkdirSync(outside);
+  fs.writeFileSync(path.join(outside, 'draft.json'), data(4));
+  fs.symlinkSync(outside, path.join(drafts, id(4)), 'dir');
+  fs.writeFileSync(path.join(outside, 'other.json'), data(5));
+  fs.symlinkSync(path.join(outside, 'other.json'), path.join(write(5), 'draft.json'));
+  write(6, data(6, { status: 'open' }));
+  assert.equal(await scan(root, 'ann'), null);
+  write(7, data(7));
+  assert.equal(await scan(root, 'ann'), id(7));
+  assert.equal(await scan(root, 'anne'), null);
+  assert.equal(await scan(root, 'ann', new Set([id(7)])), null);
+  assert.equal(await scan(root, 'ann', new Set(), true), null, 'the generator can reopen an ordinary append');
+  write(8, data(8, { target: { promote: { draftId: id(6) } } }));
+  assert.equal(await scan(root, 'ann', new Set(), true), id(8));
+  write(9, data(9, { kind: 'scratch' }));
+  assert.equal(await scan(root, 'ann', new Set([id(8)]), true), id(9));
+});
+
+async function stopCreate(slug) {
+  const cd = await import('../../src/lib/cast-draft.js');
+  const { planCommit } = await import('../../src/lib/cast-commit.js');
+  const { dir, id } = await seededDraft(slug, 1);
+  const draft = readDraft(dir);
+  draft.selection = { ...draft.selection, hero: 'i001', views: [] };
+  const plan = await planCommit({ draft, draftDir: dir, refsDir: REFS, profilesDir: PROFILES, studioDir: STUDIO });
+  draft.commit = { slug, name: slug, mode: 'create', files: plan.files, profileFile: plan.profile.to, startedAt: new Date().toISOString() };
+  draft.status = 'committing';
+  await cd.writeDraft(dir, draft);
+  return { dir, id };
+}
+
+test('reserved names: manual writes without an owner and future prefix claims respect recorded plans', P, async () => {
+  const { interruptedSave } = await import('../../src/lib/cast-binding.js');
+  const slug = 'held-prefix';
+  const { stopped } = await reserveNextSlot(slug);
+  const scan = (owner, claiming, refs) => interruptedSave(STUDIO, owner, new Set(), false, claiming, refs);
+  assert.equal(await scan(slug + '-02', true), stopped.id, 'a profile with this slug would own the reserved image');
+  assert.equal(await scan('held', true), null, 'a shorter prefix cannot take it');
+  assert.equal(await scan(null, false, [slug + '-02']), stopped.id);
+  assert.equal(await scan(null, false, [slug + '-02.jpg']), stopped.id);
+  assert.equal(await scan(null, false, [slug + '-03']), null);
+  const pending = await stopCreate('waiting-02');
+  assert.equal(await scan('waiting', false, ['waiting-01']), null);
+  assert.equal(await scan('waiting', false, [{ to: path.join(REFS, 'waiting-02.png') }]), pending.id);
+  assert.equal(await scan(null, false, ['waiting-02-01']), pending.id);
+  assert.equal(await scan(null, false, ['waiting-02-03']), pending.id, 'the stopped creator would own it');
+  assert.equal(await scan('waiting-02-jr', false, ['waiting-02-jr-01']), null, 'the new profile would not own a longer slug’s references');
+});
+
+for (const action of ['order', 'commit']) {
+  for (const incoming of ['creation', 'append']) {
+    test('reserved names: CLI ' + action + ' refuses ' + incoming + ' across an interrupted prefix conflict', P, async () => {
+      const slug = 'claimed-' + action + '-' + incoming;
+      let dir;
+      let pending;
+      if (incoming === 'creation') {
+        pending = (await reserveNextSlot(slug)).stopped;
+        dir = (await seededDraft(slug + '-02', 1)).dir;
+      } else {
+        dir = (await studioSession(slug)).dir;
+        pending = await stopCreate(slug + '-02');
+      }
+      const requests = fal.requests.length;
+      const files = refsFor(slug);
+      const before = readDraft(dir);
+      const stopped = readDraft(pending.dir);
+      const order = incoming === 'creation' ? ['--looks', '--count', '1'] : ['--views', 'back', '--hero', 'i001'];
+      const result = action === 'commit'
+        ? await runCli(SCRIPT, ['commit', '--draft', dir, '--hero', 'i001'], { env: env() })
+        : await runCli('src/cli/cast-images.js', ['--draft', dir, ...order], { env: env() });
+      assert.equal(result.code, 1, result.stderr);
+      assert.match(result.stderr, /finish|mid-save/i);
+      assert.deepEqual(readDraft(dir), before);
+      assert.deepEqual(readDraft(pending.dir), stopped);
+      assert.deepEqual(fs.readdirSync(path.join(dir, 'batches')), []);
+      assert.deepEqual(refsFor(slug), files);
+      assert.equal(fs.existsSync(path.join(PROFILES, slug + '-02.md')), false);
+      assert.equal(fal.requests.length, requests);
+    });
+  }
+}
+
+test('reserved names: a stopped initial create can complete its own files without blocking itself', P, async () => {
+  const slug = 'own-create';
+  const { dir } = await stopCreate(slug);
+  const saved = await runCli(SCRIPT, ['commit', '--draft', dir], { env: env() });
+  assert.equal(saved.code, 0, saved.stderr);
+  assert.equal(readDraft(dir).status, 'committed');
+  assert.deepEqual(refsFor(slug), ['own-create-01.png', 'own-create-01.txt']);
+});
+
+test('reserved names: --new refuses a reserved slug before creating a stranded draft', P, async () => {
+  const slug = 'new-reservation';
+  await reserveNextSlot(slug);
+  const requests = fal.requests.length;
+  const drafts = listing(path.join(STUDIO, 'drafts'));
+  const denied = await runCli('src/cli/cast-images.js', [
+    '--new', '--name', slug + '-02', '--description', 'Bakes bread.', '--count', '1',
+  ], { env: env() });
+  assert.equal(denied.code, 1, denied.stderr);
+  assert.match(denied.stderr, /finish|mid-save/i);
+  assert.equal(fal.requests.length, requests);
+  assert.deepEqual(listing(path.join(STUDIO, 'drafts')), drafts);
+});
+
+for (const action of ['order', 'commit']) {
+  for (const legacy of [false, true]) {
+    test('reserved source: CLI ' + action + ' with a shorter ' + (legacy ? 'legacy' : 'registered') + ' slug', P, async () => {
+      const slug = 'short-' + action + (legacy ? '-old' : '-studio');
+      const { dir, ref } = await studioSession(slug, { legacy });
+      const incoming = slug + '-marie';
+      const pending = await stopCreate(incoming);
+      const file = incoming + '-01.png';
+      fs.renameSync(ref, path.join(REFS, file));
+      const draft = readDraft(dir);
+      draft.target.heroRef = draft.images[0].provenance.origin = file;
+      draft.target.existingRefs = [file];
+      if (!legacy) {
+        const { createHash } = await import('node:crypto');
+        draft.target.revision = createHash('sha256').update(JSON.stringify([[file, draft.images[0].provenance.sha256]])).digest('hex');
+      }
+      const { writeDraft } = await import('../../src/lib/cast-draft.js');
+      await writeDraft(dir, draft);
+      const before = readDraft(dir);
+      const requests = fal.requests.length;
+      const result = action === 'commit'
+        ? await runCli(SCRIPT, ['commit', '--draft', dir], { env: env() })
+        : await runCli('src/cli/cast-images.js', ['--draft', dir, '--views', 'back', '--hero', 'i001'], { env: env() });
+      assert.equal(result.code, 1, result.stderr);
+      assert.match(result.stderr, /finish|mid-save/i);
+      assert.deepEqual(readDraft(dir), before);
+      assert.equal(readDraft(pending.dir).status, 'committing');
+      assert.equal(fal.requests.length, requests);
+    });
+  }
+}

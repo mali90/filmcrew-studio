@@ -34,11 +34,16 @@ function staleAfter(event: GlobalEvent): QueryKey[] {
   switch (event.type) {
     // A reconnect supplies only the queue. Saves and deletions while disconnected
     // are never replayed, so an open Cast page must read both halves again.
-    case 'snapshot': return [['cast-characters'], ['cast-drafts']];
+    case 'snapshot': return [['cast-characters'], ['cast-drafts'], ['cast-history'], ['cast-references']];
+    case 'cast-changed':
+      return [['cast-characters'], ['cast-references'], event.slug ? ['cast-history', event.slug] : ['cast-history']];
     case 'run-status': return [['runs']];
     case 'cast-status': {
       // saved, it goes from "In progress" into the cast: with the old roster it would be in neither
-      const roster = event.status === 'committing' || event.status === 'committed' ? [['cast-characters']] : [];
+      const saved = event.status === 'committing' || event.status === 'committed';
+      const roster = saved || event.slug ? [['cast-characters']] : [];
+      if (event.slug) roster.push(['cast-history', event.slug]);
+      if (saved) roster.push(['cast-references']);
       return [['cast-drafts'], ...roster, ...page, ...text]; // its card on the Cast page, its own page
     }
     case 'job-status': // (the draft's own change is announced as cast-status)

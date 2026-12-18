@@ -64,15 +64,19 @@ import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import {
-  ACTIVE_BATCH_STATES, BATCH_ID_RE, BATCH_KINDS, DRAFT_ID_RE, IMAGE_ID_RE, LIMITS, MAX_REFS, PROFILE_JOB_RE, SAFE_NAME,
-  createDraft, draftDirFor, draftImagePath, draftOwnFile, draftView, foldJournals, isPidAlive, ledgerTotals,
-  planBatch, profileJobStatus, readDraft, readProfileJournal, setSelection, withDraftLock, withLock, writeDraft, writeRequest,
+  ACTIVE_BATCH_STATES, BATCH_ID_RE, BATCH_KINDS, DRAFT_ID_RE, IMAGE_ID_RE, LIMITS, MAX_DRAFT_IMAGES, MAX_REFS, PROFILE_JOB_RE, SAFE_NAME,
+  createDraft, draftDirFor, draftImagePath, draftOwnFile, draftView, foldJournals, imageSpecsFor, isPidAlive, ledgerTotals,
+  occupiedImageIds, planBatch, profileJobStatus, readDraft, readProfileJournal, setSelection, withDraftLock, withLock, writeDraft, writeRequest,
 } from '../../../src/lib/cast-draft.js';
-import { applyCommit, assertNameFree, characterSlug, planCommit, profileFor } from '../../../src/lib/cast-commit.js';
+import { appendInventory, applyCommit, assertNameFree, characterSlug, planCommit, profileFor, withCastSaveLock, writeCharacterMeta } from '../../../src/lib/cast-commit.js';
 import {
   IMAGE_MODELS, IMAGE_MODEL_IDS, IMAGE_PROVIDERS, IMAGE_PROVIDER_LABELS, defaultImageModel, imageCapsFor, normalizeImageModel,
 } from '../../../src/lib/image-models.js';
-import { STYLE_PRESETS, styleById, viewTextOfPrompt } from '../../../src/lib/cast-prompts.js';
+import { STYLE_PRESETS, VIEWS, styleById, viewTextOfPrompt } from '../../../src/lib/cast-prompts.js';
+import { interruptedSave, unpublishedReferences } from '../../../src/lib/cast-binding.js';
+import { addLocalImage, assertBinding, cacheReferences, characterMeta, readBinding, rememberBinding } from './cast-binding.js';
+import { belongs, digest, historyScope, historySnapshot, imageHash } from './cast-history.js';
+import { prepareUpload } from './cast-upload.js';
 import { IMAGE_PRICES, readEnvVar } from './estimator.js';
 import { estimateImageItems, isUsd } from '../../../src/lib/image-pricing.js';
 
@@ -314,6 +318,7 @@ export function quoteOf(draft, plan) {
     }
     : {
       slot, mode: it.mode, target: it.target, args: it.args, inputs: it.inputs, inputArg: it.inputArg, shape: it.shape,
+      ...(it.inputSha256 ? { inputSha256: it.inputSha256 } : {}),
       role: it.role, view: it.view, parentId: it.parentId, estUsd: it.estUsd,
       ...(r.kind === 'views' ? { takes: takesOf(draft, planned(it)) } : {}),
     }));
@@ -433,6 +438,8 @@ export function createCastService({
   isAlive = isPidAlive, prices = IMAGE_PRICES, log = (line) => console.error(`[cast] ${line}`),
 }) {
   const draftsRoot = path.join(studioDir, 'drafts');
+  const charactersDir = path.join(studioDir, 'characters');
+  const dirs = { profilesDir, refsDir, studioDir };
   const nowIso = () => new Date().toISOString();
 
   // The settings the next CHILD will run with: dotenv's grammar over <envRoot>/.env, with childEnv
@@ -800,6 +807,10 @@ export function createCastService({
   async function viewOf(dir, draft) {
     const urls = await mediaUrls(dir, draft);
     const view = draftView(draft, dir, (abs) => urls.get(abs) ?? null);
+    if (view.target && view.status === 'open') {
+      const reason = restartReason(view);
+      if (reason) view.target.restartReason = reason;
+    }
     const said = (v) => {
       if (typeof v === 'string') return clientText(v);
       if (isPlain(v) && typeof v.message === 'string') return { ...v, message: clientText(v.message) };
@@ -825,7 +836,8 @@ export function createCastService({
   function announce(draft, type = 'draft', extra = {}) {
     const status = { draftId: draft.id, status: draft.status, active: activeCount(draft), updatedAt: draft.updatedAt };
     bus.emit(`cast:${draft.id}`, { type, ...status, ...extra });
-    bus.emit('*', { type: 'cast-status', ...status });
+    const slug = draft.target?.slug ?? draft.commit?.slug;
+    bus.emit('*', { type: 'cast-status', ...status, ...(slug && { slug }) });
   }
 
   // ── writes ───────────────────────────────────────────────────────────────
@@ -835,14 +847,21 @@ export function createCastService({
    * written with updatedAt bumped; a fold that moved on (a finished batch, a lost job) is written as
    * it is, so the next reader starts from it. Returns the client view.
    */
-  function mutate(id, op) {
+  function mutate(id, op, rollback) {
     const dir = dirOf(id);
     return withDraft(id, async () => {
       await assertFolder(dir);
       const { changed, written } = await writeSection(dir, async () => {
         const { raw, draft } = await loadFolded(dir);
-        const next = await op(draft);
-        if (next) return { changed: true, written: await save(dir, next, { now: nowIso() }) };
+        try {
+          const next = await op(draft);
+          if (next) return { changed: true, written: await save(dir, next, { now: nowIso() }) };
+        } catch (err) {
+          // Roll back newly placed files while still holding this writer lock.
+          // A failure serving the response after a successful save never gets here.
+          if (rollback) await rollback();
+          throw err;
+        }
         if (!same(raw, draft)) return { changed: true, written: await save(dir, draft) };
         return { changed: false, written: draft };
       });
@@ -871,6 +890,7 @@ export function createCastService({
   }
 
   const assertOpen = (draft, what) => {
+    if (draft.target?.promote) throw conflict('Finish adding this reference in Studio history.');
     if (draft.status === 'open') return;
     throw conflict(`this draft is ${draft.status} — it can no longer be ${what}`,
       draft.status === 'committed' ? 'it was saved as a character: start a new draft from the Cast page' : 'start a new draft');
@@ -1060,7 +1080,8 @@ export function createCastService({
     const now = nowIso();
     // planBatch re-checks everything a request may not pass: an open draft, two pending batches,
     // 64 images, 7 references, a finished parent, the counts and lengths. Pure: nothing written yet.
-    const plan = planBatch(draft, order, { caps: capsOf(draft, order.kind), prices, now });
+    const occupied = order.kind === 'retrieve' ? undefined : await occupiedImageIds(dir);
+    const plan = planBatch(draft, order, { caps: capsOf(draft, order.kind), prices, now, occupied });
     const { request } = plan;
     // …and the plan must be the one the person was quoted, in full: here, before the request file,
     // before draft.json, before the queue. A body that is the same click, but a draft another tab
@@ -1070,6 +1091,8 @@ export function createCastService({
         'get a new estimate for it (POST …/estimate), check the price, and order again with that quote');
     }
     assertKeyFor(request);
+    const remember = draft.kind === 'extend' && order.kind !== 'retrieve';
+    const target = remember ? { ...draft.target, remembered: true } : draft.target;
     const bid = request.batchId;
     const jobId = `cast:${draft.id}/${bid}`;
     try {
@@ -1084,14 +1107,20 @@ export function createCastService({
     inFlight.add(jobId); // pending from before draft.json lists it, so no read in between ends it
     let written;
     try {
-      written = await save(dir, { ...draft, ...plan.draftPatch, batches }, { now });
+      written = await save(dir, { ...draft, ...plan.draftPatch, ...(remember && { target }), batches }, { now });
     } catch (e) {
       inFlight.delete(jobId); // the request file stays an unlisted orphan: it can never run
       throw e;
     }
     const kind = BATCH_QUEUE_KINDS[order.kind];
     let queued;
+    let savingPreferences = remember;
     try {
+      // Keep the character's previous preferences until both the immutable
+      // request and queued manifest are durable. A failure still precedes
+      // enqueue and takes the same terminal, never-sent path as a queue error.
+      if (remember) await rememberBinding(dirs, written);
+      savingPreferences = false;
       queued = mgr.enqueue({
         runId: jobId, lane: 'cast', kind, script: path.join(root, 'src/cli/cast-images.js'),
         args: ['--draft', dir, '--batch', bid], env: { ...childEnv }, cwd: root,
@@ -1099,6 +1128,7 @@ export function createCastService({
     } catch (e) {
       inFlight.delete(jobId);
       const error = `The image job could not be queued (${oneLine(e?.message ?? e, 200)}) — nothing was sent (no charge).`;
+      if (savingPreferences) written = { ...written, target: draft.target };
       const ended = { ...written, batches: written.batches.map((b) => (b.id === bid ? { ...b, state: 'failed', error, endedAt: nowIso() } : b)) };
       announce(await save(dir, await foldJournals(ended, dir, { isAlive: alive }), { now: nowIso() }));
       throw httpError(500, error, 'see the server log');
@@ -1511,8 +1541,6 @@ export function createCastService({
   }
 
   // ── deleting a character's saved drafts ──────────────────────────────────
-  /** Saved (or being saved) as `slug`: the drafts that go with that character. */
-  const savedAs = (draft, slug) => (draft.status === 'committed' || draft.status === 'committing') && draft.commit?.slug === slug;
 
   /**
    * Whether the character a saved draft was saved as still has its profile — the thing the Cast page
@@ -1520,7 +1548,7 @@ export function createCastService({
    * counts as still there: when in doubt, the draft stays with its character.
    */
   async function characterRemains(draft) {
-    const slug = draft.commit?.slug;
+    const slug = draft.target?.slug ?? draft.commit?.slug;
     if (typeof slug !== 'string' || !/^[a-z0-9][a-z0-9-]{0,63}$/.test(slug)) return true;
     try {
       await fs.promises.lstat(path.join(profilesDir, `${slug}.md`));
@@ -1529,6 +1557,9 @@ export function createCastService({
       return e?.code !== 'ENOENT';
     }
   }
+
+  // Session reopening needs registration order. Lock acquisition needs sorted ids.
+  const registeredIds = (ids) => [...new Set(ids.filter((id) => typeof id === 'string' && DRAFT_ID_RE.test(id)))];
 
   /**
    * The draft ids characters/<slug>.json lists (well-formed ones only — never a path), sorted; [] when
@@ -1541,6 +1572,7 @@ export function createCastService({
       'restore that file (or fix its permissions); if it is not this character\'s history, move it out of the studio');
     let text;
     try {
+      if (!(await fs.promises.lstat(charFile)).isFile()) throw unknown('is not a plain file');
       text = await fs.promises.readFile(charFile, 'utf8');
     } catch (e) {
       if (e.code === 'ENOENT') return [];
@@ -1549,7 +1581,7 @@ export function createCastService({
     let j;
     try { j = JSON.parse(text); } catch (e) { throw unknown(`is not valid JSON (${oneLine(e.message, 120)})`); }
     if (!j || typeof j !== 'object' || j.slug !== slug || !Array.isArray(j.draftIds)) throw unknown('is not this character\'s history (no slug or draftIds of its own)');
-    return [...new Set(j.draftIds.filter((x) => typeof x === 'string' && DRAFT_ID_RE.test(x)))].sort();
+    return registeredIds(j.draftIds).sort();
   }
 
   /** The drafts a character was saved from, as its history lists them: real folders, saved as `slug`. */
@@ -1563,21 +1595,10 @@ export function createCastService({
       if (!st?.isDirectory()) continue; // gone, or a link out of the studio: never followed
       try {
         const d = await readDraft(dir);
-        if (d.id === draftId && savedAs(d, slug)) candidates.push(draftId);
+        if (d.id === draftId && belongs(d, slug)) candidates.push(draftId);
       } catch { /* unreadable: not provably this character's — left alone */ }
     }
     return { charFile, listed, candidates: candidates.sort() };
-  }
-
-  /** The paid images some saved drafts hold, and how many of them never became a reference. */
-  function scopeOf(drafts) {
-    const rows = drafts.map((d) => {
-      const used = new Set((d.commit?.files ?? []).map((f) => f?.imageId).filter(Boolean));
-      const images = (d.images ?? []).length;
-      return { id: d.id, images, references: (d.images ?? []).filter((x) => used.has(x?.id)).length };
-    });
-    const draftImages = rows.reduce((n, r) => n + r.images, 0);
-    return { drafts: rows, draftImages, unused: draftImages - rows.reduce((n, r) => n + r.references, 0) };
   }
 
   /**
@@ -1588,7 +1609,7 @@ export function createCastService({
    */
   async function historyHolds(draft) {
     if (!(await characterRemains(draft))) return false;
-    const slug = draft.commit?.slug;
+    const slug = draft.target?.slug ?? draft.commit?.slug;
     if (typeof slug !== 'string' || !/^[a-z0-9][a-z0-9-]{0,63}$/.test(slug)) return true;
     return (await listedIn(path.join(studioDir, 'characters', `${slug}.json`), slug)).includes(draft.id);
   }
@@ -1610,8 +1631,288 @@ export function createCastService({
     });
   }
 
+  // History reads never hold a writer lock. For Add/Delete, the same calculation
+  // is repeated with the known sessions locked in id order, then the save lock.
+  async function readSessions(slug) {
+    const { candidates } = await savedDraftsOf(slug);
+    const sessions = [];
+    for (const id of candidates) {
+      const dir = dirOf(id);
+      const draft = await withDraft(id, async () => {
+        await assertFolder(dir);
+        return (await loadFolded(dir)).draft;
+      });
+      if (belongs(draft, slug)) sessions.push({ id, dir, draft });
+    }
+    return sessions;
+  }
+
+  // Match Studio history by content: filenames can be reused after unlinking.
+  // Only read the current references if an open session has a finished view.
+  async function waitingViews(slug, filenames) {
+    if (!/^[a-z0-9][a-z0-9-]{0,63}$/.test(slug)) return 0;
+    const meta = await characterMeta(studioDir, slug);
+    if (!meta) return 0;
+    let present;
+    let n = 0;
+    for (const id of registeredIds(meta.draftIds)) {
+      const dir = dirOf(id);
+      await withDraft(id, async () => {
+        await assertFolder(dir);
+        const raw = await readDraft(dir);
+        if (raw.id !== id || raw.status !== 'open' || raw.kind !== 'extend' || raw.target?.promote || !belongs(raw, slug)) return;
+        const { draft } = await loadFolded(dir);
+        for (const image of draft.images) {
+          if (image.role !== 'view' || image.status !== 'done' || !image.file) continue;
+          if (!present) {
+            const { refs } = await readBinding(dirs, slug);
+            present = new Set(refs.filter((ref) => filenames.has(ref.file)).map((ref) => ref.sha256));
+          }
+          const hash = await imageHash(dir, image);
+          if (hash && !present.has(hash)) n++;
+        }
+      }).catch(() => {}); // a missing or damaged session must not hide the rest of the cast
+    }
+    return n;
+  }
+
+  // If the process stopped between writing a promotion plan and registering
+  // it, make that exact transaction discoverable again. This never copies a
+  // reference or commits anything. Only an explicit Add can finish the save.
+  async function recoverPromotion(draft) {
+    const { id, target } = draft;
+    const receipt = target?.promote;
+    if (draft.status !== 'committing' || !receipt || draft.kind !== 'extend') return;
+    const { slug } = target;
+    if (!/^[a-z0-9][a-z0-9-]{0,63}$/.test(slug) || !DRAFT_ID_RE.test(receipt.draftId)
+      || receipt.draftId === id || !IMAGE_ID_RE.test(receipt.imageId)) return;
+    const file = path.join(charactersDir, slug + '.json');
+    if ((await listedIn(file, slug)).includes(id)) return;
+    await holdDrafts([id, receipt.draftId].sort(), async (held) => {
+      const source = held.find((entry) => entry.id === receipt.draftId);
+      const plan = held.find((entry) => entry.id === id);
+      if (!source || !plan || !belongs(source.draft, slug) || source.draft.target?.promote
+        || plan.draft.status !== 'committing' || !same(plan.draft.target, target)
+        || plan.draft.commit?.mode !== 'append' || plan.draft.commit.slug !== slug
+        || plan.draft.commit.files.length !== 1 || plan.draft.commit.files[0].sha256 !== receipt.sha256) return;
+      await withCastSaveLock(charactersDir, async () => {
+        const listed = await listedIn(file, slug);
+        if (!listed.includes(source.id) || listed.includes(id)) return;
+        const image = source.draft.images.find((i) => i.id === receipt.imageId);
+        if (!image || await imageHash(source.dir, image) !== receipt.sha256) return;
+        await assertBinding(dirs, plan.dir, plan.draft);
+        await writeCharacterMeta(charactersDir, { slug, draftIds: [id] });
+      });
+    });
+  }
+
+  // Check reserved names under the same save lock as the impending write.
+  // Even an unowned reference can collide with a profile yet to be placed.
+  async function checkManualEdit(slug, { allow = null, reopening = false, claiming = false, refs = [] } = {}) {
+    if (slug && /^[a-z0-9][a-z0-9-]{0,63}$/.test(slug)) {
+      await listedIn(path.join(charactersDir, slug + '.json'), slug);
+    } else if (!refs.length) return;
+    if (await interruptedSave(studioDir, slug, new Set([allow]), reopening, claiming, refs)) {
+      throw conflict('Finish saving this character’s references before changing them.');
+    }
+  }
+
+  function changedCharacter(slug, deleted = false) {
+    bus.emit('*', { type: 'cast-changed', ...(slug && { slug }), ...(deleted && { deleted: true }) });
+  }
+
+  // A promotion is an append with a single immutable input. Its private draft
+  // stores the ordinary commit journal so interrupted writes resume through the
+  // engine, without altering the source draft, its payment history or selection.
+  async function addReference(slug, body) {
+    checkFields(body, { draftId: 'string!', imageId: 'string!', version: 'string!' }, 'a picture from Studio history');
+    const { draftId, imageId, version } = body;
+    if (!DRAFT_ID_RE.test(draftId) || !IMAGE_ID_RE.test(imageId) || !QUOTE_RE.test(version)) throw bad('Choose a picture from the current Studio history.');
+    if (!/^[a-z0-9][a-z0-9-]{0,63}$/.test(slug)) throw bad('Not a character id.');
+    const stale = () => conflict('The character or its history changed. Check the references and choose the picture again.');
+    return withDraft('character:' + slug, async () => {
+      const { candidates } = await savedDraftsOf(slug);
+      return holdDrafts(candidates, async (held) => {
+        const source = held.find((row) => row.id === draftId && !row.draft.target?.promote && belongs(row.draft, slug));
+        if (!source) throw stale();
+        const image = source.draft.images.find((i) => i.id === imageId);
+        const { binding, summary, hashes, pending } = await historySnapshot(dirs, slug, held);
+        const hash = hashes.get(draftId)?.get(imageId);
+        if (!hash || (image.provenance?.sha256 && hash !== image.provenance.sha256)) throw stale();
+        const receipt = pending?.draft.target.promote;
+        if (receipt) {
+          if (receipt.draftId !== draftId || receipt.imageId !== imageId || receipt.sha256 !== hash
+            || (version !== receipt.version && version !== summary.version)) throw stale();
+        } else {
+          if (version !== summary.version || summary.used[draftId].includes(imageId)) throw stale();
+          if (binding.refs.length >= MAX_REFS) throw conflict('At the 7-image limit — unlink one first.');
+          if (held.some((row) => row.draft.status === 'committing')) throw conflict('Finish the earlier save before adding another reference.');
+        }
+
+        let registered = false;
+        const finish = async (dir, draft) => {
+          const plan = await planCommit({ ...dirs, draft, draftDir: dir, now: nowIso() });
+          if (plan.conflicts.length) throw conflict(plan.conflicts.map((c) => c.reason).join(', '), plan.conflicts.find((c) => c.hint)?.hint);
+          const result = await applyCommit(plan, { draftDir: dir, guard: async (fresh) => {
+            await assertBinding(dirs, dir, fresh);
+            // Even when a source image is replaced with a file of exactly the
+            // same length, neither a stale confirmation nor a stale copy wins.
+            const current = await historySnapshot(dirs, slug, held);
+            if (current.summary.version !== summary.version) throw stale();
+            await checkManualEdit(slug, { allow: fresh.id, refs: [...fresh.target.existingRefs, ...plan.files] });
+          }, register: async (committing) => {
+            // Only a durable, resumable plan belongs in Studio history. No
+            // reference can be placed before the recovery id is registered.
+            await writeCharacterMeta(charactersDir, { slug, draftIds: [committing.id] });
+            registered = true;
+          } });
+          return savedResult({ ...result, files: result.files.map((f) => ({ ...f, imageId })) });
+        };
+        try {
+          if (pending) return await finish(pending.dir, pending.draft);
+          const original = await fs.promises.readFile(await draftImagePath(source.dir, image.file));
+          if (digest(original) !== hash) throw stale();
+          const { draft, draftDir } = await createDraft(studioDir, {
+            kind: 'extend', target: binding.target, brief: binding.brief,
+            model: source.draft.model, custom: source.draft.custom,
+          });
+          return await withDraft(draft.id, async () => {
+            try {
+              return await writeSection(draftDir, async () => {
+                const fresh = (await loadFolded(draftDir)).draft;
+                const copy = await addLocalImage(draftDir, fresh, {
+                  bytes: original, ext: path.extname(image.file), view: image.view, prompt: image.prompt,
+                  role: image.role, origin: draftId + '/' + imageId,
+                });
+                copy.image.provenance.source = image.provenance?.source ?? 'generated';
+                copy.image.provenance.model = image.provenance?.model ?? null;
+                const description = source.draft.selection.descriptions?.[imageId];
+                const written = await save(draftDir, {
+                  ...copy.draft, target: { ...fresh.target, promote: { draftId, imageId, version, sha256: hash } },
+                  selection: { hero: copy.image.id, views: [], descriptions: description ? { [copy.image.id]: description } : {} },
+                }, { now: nowIso() });
+                return finish(draftDir, written);
+              });
+            } finally {
+              // Only an unregistered private working copy is disposable. A
+              // recorded commit must survive a crash or a lost HTTP response.
+              if (!registered) await fs.promises.rm(draftDir, { recursive: true, force: true });
+            }
+          });
+        } finally {
+          changedCharacter(slug); // also reveal a partially written append in other tabs
+        }
+      });
+    });
+  }
+
+  // A cropped or transparent upload keeps both the original and the
+  // prepared copy. Offer a fresh session before that last place traps it.
+  function restartReason(draft) {
+    const left = Math.min(MAX_DRAFT_IMAGES - draft.images.length, 999 - draft.seq.image);
+    if (left <= 0) return 'full';
+    if (left === 1) return 'one-left';
+    return draft.seq.batch >= 999 ? 'orders' : null;
+  }
+
+  /** Reopening a character (also in a second tab) returns the same work. The
+   * character lock serializes registration across processes. Never wait there
+   * on an existing draft's mutex — its writer may be taking that same lock. */
+  async function openExtension({ target: slug, heroRef, replace, expectUpdatedAt }) {
+    const initial = await readBinding(dirs, slug, heroRef);
+    if ((replace !== undefined || expectUpdatedAt !== undefined)
+      && (!DRAFT_ID_RE.test(replace) || !expectUpdatedAt || !initial.draftIds.includes(replace))) {
+      throw bad('Starting a new session needs the current draft and its revision.');
+    }
+    return withDraft(`character:${slug}`, async () => {
+      // Only explicit replacement takes an existing draft's lock, and does
+      // so before taking the save lock. Old work stays in Studio history.
+      const register = (previous) => withCastSaveLock(charactersDir, async () => {
+        const binding = await readBinding(dirs, slug, heroRef);
+        await checkManualEdit(slug, { reopening: true, refs: binding.target.existingRefs });
+        if (binding.revision !== initial.revision) throw conflict('The character changed. Reopen it to check its references.');
+        // A partial copy can restore the exact source set of an older open
+        // session. Finishing the recorded plan always takes precedence.
+        let open;
+        // History is in registration order. A fresh session supersedes a
+        // full one even when the two draft ids share a timestamp.
+        for (const other of registeredIds(binding.draftIds).reverse()) {
+          const dir = dirOf(other);
+          const d = await assertFolder(dir).then(() => readDraft(dir)).catch(() => null);
+          if (d?.id !== other || d.kind !== 'extend' || d.target?.slug !== slug || d.target.promote) continue;
+          if (d.status === 'committing') return other; // finish the exact save that was interrupted
+          if (d.status !== 'open' || d.target.revision !== binding.target.revision) continue;
+          open ??= d;
+        }
+        if (replace) {
+          if (!previous || previous.id !== replace || !binding.draftIds.includes(replace)
+            || previous.target?.slug !== slug || previous.target?.revision !== binding.target.revision
+            || previous.updatedAt !== expectUpdatedAt || !restartReason(previous)) {
+            throw conflict('This session changed or still has room for more work. Reopen it before starting another.');
+          }
+          assertOpen(previous, 'replaced');
+          assertIdle(previous, 'start a new session');
+          // A retry after a lost response returns the already created successor.
+          if (open?.id === replace) open = null;
+        }
+        if (open) {
+          if (heroRef && binding.target.heroRef !== open.target.heroRef) throw conflict('This character already has a draft. Choose a drawing source there.');
+          return open.id;
+        }
+        if (binding.refs.length >= MAX_REFS) throw conflict(`At the ${MAX_REFS}-image limit — unlink one first.`);
+        let chosen;
+        let unavailableModel;
+        try { chosen = chooseModel(binding.model ?? undefined); } catch (e) {
+          if (!binding.model || e.statusCode !== 400) throw e;
+          // Only new sessions may choose a replacement. Existing sessions
+          // keep their own custom endpoints even when Settings changes.
+          chosen = chooseModel();
+          unavailableModel = binding.model;
+        }
+        const { draftDir, draft } = await createDraft(studioDir, { kind: 'extend', ...chosen, target: binding.target, brief: binding.brief });
+        let registered = false;
+        try {
+          await withDraft(draft.id, () => writeSection(draftDir, async () => {
+            const { draft: fresh } = await loadFolded(draftDir);
+            const cached = await cacheReferences(draftDir, fresh, binding);
+            if (unavailableModel) cached.target.unavailableModel = unavailableModel;
+            const written = await save(draftDir, cached, { now: nowIso() });
+            await writeCharacterMeta(charactersDir, { slug, name: binding.target.name, draftIds: [draft.id] });
+            registered = true;
+            announce(written);
+          }));
+        } finally {
+          if (!registered) await fs.promises.rm(draftDir, { recursive: true, force: true });
+        }
+        return draft.id;
+      });
+      const id = replace ? await holdDrafts([replace], ([row]) => register(row?.draft)) : await register();
+      return api.get(id);
+    });
+  }
+
   // ── the methods ──────────────────────────────────────────────────────────
   const api = {
+    // Serialize manual changes with append and deletion. The callback sees
+    // fresh ownership and may refuse an interrupted save before any mutation.
+    async changeCharacter(edit) {
+      const result = await withCastSaveLock(charactersDir, () => edit(checkManualEdit));
+      changedCharacter(result?.slug);
+      return result;
+    },
+    waitingViews,
+    unpublishedReferences: (roster) => unpublishedReferences(studioDir, roster),
+    addReference,
+    async history(slug) {
+      if (!/^[a-z0-9][a-z0-9-]{0,63}$/.test(slug)) throw bad('Not a character id.');
+      const entries = await readSessions(slug);
+      const { summary } = await historySnapshot(dirs, slug, entries);
+      const drafts = [];
+      for (const { dir, draft } of entries) {
+        if (!draft.target?.promote) drafts.push(await viewOf(dir, draft));
+      }
+      return { drafts, ...summary };
+    },
     /** Job ids this service answers for: `cast:<draftId>/<job>` (a ':' is never in a run id). */
     owns: (runId) => typeof runId === 'string' && /^cast:/.test(runId),
 
@@ -1675,7 +1976,15 @@ export function createCastService({
           throw conflict('the draft changed after this order was priced. Nothing was sent and nothing was written.',
             'read the draft again and check the new estimate');
         }
-        return placeOrder(dir, draft, order, { clientToken, quote });
+        if (draft.kind !== 'extend' || order.kind === 'retrieve') {
+          await assertBinding(dirs, dir, draft, order);
+          return placeOrder(dir, draft, order, { clientToken, quote });
+        }
+        return withCastSaveLock(charactersDir, async () => {
+          await checkManualEdit(draft.target.slug);
+          await assertBinding(dirs, dir, draft, order);
+          return placeOrder(dir, draft, order, { clientToken, quote });
+        });
       });
     },
 
@@ -1793,6 +2102,7 @@ export function createCastService({
             return { draft: d, urls: await mediaUrls(dir, d) };
           }));
         } catch { continue; } // not a draft (yet), damaged, or a link: never listed
+        if (draft.target?.promote) continue;
         const images = draft.images ?? [];
         const active = activeCount(draft);
         // A profile the person paid an LLM for (or wrote) is work to come back to, images or not.
@@ -1805,7 +2115,7 @@ export function createCastService({
           .map((img) => (img?.file ? urls.get(path.join(dir, ...img.file.split('/'))) : null))
           .find(Boolean) ?? null;
         rows.push({
-          id: draft.id, kind: draft.kind, status: draft.status, name: draft.brief?.name ?? '', style: draft.brief?.style ?? null,
+          id: draft.id, kind: draft.kind, ...(draft.target && { target: draft.target }), status: draft.status, name: draft.brief?.name ?? '', style: draft.brief?.style ?? null,
           model: draft.model, images: images.length, done: done.length, active, profile: draft.profile?.state ?? 'none',
           cover, totals: ledgerTotals(draft), createdAt: draft.createdAt, updatedAt: draft.updatedAt,
         });
@@ -1820,6 +2130,7 @@ export function createCastService({
       return withDraft(id, async () => {
         await assertFolder(dir);
         const { draft } = await loadFolded(dir);
+        if (draft.target?.promote) throw notFound();
         return { draft: await viewOf(dir, draft) };
       });
     },
@@ -1832,10 +2143,9 @@ export function createCastService({
      */
     async create(body) {
       const b = body ?? {};
-      // Said plainly, before the field check (their bodies carry fields a scratch draft does not take).
-      if (isPlain(b) && (b.kind === 'upload' || b.kind === 'extend')) {
-        throw bad(`${b.kind === 'upload' ? 'starting from your own image' : 'adding views to an existing character'} is not available in this version yet — nothing was written`,
-          'describe the character instead (kind "scratch")');
+      if (isPlain(b) && b.kind === 'extend') {
+        checkFields(b, { kind: 'string!', target: 'string!', heroRef: 'string', replace: 'string', expectUpdatedAt: 'string' }, 'an existing character');
+        return openExtension(b);
       }
       checkFields(b, { kind: 'string', name: 'string', description: 'string', look: 'string', style: 'string|null', model: 'string' }, 'a new draft');
       const kind = b.kind ?? 'scratch';
@@ -1850,6 +2160,76 @@ export function createCastService({
       });
       announce(draft);
       return { draft: await viewOf(draftDir, draft) };
+    },
+
+    /** The complete local change — original, optional prepared copy and selection — is
+     * published as one revision against the draft whose slot the person opened. */
+    async upload(id, input) {
+      const dir = dirOf(id);
+      if (input.view) validateBatchBody({ kind: 'views', heroId: input.heroId, views: [input.view] });
+      if (input.style != null) as400(() => styleById(input.style));
+      const { original, copy } = await prepareUpload(input, { root, bin: envGet('FFMPEG_BIN') });
+      let uploaded;
+      const placed = [];
+      const result = await mutate(id, async (draft) => {
+        assertOpen(draft, 'changed');
+        if (draft.updatedAt !== input.expectUpdatedAt) throw conflict('The draft changed while this image was being chosen. Check the current pictures and choose again.');
+        await assertBinding(dirs, dir, draft);
+        if (draft.images.length + (copy ? 2 : 1) > MAX_DRAFT_IMAGES) throw conflict(`This draft holds at most ${MAX_DRAFT_IMAGES} images.`);
+        let next = draft;
+        let fields = {};
+        let replace;
+        if (input.view) {
+          if (draft.selection.hero !== input.heroId) throw conflict('The chosen look changed. Review the current look first.');
+          // The paid planner's view rules (including pending pictures and capacity),
+          // without needing a model endpoint, a provider key or a paid request.
+          const [spec] = imageSpecsFor(draft, { kind: 'views', heroId: input.heroId, views: [input.view] }).specs;
+          fields = { role: 'view', view: spec.view, parentId: input.heroId, prompt: spec.prompt };
+          replace = draft.selection.views.find((imageId) => {
+            const image = draft.images.find((i) => i.id === imageId);
+            return image?.view === spec.view && (spec.view !== 'custom' || viewTextOfPrompt(image.prompt) === viewTextOfPrompt(spec.prompt));
+          });
+          // Journal arrivals can move the selection before the job's end
+          // event bumps updatedAt. Compare the exact take the picker showed.
+          if ((replace ?? null) !== input.expectImageId) throw conflict('This view changed. Check the current take and choose again.');
+        } else {
+          if (draft.target?.existingRefs?.length) throw conflict('Choose an existing drawing source on this character instead.');
+          assertNoProfileJob(draft, 'wait for the profile before changing the look');
+          next = { ...draft, kind: draft.kind === 'scratch' ? 'upload' : draft.kind,
+            brief: { ...draft.brief, style: input.style === undefined ? draft.brief.style : input.style } };
+        }
+        let added = await addLocalImage(dir, next, { ...original, ...fields });
+        placed.push(added.image.file);
+        if (copy) {
+          const source = added.image.id;
+          added = await addLocalImage(dir, added.draft, { ...copy, ...fields });
+          placed.push(added.image.file);
+          added.image.provenance.originalId = source;
+        }
+        const { image } = added;
+        next = added.draft;
+        uploaded = image.id;
+        if (!input.select) return next;
+        const selection = { ...draft.selection };
+        if (!input.view) {
+          // A newly uploaded look has no matching views yet. The previous
+          // takes stay with their own look and can be chosen again there.
+          selection.hero = image.id;
+          selection.views = [];
+        } else if (replace) selection.views = selection.views.map((v) => v === replace ? image.id : v);
+        else {
+          const rank = (id) => {
+            const view = next.images.find((x) => x.id === id)?.view;
+            const k = VIEWS.findIndex((v) => v.id === view);
+            return k < 0 ? VIEWS.length : k;
+          };
+          selection.views = [...selection.views, image.id].sort((a, b) => rank(a) - rank(b));
+        }
+        return { ...next, selection: setSelection(next, selection) };
+      }, async () => {
+        for (const file of placed) await fs.promises.rm(path.join(dir, file), { force: true });
+      });
+      return { ...result, image: result.draft.images.find((i) => i.id === uploaded) };
     },
 
     /**
@@ -1901,6 +2281,9 @@ export function createCastService({
 
       return mutate(id, async (draft) => {
         assertOpen(draft, 'edited');
+        if (draft.kind === 'extend' && name !== undefined && name !== draft.brief.name) {
+          throw conflict('A bound draft cannot rename its character. Edit the profile on the character page.');
+        }
         if (body.expect) {
           const stored = { ...draft.brief, model: draft.model };
           // The server trims words before saving them. A replay of those words is already done,
@@ -1942,6 +2325,10 @@ export function createCastService({
           const model = chooseModel(modelId);
           next.model = model.model;
           next.custom = model.custom;
+          if (next.target?.unavailableModel) {
+            next.target = { ...next.target };
+            delete next.target.unavailableModel;
+          }
         }
         return next;
       });
@@ -1961,7 +2348,9 @@ export function createCastService({
       return withDraft(id, async () => {
         await assertFolder(dir);
         const { draft } = await loadFolded(dir);
-        const plan = planBatch(draft, body, { caps: capsOf(draft, body.kind), prices });
+        await assertBinding(dirs, dir, draft, body);
+        const occupied = body.kind === 'retrieve' ? undefined : await occupiedImageIds(dir);
+        const plan = planBatch(draft, body, { caps: capsOf(draft, body.kind), prices, occupied });
         return {
           estUsd: plan.estUsd,
           perImage: plan.request.items.map((it) => it.estUsd ?? null),
@@ -1984,7 +2373,7 @@ export function createCastService({
      * it is.
      */
     select(id, body) {
-      dirOf(id);
+      const dir = dirOf(id);
       checkFields(body, { hero: 'string|null!', views: 'array!', descriptions: 'object', expect: 'object' }, 'a selection');
       if (!body.views.every((v) => typeof v === 'string')) throw bad('views must be a list of image ids', 'e.g. ["i004", "i005"]');
       const { expect } = body;
@@ -1994,7 +2383,7 @@ export function createCastService({
           throw bad('expect must be the hero and the views (image ids, in order) this change was worked out from', 'e.g. {"hero": "i003", "views": ["i004", "i005"]} — nothing was written');
         }
       }
-      return mutate(id, (draft) => {
+      return mutate(id, async (draft) => {
         assertOpen(draft, 'changed');
         // Before the new set is judged: against a draft that moved, its refusals would be about something else.
         const { hero = null, views = [] } = draft.selection ?? {};
@@ -2002,7 +2391,13 @@ export function createCastService({
           throw conflict('the chosen look or the set of views changed since this page showed it — nothing was changed',
             `the draft now holds ${hero ? `${[hero, ...views].join(', ')} (the look first)` : 'no chosen look'}: reload it, and make the change again`);
         }
-        return { ...draft, selection: setSelection(draft, { hero: body.hero, views: body.views, descriptions: body.descriptions }) };
+        const next = { ...draft, selection: setSelection(draft, { hero: body.hero, views: body.views, descriptions: body.descriptions }) };
+        if (draft.kind === 'extend') {
+          const source = draft.images.find((i) => i.id === body.hero);
+          next.target = { ...draft.target, heroRef: source?.role === 'existing' ? source.provenance.origin : null };
+          await assertBinding(dirs, dir, next);
+        }
+        return next;
       });
     },
 
@@ -2232,7 +2627,7 @@ export function createCastService({
     commit(id, body) {
       const dir = dirOf(id);
       checkFields(body, { expect: 'object!' }, 'a save');
-      checkFields(body.expect, { name: 'string!', style: 'string|null!', hero: 'string!', views: 'array!', descriptions: 'object!', profile: 'string!' }, 'expect');
+      checkFields(body.expect, { name: 'string!', style: 'string|null!', hero: 'string!', views: 'array!', descriptions: 'object!', profile: 'string|null!' }, 'expect');
       const { name: wantName, style, hero, views: wantViews, descriptions: wantDescriptions, profile: wantProfile } = body.expect;
       if (!IMAGE_ID_RE.test(hero)) throw bad(`expect.hero: not an image id (${JSON.stringify(hero).slice(0, 40)})`, 'image ids look like i003');
       if (wantViews.length > MAX_REFS - 1 || !wantViews.every((v) => typeof v === 'string' && IMAGE_ID_RE.test(v))) {
@@ -2241,13 +2636,14 @@ export function createCastService({
       if (!Object.entries(wantDescriptions).every(([k, v]) => IMAGE_ID_RE.test(k) && typeof v === 'string')) {
         throw bad('expect.descriptions must map the saved image ids to the one-line descriptions shown', 'e.g. {"i001": "front, smiling"} — {} when none; nothing was written');
       }
-      if (!/^[0-9a-f]{64}$/.test(wantProfile)) throw bad('expect.profile must be the rev GET …/profile returned for the profile you reviewed', 'nothing was written');
+      if (wantProfile !== null && !/^[0-9a-f]{64}$/.test(wantProfile)) throw bad('expect.profile must be the rev GET …/profile returned for the profile you reviewed', 'nothing was written');
       return withDraft(id, async () => {
         await assertFolder(dir);
         let applying = false;
         try {
           const out = await writeSection(dir, async () => {
             const { raw, draft: folded } = await loadFolded(dir);
+            if (folded.target?.promote) throw conflict('Finish adding this reference in Studio history.');
             // Already saved: the recorded result, whatever runs on the draft now — this path writes
             // nothing, and a saved draft still takes "Check again" on its paid images, which must not
             // turn a repeated save into a 409.
@@ -2257,10 +2653,10 @@ export function createCastService({
               return { status: 200, body: savedResult({ slug: c.slug, files: c.files, profile: c.profileFile, mode: c.mode }) };
             }
             assertIdle(folded, 'save it');
-            if (folded.kind === 'extend') {
-              throw bad('adding views to an existing character is not saved from the web studio in this version yet — nothing was written',
-                `save it from a terminal: npm run cast-draft -- commit --draft ${folded.id}`);
+            if ((folded.kind === 'extend') !== (wantProfile === null)) {
+              throw bad('expect.profile is null only when adding to an existing character.');
             }
+            await assertBinding(dirs, dir, folded);
             const name = String(folded.brief?.name ?? '').trim();
             if (name !== wantName.trim()) {
               throw conflict('the character\'s name changed since this page showed it — nothing was saved',
@@ -2295,10 +2691,15 @@ export function createCastService({
             }
             if (plan.conflicts.length) {
               throw conflict(`cannot save ${plan.name}: ${plan.conflicts.map((c) => c.reason).join('; ')} — nothing was written`,
-                'existing files are never overwritten — rename the character, or move the files named here out of the way');
+                plan.mode === 'append'
+                  ? plan.conflicts.find((c) => c.hint)?.hint ?? 'Check the existing references and their captions before trying again.'
+                  : 'existing files are never overwritten — rename the character, or move the files named here out of the way');
             }
             applying = true;
-            return { status: 201, body: savedResult(await applyCommit(plan, { draftDir: dir })) };
+            return { status: 201, body: savedResult(await applyCommit(plan, { draftDir: dir, guard: async (d) => {
+              await checkManualEdit(plan.slug, { allow: d.id, claiming: !d.target, refs: [...(d.target?.existingRefs ?? []), ...plan.files] });
+              await assertBinding(dirs, dir, d);
+            } })) };
           });
           return out;
         } finally {
@@ -2311,7 +2712,7 @@ export function createCastService({
     /**
      * The studio half of deleting a character (DELETE /api/cast/profiles/:slug in routes/cast.js).
      * The drafts it was SAVED from are those listed in characters/<slug>.json that are real draft
-     * folders whose draft.json says committed (or being committed) as THIS slug — never an open draft,
+     * folders saved or bound to THIS slug, including open sessions — never an unbound open draft,
      * another character's, a link, or anything an id that is not a draft id would point at.
      *
      * Those drafts hold PAID images — the saved references are copies; the looks and views never
@@ -2343,10 +2744,16 @@ export function createCastService({
      * The tombstones are removed after the locks are released.
      * @param {string} slug
      * @param {() => Promise<void>} removeProfile
-     * @param {{draftImages?:unknown}} [o]  the ?draftImages=<n> query value, as received
+     * @param {{draftImages?:unknown, historyVersion?:unknown, abandonRequests?:unknown}} [o]  the ?draftImages=<n> query value, as received
      * @returns {Promise<{draftsDeleted:number, draftImages:number, draftsKept:number}>}
      */
-    async deleteCharacter(slug, removeProfile, { draftImages } = {}) {
+    async deleteCharacter(slug, removeProfile, { draftImages, historyVersion, abandonRequests } = {}) {
+      if (abandonRequests !== undefined && (typeof abandonRequests !== 'string' || !/^[1-9][0-9]*$/.test(abandonRequests))) {
+        throw bad('Confirm the number of recoverable requests before deleting them.');
+      }
+      if (historyVersion !== undefined && (draftImages === undefined || typeof historyVersion !== 'string' || !QUOTE_RE.test(historyVersion))) {
+        throw bad('Confirm both the count and the current Studio history version.');
+      }
       if (typeof slug !== 'string' || !/^[a-z0-9][a-z0-9-]{0,63}$/.test(slug)) throw bad('not a character id', 'lowercase letters, digits and dashes');
       if (draftImages !== undefined && (typeof draftImages !== 'string' || !/^\d{1,5}$/.test(draftImages))) {
         throw bad('draftImages must be the number of draft images the person was shown', `GET /api/cast/profiles/${slug}/drafts says how many — nothing was deleted`);
@@ -2357,7 +2764,7 @@ export function createCastService({
 
       const tombs = await holdDrafts(cascade ? candidates : [], async (held) => {
         // Re-read under the locks: only a draft STILL saved as this slug goes.
-        const targets = held.filter((h) => savedAs(h.draft, slug));
+        const targets = held.filter((h) => belongs(h.draft, slug));
         for (const { draft } of targets) {
           if (draft.status === 'committing') {
             throw conflict(`draft ${draft.id} is still being saved as ${slug} — nothing was deleted`, 'finish that save first (save it again from its page), then delete the character');
@@ -2365,7 +2772,13 @@ export function createCastService({
           assertIdle(draft, `delete ${slug}`);
         }
         // The scope, counted under the locks, against the count the person confirmed.
-        const scope = scopeOf(targets.map((t) => t.draft));
+        const { scope, receipts } = await historyScope(targets);
+        // A paid receipt can be the only thing left in a session. Counting
+        // downloaded images alone cannot authorize throwing that receipt away.
+        if ((receipts.length || abandonRequests !== undefined)
+          && (!historyVersion || Number(abandonRequests) !== receipts.length)) {
+          throw conflict('Studio history has changed or contains recoverable requests. Check again for results or explicitly give up recovery before deleting. Nothing was deleted.');
+        }
         if (cascade && Number(draftImages) !== scope.draftImages) {
           throw conflict(`deleting ${slug} with its drafts deletes the ${scope.drafts.length} draft${scope.drafts.length === 1 ? '' : 's'} it was saved from — ${scope.draftImages} paid image${scope.draftImages === 1 ? '' : 's'}, ${scope.unused} of them never used as a reference — not the ${draftImages} confirmed; nothing was deleted`,
             `show the person that scope, then confirm it: DELETE /api/cast/profiles/${slug}?draftImages=${scope.draftImages} (or leave draftImages out to keep the drafts)`);
@@ -2383,17 +2796,23 @@ export function createCastService({
             throw conflict(`${slug} changed while it was being deleted — a save ${added.length ? `added draft ${added.join(', ')}` : 'changed its history'} — nothing was deleted`,
               'reload the Cast page, check what the character holds now, and delete it again');
           }
+          if (historyVersion !== undefined) {
+            const { summary } = await historySnapshot(dirs, slug, targets);
+            if (summary.version !== historyVersion || summary.draftImages !== Number(draftImages)) {
+              throw conflict('The character or Studio history changed. Nothing was deleted. Review it and confirm again.');
+            }
+          }
           // A save of this slug that stopped before writing the character file is listed nowhere —
           // and resumed later, it would bring the character back. Every save holds this lock while it
           // runs, so a draft `committing` here is one that stopped.
-          const held = new Set(targets.map((t) => t.id));
-          for (const name of await fs.promises.readdir(draftsRoot).catch(() => [])) {
-            if (!DRAFT_ID_RE.test(name) || held.has(name)) continue;
-            const d = await readDraft(dirOf(name)).catch(() => null);
-            if (d?.status === 'committing' && d.commit?.slug === slug) {
-              throw conflict(`draft ${name} is mid-save as ${slug} (its save stopped before it finished) — deleting ${slug} now would let that save bring it back; nothing was deleted`,
-                `finish that save first (save draft ${name} again), then delete the character`);
-            }
+          // An incomplete longer name may have placed its images before
+          // publishing its profile. The current roster alone cannot authorize
+          // removal of those images by a shorter owner.
+          const { refs } = await appendInventory(dirs, slug);
+          const stopped = await interruptedSave(studioDir, slug, new Set(targets.map((t) => t.id)), false, false, refs.map((r) => r.id));
+          if (stopped) {
+            throw conflict(`draft ${stopped} is mid-save as ${slug} or has reserved one of its references — nothing was deleted`,
+              `finish that save first (save draft ${stopped} again), then delete the character`);
           }
           const moved = [];
           // Back where they were, newest first; each draft's writer lock is still held (it moved with
@@ -2459,6 +2878,7 @@ export function createCastService({
         bus.emit(`cast:${id}`, { type: 'draft', ...status });
         bus.emit('*', { type: 'cast-status', ...status });
       }
+      changedCharacter(slug, true);
       return { draftsDeleted: tombs.gone.length, draftImages: tombs.scope.draftImages, draftsKept: kept };
     },
 
@@ -2470,13 +2890,8 @@ export function createCastService({
      */
     async characterDrafts(slug) {
       if (typeof slug !== 'string' || !/^[a-z0-9][a-z0-9-]{0,63}$/.test(slug)) throw bad('not a character id', 'lowercase letters, digits and dashes');
-      const { candidates } = await savedDraftsOf(slug);
-      const drafts = [];
-      for (const id of candidates) {
-        const d = await withDraft(id, async () => (await loadFolded(dirOf(id))).draft).catch(() => null);
-        if (d && savedAs(d, slug)) drafts.push(d);
-      }
-      return { slug, ...scopeOf(drafts) };
+      const { scope } = await historyScope(await readSessions(slug));
+      return { slug, ...scope };
     },
 
     /**
@@ -2486,7 +2901,8 @@ export function createCastService({
     discard(id, body) {
       dirOf(id);
       noBody(body, 'a discard');
-      return mutate(id, (draft) => {
+      return mutate(id, async (draft) => {
+        if (draft.kind === 'extend' && await historyHolds(draft)) throw conflict('This draft belongs to the character’s Studio history.');
         if (draft.status === 'discarded') return undefined;
         if (draft.status !== 'open') {
           throw conflict(`this draft is ${draft.status} — it cannot be discarded`,
@@ -2520,7 +2936,7 @@ export function createCastService({
         const tomb = path.join(draftsRoot, `.${id}.deleted-${process.pid}-${Date.now()}`);
         await writeSection(dir, async () => {
           const { draft } = await loadFolded(dir);
-          if (draft.status === 'committing' || (draft.status === 'committed' && await historyHolds(draft))) {
+          if (draft.status === 'committing' || ((draft.status === 'committed' || draft.kind === 'extend') && await historyHolds(draft))) {
             throw conflict(`this draft is ${draft.status} — a saved draft goes with its character`, 'delete the character on the Cast page to remove it');
           }
           assertIdle(draft, 'delete it');
@@ -2633,7 +3049,7 @@ export function createCastService({
       for (const name of names) {
         try {
           if (TOMBSTONE_RE.test(name)) await fs.promises.rm(path.join(draftsRoot, name), { recursive: true, force: true });
-          else if (DRAFT_ID_RE.test(name)) await settle(name);
+          else if (DRAFT_ID_RE.test(name)) await recoverPromotion(await settle(name));
         } catch (e) {
           log(`draft ${name}: not recovered — ${e.message}`);
         }

@@ -2,9 +2,9 @@
 // server's {error, hint} body — surfaces verbatim in the UI's error states.
 import type {
   ApproveBody, CastBatchBody, CastCancelResult, CastCommitExpect, CastCommitResult, CastDeleteResult, CastDraft, CastDraftRow,
-  CastDraftStatus, CastEstimate, CastImageModelsResponse, CastOrderBody, CastOrderResult, CastProfileBody, CastProfileDraftResult, CastProfileExpect, CastProfileSaved, CastProfileView, CastSelectionBody,
+  CastDraftStatus, CastEstimate, CastHistory, CastImage, CastImageModelsResponse, CastOrderBody, CastOrderResult, CastProfileBody, CastProfileDraftResult, CastProfileExpect, CastProfileSaved, CastProfileView, CastSelectionBody,
   CharactersResponse, CliStatus, CreateRunBody, DoctorReport, EnvironmentsResponse, Estimate, EstimateParams,
-  CreateCastDraftBody, InstallCliEvent, ModelsResponse, PatchCastDraftBody, PromptView, PromptsResponse, ReferencesList, RerenderJobBody, RerenderJobResult,
+  CreateCastDraftBody, ExtendCastDraftBody, UploadCastImageOptions, InstallCliEvent, ModelsResponse, PatchCastDraftBody, PromptView, PromptsResponse, ReferencesList, RerenderJobBody, RerenderJobResult,
   RunDetail, RunSummary, SetPromptBody, SetupStatus, UpscaleProvider, VoicesList,
 } from '../../../shared/api-types';
 
@@ -22,7 +22,7 @@ export class ApiClientError extends Error {
 
 async function req<T>(path: string, init?: RequestInit): Promise<T> {
   const res = await fetch(`${BASE}${path}`, {
-    headers: init?.body ? { 'content-type': 'application/json' } : undefined,
+    headers: init?.body && !(init.body instanceof FormData) ? { 'content-type': 'application/json' } : undefined,
     ...init,
   });
   const body = res.status === 204 ? null : await res.json().catch(() => null);
@@ -42,6 +42,26 @@ type Outlives = { keepalive?: boolean };
 // draft id must reach that route (and its refusal), never resolve to a different one.
 const draftPath = (id: string, rest = '') => `/cast/drafts/${encodeURIComponent(id)}${rest}`;
 
+/** Include recoverable only after a separate decision to give up those requests. */
+export type HistoryConfirmation = Pick<CastHistory, 'draftImages' | 'version' | 'recoverable'>;
+const isCount = (n: number) => Number.isSafeInteger(n) && n >= 0;
+const validConfirmation = ({ draftImages, version, recoverable = 0 }: HistoryConfirmation) =>
+  typeof version === 'string' && /^[a-f0-9]{64}$/.test(version) && isCount(draftImages) && isCount(recoverable);
+
+// A missing count is safe only when no draft has a receipt for Check again.
+// Count the images once, even if a later retrieval batch also lists their IDs.
+function matchesReceipts({ drafts, recoverable = 0 }: CastHistory) {
+  let count = 0;
+  for (const draft of drafts) {
+    if (!Array.isArray(draft?.images) || !Array.isArray(draft.batches)) return false;
+    for (const image of draft.images) {
+      if (!image || typeof image !== 'object') return false;
+      if (image.status === 'abandoned' && image.provenance?.requestId) count++;
+    }
+  }
+  return count === recoverable;
+}
+
 export const api = {
   health: () => get<{ ok: boolean; bootId: string; setupComplete: boolean }>('/health'),
   quitApp: () => post<{ ok: boolean }>('/app/quit'),
@@ -57,9 +77,9 @@ export const api = {
   envWrite: (updates: Record<string, string>) => post<{ written: string[] }>('/settings/env', { updates }),
   // `resolution` is the DEFAULT backend's effective tier (read off the knob that backend's model
   // actually uses); `resolutions` carries every model's, keyed by model id, for per-model pickers.
-  defaults: () => get<{ backend: string; aspect: string; resolution: string; resolutions: Record<string, string>; seedanceResolution: string }>('/settings/defaults'),
+  defaults: () => get<{ backend: string; aspect: string; resolution: string; resolutions: Record<string, string>; seedanceResolution: string; imageModel?: string | null }>('/settings/defaults'),
   /** `resolution` is written to the knob of `d.backend`'s model (or the saved default backend's). */
-  saveDefaults: (d: { backend?: string; aspect?: string; resolution?: string; seedanceResolution?: string }) => post<{ written: string[] }>('/settings/defaults', d),
+  saveDefaults: (d: { backend?: string; aspect?: string; resolution?: string; seedanceResolution?: string; imageModel?: string }) => post<{ written: string[] }>('/settings/defaults', d),
   doctor: () => post<DoctorReport>('/doctor'),
   storage: () => get<{ runs: { bytes: number; count: number }; out: { bytes: number; count: number } }>('/storage'),
 
@@ -149,8 +169,30 @@ export const api = {
   createProfile: (body: { name: string; description?: string }) => post<{ slug: string }>('/cast/profiles', body),
   updateProfile: (slug: string, body: { name?: string; description: string }) =>
     req<{ slug: string }>(`/cast/profiles/${slug}`, { method: 'PUT', body: JSON.stringify(body) }),
-  deleteProfile: (slug: string, deleteRefs = false) =>
-    del<{ deleted: string; refsDeleted: number }>(`/cast/profiles/${slug}${deleteRefs ? '?deleteRefs=1' : ''}`),
+  deleteProfile: async (slug: string, deleteRefs = false, history?: HistoryConfirmation) => {
+    const query = new URLSearchParams();
+    if (deleteRefs) query.set('deleteRefs', '1');
+    if (history !== undefined) {
+      if (!history || !validConfirmation(history)) throw new Error('Check Studio history before deleting this character.');
+      query.set('draftImages', String(history.draftImages));
+      query.set('historyVersion', history.version);
+      if (history.recoverable) query.set('abandonRequests', String(history.recoverable));
+    }
+    return del<{ deleted: string; refsDeleted: number }>(`/cast/profiles/${encodeURIComponent(slug)}${query.size ? `?${query}` : ''}`);
+  },
+  castHistory: async (slug: string) => {
+    const history = await get<CastHistory>(`/cast/profiles/${encodeURIComponent(slug)}/history`);
+    if (!Array.isArray(history?.drafts) || !validConfirmation(history) || !matchesReceipts(history)
+      || !Array.isArray(history.refs) || !history.refs.every((r) => typeof r === 'string' && r.length > 0)
+      || new Set(history.refs).size !== history.refs.length
+      || ![history.generated, history.uploads, history.unused].every(isCount)
+      || history.generated + history.uploads !== history.draftImages || !history.used) {
+      throw new Error('Studio history was incomplete. Try reading it again.');
+    }
+    return history;
+  },
+  addCastReference: (slug: string, source: { draftId: string; imageId: string; version: string }) =>
+    post<CastCommitResult>(`/cast/profiles/${encodeURIComponent(slug)}/references`, source),
   environments: () => get<EnvironmentsResponse>('/environments'),
   createEnvironment: (body: { name: string; description?: string }) => post<{ slug: string }>('/environments', body),
   updateEnvironment: (slug: string, body: { description: string }) =>
@@ -160,7 +202,25 @@ export const api = {
   // ── The cast creator (web/server/routes/cast-drafts.js) ──
   castImageModels: () => get<CastImageModelsResponse>('/cast/image-models'),
   castDrafts: (status?: CastDraftStatus) => get<{ drafts: CastDraftRow[] }>(`/cast/drafts${status ? `?status=${status}` : ''}`),
-  createCastDraft: (body: CreateCastDraftBody) => post<{ draft: CastDraft }>('/cast/drafts', body),
+  createCastDraft: (body: CreateCastDraftBody | ExtendCastDraftBody) => post<{ draft: CastDraft }>('/cast/drafts', body),
+  uploadCastImage: async (id: string, file: File, options: UploadCastImageOptions) => {
+    const { consent, expectUpdatedAt, view, heroId, select, style } = options;
+    const form = new FormData();
+    form.append('consent', String(consent));
+    form.append('expectUpdatedAt', expectUpdatedAt);
+    if (view) for (const [key, value] of Object.entries(view)) if (value != null) form.append(key, value);
+    if (heroId) form.append('heroId', heroId);
+    if (view) form.append('expectImageId', options.expectImageId ?? '');
+    if (select != null) form.append('select', String(select));
+    if (style !== undefined) form.append('style', style ?? '');
+    form.append('file', file);
+    const result = await req<{ draft: CastDraft; image: CastImage }>(draftPath(id, '/uploads'), { method: 'POST', body: form });
+    if (result?.draft?.id !== id || !result.draft.updatedAt || !result.image?.id
+      || !result.draft.images?.some((i) => i.id === result.image.id)) {
+      throw new Error('The upload response was incomplete. Check the draft before trying again.');
+    }
+    return result;
+  },
   castDraft: async (id: string) => {
     const result = await get<{ draft: CastDraft }>(draftPath(id));
     // An unreadable success is no answer at all. In particular, never count it as

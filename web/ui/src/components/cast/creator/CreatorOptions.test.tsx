@@ -123,3 +123,12 @@ describe('CreatorOptions', () => {
     }
   });
 });
+
+it('offers just model and provider for a single edit or a batch of views', async () => {
+  const onModel = vi.fn();
+  render(<CreatorOptions models={BOTH} model={BOTH.default} onModel={onModel} />);
+  await userEvent.click(screen.getByRole('button', { name: 'Options' }));
+  expect(screen.queryByText(/looks per batch/i)).not.toBeInTheDocument();
+  await userEvent.click(screen.getByRole('radio', { name: 'Segmind' }));
+  expect(onModel).toHaveBeenCalledWith('gpt-image-2.6-sunburst@segmind');
+});
