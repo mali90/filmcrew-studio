@@ -48,6 +48,16 @@ beforeEach(() => { restoreStorage = installStorage(PAID_CONFIRMED); });
 afterEach(() => restoreStorage());
 
 describe('CastCreator — discarding the draft', () => {
+  it('also confirms the numbered profile answers in the draft on screen', async () => {
+    const profileVersion = '2'.repeat(64);
+    const seen = recordRequests();
+    await open(makeCastDraft({ profileVersion }));
+    const box = await dialog();
+    await userEvent.click(within(box).getByRole('button', { name: 'Discard draft' }));
+    await arrivedAt('/cast');
+    expect(new URLSearchParams(sent(seen)[0]).get('profileVersion')).toBe(profileVersion);
+  });
+
   it('says how many images go and what they cost, and Keep it sends nothing', async () => {
     const seen = recordRequests();
     await open();

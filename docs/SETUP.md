@@ -229,6 +229,8 @@ npm run cast-draft -- commit --draft <draft-id> --hero <image-id> --views <comma
 
 Replace the angle-bracket placeholders with IDs from the command output. `cast-draft` supports `list` and `discard` as well. The image and profile commands can incur provider charges. The standalone image CLI leaves its estimate unknown and records a billed amount when one is available. Use `npm run cast-images -- --draft <draft-id> --retrieve` to recover accepted images with receipts. [Costs](COST.md)
 
+The profile command sends one text request. If the connection drops or the gateway fails, check your provider's usage before trying again. Each successful run writes a new `profile/draft-N.md`. A nonblank `profile/edited.md` takes priority at save, so the terminal command stops before purchase when that edit exists. To replace it, draft the profile from Studio or move the edit somewhere safe before running the command. Wait for an active Studio profile job to finish before changing the style from the terminal.
+
 ### Cast storage
 
 By default, `elements/studio/` holds drafts, source images, job receipts, and character history. It is Git-ignored and outside the render inventory. Saving copies selected pictures to `elements/references/` and creates a profile in `profiles/` for a new character. Keep the Studio directory with your character backups. `CAST_STUDIO_DIR`, `ELEMENTS_REFERENCES_DIR`, and `PROFILES_DIR` can point at different directories. Restart Studio after changing a storage path so the server and its child processes point at the same locations. Keep a custom Studio directory out of version control.

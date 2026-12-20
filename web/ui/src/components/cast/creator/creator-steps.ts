@@ -91,13 +91,13 @@ export function viewsWord(draft: Pick<CastDraft, 'images' | 'selection' | 'targe
 }
 
 /** Where the profile stands, in a word. */
-export function profileWord(draft: Pick<CastDraft, 'profile'> | null): string {
+export function profileWord(draft: Pick<CastDraft, 'profile' | 'profileVersion'> | null): string {
   switch (draft?.profile.state) {
     case 'queued': case 'running': return 'drafting';
     case 'ready': return 'drafted';
     case 'edited': return 'written';
     case 'failed': return 'draft failed';
-    default: return 'optional';
+    default: return draft?.profileVersion ? 'drafted' : 'optional';
   }
 }
 
@@ -120,7 +120,7 @@ export function stepperSteps({ draft, brief, current, previewStyle }: {
     describe: !!brief.description.trim() || (draft?.kind === 'upload' && draft.images.length > 0),
     look: !!draft?.selection.hero,
     views: !!draft && !drawingViews && defaultViewsHeld(draft) === DEFAULT_VIEWS.length,
-    profile: draft?.profile.state === 'ready' || draft?.profile.state === 'edited',
+    profile: draft?.profile.state === 'ready' || draft?.profile.state === 'edited' || (draft?.profile.state === 'none' && !!draft.profileVersion),
     save: draft?.status === 'committed',
   };
   const subs: Record<CreatorStep, string | undefined> = {

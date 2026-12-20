@@ -216,7 +216,7 @@ export function useProfileText(draft: CastDraft, open: boolean): ProfileText {
     text,
     // Read, and not since in vain: after a failed read the text on screen may be an old one. With no file there is
     // nothing to read that could surprise anyone.
-    known: unsent || (!!q.data && !q.isError && !q.failureCount) || !draft.profile.file,
+    known: unsent || (!!q.data && !q.isError && !q.failureCount) || (!draft.profile.file && !draft.profileVersion),
     edit,
     saved: !unsent && !sending,
     current: q.data && !q.isPlaceholderData && !q.error && q.fetchStatus === 'idle' && isReadSince({ work, q }) ? q.data : null,

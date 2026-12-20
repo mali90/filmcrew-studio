@@ -8,6 +8,7 @@ export function RailSummary(props: CharacterSoFar) {
   const { draft, brief } = props;
   const look = shownLook(props);
   const inDoubt = mayHaveBilledLabel(draft?.totals);
+  const hasProfileDraft = !!draft?.profileVersion || !!draft?.profile.drafts.length;
   return (
     <div role="group" aria-label="Character so far, in short" className="flex items-center gap-3 lg:hidden">
       {look ? (
@@ -23,8 +24,9 @@ export function RailSummary(props: CharacterSoFar) {
         <p className="truncate text-caption text-ink-muted">{shownStyle(props)}</p>
       </div>
       <div className="tnum text-right text-caption text-ink-secondary">
-        <p>spent so far: {castSpendLabel(draft?.totals)}</p>
+        <p>{hasProfileDraft && !draft?.totals.submits ? 'No image spend' : `spent so far: ${castSpendLabel(draft?.totals)}`}</p>
         {inDoubt && <p className="text-ink-muted">may have billed: {inDoubt}</p>}
+        {hasProfileDraft && <p className="text-ink-muted">LLM cost separate</p>}
       </div>
     </div>
   );

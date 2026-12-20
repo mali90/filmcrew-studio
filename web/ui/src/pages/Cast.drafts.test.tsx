@@ -48,6 +48,16 @@ const keeper = { slug: 'keeper', name: 'Keeper', description: '# Keeper', refs: 
 const withCharacters = () => server.use(http.get('/api/cast/characters', () => HttpResponse.json({ characters: [keeper], unassigned: { references: [], voices: [] } })));
 
 describe('Cast — drafts in progress', () => {
+  it('explains a standalone profile-only draft without claiming nothing has been purchased', async () => {
+    withCharacters();
+    serveDrafts([makeCastDraftRow({ profileVersion: 'b'.repeat(64), images: 0, done: 0, cover: null,
+      totals: { ...makeCastDraftRow().totals, submits: 0, estUsd: 0, billedUsd: 0 } })]);
+    renderCast();
+    const card = (await screen.findByRole('link', { name: 'Continue Bea (draft)' })).closest('article');
+    expect(card).toHaveTextContent(/profile draft/i);
+    expect(card).not.toHaveTextContent(/nothing yet|\$/);
+  });
+
   it('an open draft is a card back to the creator, with its spend and the API\'s own cover', async () => {
     withCharacters();
     serveDrafts([
@@ -99,7 +109,8 @@ describe('Cast — drafts in progress', () => {
 
   it('discarding from the card names the pictures it counts, confirms all the list showed, and the card goes', async () => {
     withCharacters();
-    const list = serveDrafts([makeCastDraftRow({ images: 11, done: 9, totals: { ...makeCastDraftRow().totals, estUsd: 0.5797, submits: 11 } })]);
+    const profileVersion = '7'.repeat(64);
+    const list = serveDrafts([makeCastDraftRow({ profileVersion, images: 11, done: 9, totals: { ...makeCastDraftRow().totals, estUsd: 0.5797, submits: 11 } })]);
     server.use(http.delete('/api/cast/drafts/:id', ({ params, request }) => {
       list.rows = [];
       return HttpResponse.json({ deleted: String(params.id), images: Number(new URL(request.url).searchParams.get('images')) });
@@ -112,7 +123,7 @@ describe('Cast — drafts in progress', () => {
     expect(dialog, 'two of the eleven never became a picture').toHaveTextContent(/\b9 generated images\b/);
     expect(dialog).toHaveTextContent('≈ $0.58');
     await userEvent.click(within(dialog).getByRole('button', { name: 'Discard draft' }));
-    await waitFor(() => expect(requestsTo(seen, 'DELETE', `/api/cast/drafts/${D}`).map((r) => r.search)).toEqual([`?images=11&done=9&updatedAt=${encodeURIComponent(CAST_AT)}`]));
+    await waitFor(() => expect(requestsTo(seen, 'DELETE', `/api/cast/drafts/${D}`).map((r) => r.search)).toEqual([`?images=11&done=9&updatedAt=${encodeURIComponent(CAST_AT)}&profileVersion=${profileVersion}`]));
     await waitFor(() => expect(screen.queryByRole('link', { name: 'Continue Bea (draft)' })).not.toBeInTheDocument());
     expect(screen.queryByText(textWith('In progress'))).not.toBeInTheDocument();
   });

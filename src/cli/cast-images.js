@@ -53,7 +53,7 @@ import { assertNameFree, withCastSaveLock } from '../lib/cast-commit.js';
 import { assertCliBinding, assertNewReferencesFree } from '../lib/cast-binding.js';
 import { assertImageKeys, hasFalKey, hasSegmindKey, runBatch } from '../lib/image-gen.js';
 import {
-  argReader, assertKnownArgs, assertNoActiveBatches, bad, failAndExit, recordPlanned, printJson, shown, skipDeadRequests,
+  argReader, assertKnownArgs, assertNoActiveBatches, assertNoPendingProfile, bad, failAndExit, recordPlanned, printJson, shown, skipDeadRequests,
 } from '../lib/cast-cli.js';
 
 const USAGE = [
@@ -352,7 +352,13 @@ async function followUpLocked(draftDir, action) {
   // --model and --style re-point the draft before planning, as the web app's PATCH does.
   const model = resolveModel(draft.model);
   if (model !== draft.model) draft = { ...draft, model, custom: customFor(model) };
-  if (args.style !== undefined) draft = { ...draft, brief: { ...draft.brief, style: checkStyle(text('style')) } };
+  if (args.style !== undefined) {
+    const style = checkStyle(text('style'));
+    if (style !== draft.brief.style) {
+      await assertNoPendingProfile(draft, draftDir, 'change the style');
+      draft = { ...draft, brief: { ...draft.brief, style } };
+    }
+  }
   const caps = capsFor(draft.model, draft.custom);
 
   const body = bodyFor(action);

@@ -80,7 +80,7 @@ export default function CastPage() {
             {characters.map((c) => <CharacterCard key={c.slug} character={c} />)}
             <Link
               to="/cast/new"
-              className="flex min-h-[132px] flex-col items-center justify-center gap-2 rounded-r3 border border-dashed border-line-strong text-ink-muted transition-colors hover:border-accent hover:text-ink-secondary"
+              className="flex min-h-[132px] flex-col items-center justify-center gap-2 rounded-r3 border border-dashed border-line-strong text-ink-secondary transition-colors hover:border-accent hover:text-ink"
             >
               <UserPlus size={18} aria-hidden />
               <span className="text-label">New character</span>

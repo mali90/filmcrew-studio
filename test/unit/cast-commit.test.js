@@ -98,6 +98,59 @@ const refsList = (refsDir) => fs.readdirSync(refsDir).sort();
 const basenames = (files) => files.map((f) => path.basename(f.to));
 const charFile = (studio, slug) => path.join(studio, 'characters', `${slug}.json`);
 
+test('create cannot acquire a loose reference before planning or while waiting for the save lock', P, async (t) => {
+  for (const file of ['bea-00.png', 'Bea.jpg', 'bea-spare.webp']) {
+    const s = await setup();
+    t.after(s.cleanup);
+    const original = await planCommit(s.args);
+    assert.deepEqual(original.conflicts, []);
+    fs.writeFileSync(path.join(s.refsDir, file), imgBytes(6));
+    const before = snapshot(s.refsDir, s.profilesDir, s.draftDir);
+    await refuses(() => applyCommit(original), status(409));
+    const now = await planCommit(s.args);
+    assert.ok(now.conflicts.some((c) => c.file === file), file);
+    await refuses(() => applyCommit(now), status(409));
+    assert.deepEqual(snapshot(s.refsDir, s.profilesDir, s.draftDir), before);
+  }
+});
+
+test('matching bytes at an unrecorded destination do not establish ownership', P, async (t) => {
+  const s = await setup();
+  t.after(s.cleanup);
+  const planned = await planCommit(s.args);
+  const hero = planned.files[0];
+  fs.copyFileSync(path.join(s.draftDir, hero.from), hero.to);
+  const before = snapshot(s.refsDir, s.profilesDir, s.draftDir);
+  await refuses(() => applyCommit(planned), status(409));
+  assert.ok((await planCommit(s.args)).conflicts.some((c) => c.file === 'bea-01.png'));
+  assert.deepEqual(snapshot(s.refsDir, s.profilesDir, s.draftDir), before);
+});
+
+for (const placed of [false, true]) {
+  test(`resuming a create rejects extra references ${placed ? 'after' : 'before'} placing the profile`, P, async (t) => {
+    const s = await setup();
+    t.after(s.cleanup);
+    await applyCommit(await planCommit(s.args));
+    const profile = path.join(s.profilesDir, 'bea.md');
+    const expected = fs.readFileSync(profile);
+    fs.rmSync(charFile(s.studio, 'bea'));
+    if (!placed) fs.rmSync(profile);
+    await rewindToCommitting(s.draftDir);
+    const resume = await planCommit({ ...s.args, draft: await cd.readDraft(s.draftDir) });
+    assert.deepEqual(resume.conflicts, []);
+    const extra = path.join(s.refsDir, 'bea-00.png');
+    fs.writeFileSync(extra, imgBytes(6));
+    const before = snapshot(s.refsDir, s.profilesDir, s.draftDir);
+    await refuses(() => applyCommit(resume), status(409));
+    assert.deepEqual(snapshot(s.refsDir, s.profilesDir, s.draftDir), before);
+    assert.equal(fs.existsSync(charFile(s.studio, 'bea')), false);
+    assert.equal((await cd.readDraft(s.draftDir)).status, 'committing');
+    fs.rmSync(extra);
+    assert.equal((await applyCommit(resume)).ok, true);
+    assert.deepEqual(fs.readFileSync(profile), expected);
+  });
+}
+
 // ── create ──────────────────────────────────────────────────────────────────
 test('create: the hero becomes <slug>-01, then the views in selection order; nothing conflicts', P, async () => {
   const s = await setup();

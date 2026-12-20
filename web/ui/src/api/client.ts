@@ -234,7 +234,10 @@ export const api = {
   patchCastDraft: (id: string, body: PatchCastDraftBody, how?: Outlives) =>
     req<{ draft: CastDraft }>(draftPath(id), { method: 'PATCH', body: JSON.stringify(body), ...how }),
   /** Hard delete. `images` is the count the person confirmed: a stale page is a 409, nothing deleted. */
-  deleteCastDraft: (id: string, images: number, done: number, updatedAt: string) => del<CastDeleteResult>(draftPath(id, `?images=${images}&done=${done}&updatedAt=${encodeURIComponent(updatedAt)}`)),
+  deleteCastDraft: (id: string, images: number, done: number, updatedAt: string, profileVersion?: string) => {
+    const version = profileVersion ? `&profileVersion=${encodeURIComponent(profileVersion)}` : '';
+    return del<CastDeleteResult>(draftPath(id, `?images=${images}&done=${done}&updatedAt=${encodeURIComponent(updatedAt)}${version}`));
+  },
   /** Prices a batch; spends nothing and writes nothing. */
   estimateCastBatch: (id: string, body: CastBatchBody) => post<CastEstimate>(draftPath(id, '/estimate'), body),
   /** PAID. The estimate's body plus the quote it returned and one clientToken per click. A plan that

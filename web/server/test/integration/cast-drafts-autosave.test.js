@@ -3,11 +3,96 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
-import { bootCastStudio } from '../helpers/cast-studio.js';
+import path from 'node:path';
+import { bootCastStudio, runCli } from '../helpers/cast-studio.js';
 
 const S = await bootCastStudio({ name: 'cast-autosave', mocks: false });
 test.after(() => S.close());
 const patch = (d, body) => S.api.patch(`/api/cast/drafts/${d.id}`, body);
+
+async function standaloneProfile(draft) {
+  const result = await runCli('src/cli/cast-profile.js', ['--draft', S.draftDir(draft.id)], {
+    ...S.childEnv, CAST_STUDIO_DIR: S.dirs.studio, PROFILES_DIR: S.dirs.profiles,
+    ELEMENTS_REFERENCES_DIR: S.dirs.refs, DOTENV_CONFIG_PATH: S.envFile,
+  });
+  assert.equal(result.code, 0, result.stderr);
+}
+
+test('standalone profile-only work appears in the list without an invented Studio job', async () => {
+  const d = await S.newDraft({ name: 'Dara' });
+  const empty = await S.newDraft({ name: 'Ada' });
+  const listed = async () => (await S.api.get('/api/cast/drafts?status=open')).json().drafts;
+  assert.ok(!(await listed()).some((row) => row.id === d.id));
+  const before = S.draftBytes(d.id);
+  await standaloneProfile(d);
+  fs.writeFileSync(path.join(S.draftDir(empty.id), 'profile', 'draft-2.md'), ' \n');
+  const rows = await listed();
+  const card = rows.find((row) => row.id === d.id);
+  assert.ok(card, 'the CLI answer is work to come back to');
+  assert.equal(card.done, 0);
+  assert.equal(card.totals.submits, 0);
+  assert.match(card.profileVersion, /^[a-f0-9]{64}$/);
+  assert.equal(card.profileVersion, (await S.view(d.id)).profileVersion);
+  assert.ok(!rows.some((row) => row.id === empty.id), 'a blank draft still only has the local template');
+  assert.deepEqual(S.draftBytes(d.id), before);
+  const profile = (await S.api.get(`/api/cast/drafts/${d.id}/profile`)).json();
+  assert.equal(profile.source, 'profile/draft-1.md');
+  assert.match(profile.text, /fake-llm cast profile/);
+  assert.deepEqual((await S.view(d.id)).profile.drafts, []);
+});
+
+test('a standalone profile purchase invalidates a discard with the same manifest, even on redraft', async () => {
+  const d = await S.newDraft({ name: 'Rue' });
+  const confirm = (v) => S.api.del(`/api/cast/drafts/${d.id}?images=0&done=0&updatedAt=${encodeURIComponent(v.updatedAt)}`
+    + (v.profileVersion ? '&profileVersion=' + v.profileVersion : ''));
+  const before = S.draftBytes(d.id);
+  for (let n = 1; n <= 2; n++) {
+    const stale = await S.view(d.id);
+    await standaloneProfile(d);
+    const file = path.join(S.draftDir(d.id), 'profile', `draft-${n}.md`);
+    const answer = fs.readFileSync(file);
+    const refused = await confirm(stale);
+    assert.equal(refused.statusCode, 409, refused.body);
+    assert.deepEqual(fs.readFileSync(file), answer);
+    assert.deepEqual(S.draftBytes(d.id), before);
+    assert.notEqual((await S.view(d.id)).profileVersion, stale.profileVersion);
+  }
+  const latest = await S.view(d.id);
+  assert.equal((await confirm(latest)).statusCode, 200);
+  assert.ok(!fs.existsSync(S.draftDir(d.id)));
+});
+
+test('a replaced numbered answer invalidates deletion even at the same file count and length', async () => {
+  const d = await S.newDraft({ name: 'Anna' });
+  const file = path.join(S.draftDir(d.id), 'profile', 'draft-1.md');
+  fs.writeFileSync(file, 'one');
+  const first = await S.view(d.id);
+  fs.writeFileSync(file + '.tmp', 'two');
+  fs.renameSync(file + '.tmp', file);
+  const second = await S.view(d.id);
+  assert.notEqual(first.profileVersion, second.profileVersion);
+  assert.equal(first.updatedAt, second.updatedAt);
+  const url = `/api/cast/drafts/${d.id}?images=0&done=0&updatedAt=${encodeURIComponent(first.updatedAt)}`;
+  assert.equal((await S.api.del(url + '&profileVersion=' + first.profileVersion)).statusCode, 409);
+  assert.equal(fs.readFileSync(file, 'utf8'), 'two');
+});
+
+test('the profile inventory never follows a linked folder or confirms its deletion', async () => {
+  const d = await S.newDraft({ name: 'Rin' });
+  const link = path.join(S.draftDir(d.id), 'profile');
+  const outside = fs.mkdtempSync(path.join(S.dirs.tmp, 'outside-'));
+  fs.writeFileSync(path.join(outside, 'draft-1.md'), 'outside');
+  fs.rmdirSync(link);
+  fs.symlinkSync(outside, link, 'junction');
+  const view = await S.view(d.id);
+  assert.equal(view.profileVersion, undefined);
+  assert.ok(!(await S.api.get('/api/cast/drafts')).json().drafts.some((row) => row.id === d.id));
+  const url = `/api/cast/drafts/${d.id}?images=0&done=0&updatedAt=${encodeURIComponent(d.updatedAt)}`;
+  assert.equal((await S.api.del(url)).statusCode, 409);
+  assert.ok(fs.lstatSync(link).isSymbolicLink());
+  assert.equal(fs.readFileSync(path.join(outside, 'draft-1.md'), 'utf8'), 'outside');
+});
+
 const ok = async (d, body) => {
   const res = await patch(d, body);
   assert.equal(res.statusCode, 200, res.body);

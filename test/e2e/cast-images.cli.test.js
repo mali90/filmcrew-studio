@@ -64,6 +64,26 @@ const TAIL_KEYS = ['ok', 'draftId', 'batchId', 'state', 'images', 'submits', 'es
 // accepted one must stay retrievable by its own receipt.
 const TAIL_IMAGE_KEYS = ['imageId', 'status', 'file', 'requestId', 'statusUrl', 'responseUrl', 'submits', 'estUsd', 'billedUsd', 'error'];
 
+test('a queued web profile prevents a standalone image order from changing the reviewed style', P, async () => {
+  const cd = await import('../../src/lib/cast-draft.js');
+  const { draft, draftDir } = await cd.createDraft(STUDIO, {
+    kind: 'scratch', brief: { name: 'Pip', description: 'A gardener', style: 'anime' }, model: 'gpt-image-2.6-sunburst@fal',
+  });
+  await cd.writeDraft(draftDir, { ...draft, profile: { ...draft.profile, state: 'queued', jobId: `cast:${draft.id}/p1`, serverPid: process.pid } });
+  const initial = readDraft(draftDir);
+  const before = allPosts(fal).length;
+  const follow = (style) => runCli(SCRIPT, ['--draft', draftDir, '--looks', '--count', '1', '--style', style], { env: env() });
+  const blocked = await follow('chibi');
+  assert.equal(allPosts(fal).length, before);
+  assert.equal(blocked.code, 1);
+  assert.match(blocked.stderr, /profile draft is still being written/);
+  assert.deepEqual(readDraft(draftDir), initial);
+  assert.deepEqual(fs.readdirSync(path.join(draftDir, 'batches')), []);
+  const unchanged = await follow('anime');
+  assert.equal(unchanged.code, 0, unchanged.stderr);
+  assert.equal(allPosts(fal).length, before + 1);
+});
+
 test('--new with every default: 4 looks on the fal default, exactly the A.3 tail, ▶/◆ lines, one ledger row, an honest unknown price', P, async () => {
   const before = falPosts(fal, T2I).length;
   const { code, stdout, stderr } = await runCli(SCRIPT, NEW, { env: env({ LOG_LEVEL: 'info' }) });

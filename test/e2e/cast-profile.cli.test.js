@@ -17,6 +17,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
+import { pathToFileURL } from 'node:url';
 import { runCli, jsonTail } from '../helpers/cli.js';
 import { mkTmp } from '../helpers/tmp.js';
 import { ROOT } from '../helpers/fixtures.js';
@@ -50,6 +51,67 @@ const profileDrafts = (draftDir) => {
   const prof = path.join(draftDir, 'profile');
   return fs.existsSync(prof) ? fs.readdirSync(prof).filter((f) => /^draft-\d+\.md$/.test(f)) : [];
 };
+
+for (const fault of ['lost', '502', '504']) {
+  test(`a paid API profile is sent once even on ${fault}, including the Studio worker`, P, async () => {
+    const { draft, draftDir } = await newDraft();
+    const trace = path.join(TMP, 'profile-posts-' + fault);
+    const stub = path.join(TMP, 'profile-api-' + fault + '.mjs');
+    fs.writeFileSync(stub, `
+      import fs from 'node:fs';
+      globalThis.fetch = async (_url, init) => {
+        fs.appendFileSync(process.env.MOCK_POSTS, init.method + '\\n');
+        if (process.env.MOCK_FAULT === 'lost') throw new TypeError('fetch failed');
+        return new Response('Bad gateway', { status: Number(process.env.MOCK_FAULT) });
+      };
+    `);
+    const worker = fault !== '502';
+    if (worker) await askFor(draft, draftDir);
+    const result = await runCli(SCRIPT, ['--draft', draftDir, ...(worker ? ['--server', '--job', 'p1'] : [])], {
+      env: llmEnv(TMP, { LLM_TRANSPORT: 'api', ANTHROPIC_API_KEY: 'mock-key', MOCK_POSTS: trace, MOCK_FAULT: fault,
+        NODE_OPTIONS: '--import=' + pathToFileURL(stub).href }),
+    });
+    assert.equal(result.code, 1, result.stderr);
+    assert.deepEqual(fs.readFileSync(trace, 'utf8').trim().split('\n'), ['POST']);
+    if (worker) assert.equal(journalOf(draftDir).state, 'failed');
+    assert.deepEqual(profileDrafts(draftDir), []);
+  });
+}
+
+test('an active Studio edit blocks a standalone redraft before spending, a blank edit does not', P, async () => {
+  const { draftDir } = await newDraft();
+  const dump = path.join(TMP, 'dump-preserve-edit');
+  const file = path.join(draftDir, 'profile', 'edited.md');
+  const before = '# Pip\nMy own notes\n';
+  fs.writeFileSync(file, before);
+  const request = () => runCli(SCRIPT, ['--draft', draftDir], { env: llmEnv(dump) });
+  const result = await request();
+  assert.equal(dumped(dump).length, 0);
+  assert.equal(result.code, 1);
+  assert.match(result.stderr, /edited\.md/);
+  assert.deepEqual(profileDrafts(draftDir), []);
+  assert.equal(fs.readFileSync(file, 'utf8'), before);
+  fs.writeFileSync(file, ' \n');
+  assert.equal((await request()).code, 0);
+  assert.equal(dumped(dump).length, 1);
+});
+
+test('a high-numbered last answer blocks both modes before any profile purchase', P, async () => {
+  const dump = path.join(TMP, 'dump-max-profiles');
+  for (const worker of [false, true]) {
+    const { draft, draftDir } = await newDraft();
+    if (worker) await askFor(draft, draftDir);
+    const last = path.join(draftDir, 'profile', 'draft-999.md');
+    fs.writeFileSync(last, 'Keep this');
+    const result = await runCli(SCRIPT, ['--draft', draftDir, ...(worker ? ['--server', '--job', 'p1'] : [])], { env: llmEnv(dump) });
+    assert.equal(dumped(dump).length, 0);
+    assert.equal(result.code, 1);
+    assert.match(result.stderr, /999/);
+    assert.equal(fs.readFileSync(last, 'utf8'), 'Keep this');
+    assert.equal(journalOf(draftDir), null);
+    assert.deepEqual(profileDrafts(draftDir), ['draft-999.md']);
+  }
+});
 
 test('drafts profile/draft-1.md from the description, prints the tail and the ▶ line', P, async () => {
   const { draft, draftDir } = await newDraft();

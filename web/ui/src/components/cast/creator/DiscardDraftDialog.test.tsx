@@ -48,6 +48,17 @@ beforeEach(() => { restoreStorage = installStorage({
 afterEach(() => restoreStorage());
 
 describe('DiscardDraftDialog — what it says', () => {
+  it('requires a new review when a terminal profile arrives without a manifest change', async () => {
+    const seen = recordRequests();
+    const { show, box, discard } = mount(target({ profileVersion: 'a'.repeat(64) }));
+    expect(box).toHaveTextContent(/profile draft/i);
+    show(target({ profileVersion: 'b'.repeat(64) }));
+    expect(discard).toBeDisabled();
+    expect(box).toHaveTextContent(/draft changed/i);
+    await userEvent.click(discard);
+    expect(changesIn(seen)).toEqual([]);
+  });
+
   it('the pictures there are, the spend, and that it is final', () => {
     const { box } = mount();
     expect(box).toHaveTextContent("This deletes Bea and its 9 generated images from disk. It can't be undone, and the ≈ $0.55 already spent isn't refunded.");
@@ -82,6 +93,18 @@ describe('DiscardDraftDialog — what it says', () => {
 });
 
 describe('DiscardDraftDialog — what it sends', () => {
+  it('announces a stale discard once when the newer profile is read back after a 409', async () => {
+    answerDelete(() => refusal(409, 'this draft changed since you reviewed it — nothing was deleted'));
+    const { discard, show, box } = mount(target({ profileVersion: 'a'.repeat(64) }));
+    await userEvent.click(discard);
+    await within(box).findByText(/nothing was deleted/);
+    show(target({ profileVersion: 'b'.repeat(64) }));
+    expect(within(box).getAllByRole('alert')).toHaveLength(1);
+    expect(box).toHaveTextContent(/close this dialog/i);
+    expect(box).toHaveTextContent(/nothing was deleted/i);
+    expect(discard).toBeDisabled();
+  });
+
   it('Keep it: nothing', async () => {
     const seen = recordRequests();
     const { box, onClose, onDiscarded } = mount();

@@ -51,7 +51,9 @@ export function registerCastDraftRoutes(app) {
   app.patch('/api/cast/drafts/:id', opts, async (req) => castSvc.patch(req.params.id, req.body));
 
   // Confirm both listed images and finished pictures. A retrieval changes only the latter.
-  app.delete('/api/cast/drafts/:id', opts, async (req) => castSvc.remove(req.params.id, { images: req.query?.images, done: req.query?.done, updatedAt: req.query?.updatedAt }));
+  app.delete('/api/cast/drafts/:id', opts, async (req) => castSvc.remove(req.params.id, {
+    images: req.query?.images, done: req.query?.done, updatedAt: req.query?.updatedAt, profileVersion: req.query?.profileVersion,
+  }));
 
   // A quote: the same planner (and price table) as the order. Spends nothing, writes nothing.
   app.post('/api/cast/drafts/:id/estimate', opts, async (req) => castSvc.estimate(req.params.id, req.body));

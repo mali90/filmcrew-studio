@@ -68,7 +68,7 @@ import {
   createDraft, draftDirFor, draftImagePath, draftOwnFile, draftView, foldJournals, imageSpecsFor, isPidAlive, ledgerTotals,
   occupiedImageIds, planBatch, profileJobStatus, readDraft, readProfileJournal, setSelection, withDraftLock, withLock, writeDraft, writeRequest,
 } from '../../../src/lib/cast-draft.js';
-import { appendInventory, applyCommit, assertNameFree, characterSlug, planCommit, profileFor, withCastSaveLock, writeCharacterMeta } from '../../../src/lib/cast-commit.js';
+import { PROFILE_READ_MAX, appendInventory, applyCommit, assertNameFree, characterSlug, planCommit, profileFor, withCastSaveLock, writeCharacterMeta } from '../../../src/lib/cast-commit.js';
 import {
   IMAGE_MODELS, IMAGE_MODEL_IDS, IMAGE_PROVIDERS, IMAGE_PROVIDER_LABELS, defaultImageModel, imageCapsFor, normalizeImageModel,
 } from '../../../src/lib/image-models.js';
@@ -125,8 +125,6 @@ const PROFILE_NOTE = 'Uses your LLM, no image spend';
 const PROFILE_ROW_NOTE = 'LLM profile draft — LLM cost, no image spend';
 const PROFILE_LOST = 'The profile draft stopped before it finished — the server stopped or lost the job, so your LLM may already have been called for it. Draft it again if you need one (uses your LLM, no image spend).';
 const PROFILE_NEVER_STARTED = 'The profile draft never started — it was still queued when the server stopped or lost it. The LLM was not called. Draft it again if you need one (uses your LLM, no image spend).';
-/** The largest profile text the studio reads back (GET …/profile): far past the 6000 an edit takes. */
-const PROFILE_READ_MAX = 256 * 1024;
 const PROFILE_CANCELLED_UNSENT = 'Cancelled before it started — the LLM was not called.';
 const PROFILE_CANCELLED_RUNNING = 'Cancelled while it was being drafted — your LLM may already have been called for it. No profile draft was recorded.';
 
@@ -805,8 +803,9 @@ export function createCastService({
    * open '/Users/…'`), and a child's journal may carry one too.
    */
   async function viewOf(dir, draft) {
-    const urls = await mediaUrls(dir, draft);
+    const [urls, profileVersion] = await Promise.all([mediaUrls(dir, draft), visibleProfileVersion(dir)]);
     const view = draftView(draft, dir, (abs) => urls.get(abs) ?? null);
+    if (profileVersion) view.profileVersion = profileVersion;
     if (view.target && view.status === 'open') {
       const reason = restartReason(view);
       if (reason) view.target.restartReason = reason;
@@ -1403,6 +1402,25 @@ export function createCastService({
     }
     return st ? folder : null;
   }
+
+  // Standalone cast-profile adds numbered answers under the writer lock without touching
+  // draft.json. Bind a discard to those files too. lstat keeps the inventory bounded to
+  // metadata, even for a huge file or a link planted in a copied draft.
+  async function profileVersionOf(dir) {
+    const folder = await profileFolder(dir);
+    if (!folder) return undefined;
+    const answers = [];
+    for (const file of (await fs.promises.readdir(folder)).sort()) {
+      if (!PROFILE_DRAFT_RE.test(`profile/${file}`)) continue;
+      const st = await fs.promises.lstat(path.join(folder, file), { bigint: true });
+      if (st.isFile()) answers.push([file, String(st.ino), String(st.size), String(st.mtimeNs), String(st.ctimeNs)]);
+    }
+    return answers.length ? sha256(JSON.stringify(answers)) : undefined;
+  }
+
+  // A damaged profile folder must not hide the draft's images. Deletion always checks
+  // the real inventory again under the writer lock and refuses an unreadable folder.
+  const visibleProfileVersion = (dir) => profileVersionOf(dir).catch(() => undefined);
 
   let tmpSeq = 0;
   /**
@@ -2098,11 +2116,12 @@ export function createCastService({
         const dir = dirOf(id);
         let draft;
         let urls;
+        let profileVersion;
         try {
-          ({ draft, urls } = await withDraft(id, async () => {
+          ({ draft, urls, profileVersion } = await withDraft(id, async () => {
             await assertFolder(dir);
             const { draft: d } = await loadFolded(dir);
-            return { draft: d, urls: await mediaUrls(dir, d) };
+            return { draft: d, urls: await mediaUrls(dir, d), profileVersion: await visibleProfileVersion(dir) };
           }));
         } catch { continue; } // not a draft (yet), damaged, or a link: never listed
         if (draft.target?.promote) continue;
@@ -2110,7 +2129,12 @@ export function createCastService({
         const active = activeCount(draft);
         // A profile the person paid an LLM for (or wrote) is work to come back to, images or not.
         const profiled = (draft.profile?.drafts ?? []).length > 0 || draft.profile?.state === 'edited';
-        if (!images.length && !active && !profiled) continue;
+        if (!images.length && !active && !profiled) {
+          // A terminal answer is real work without a Studio job. Ignore blank files and
+          // the generated template, using the same safe, bounded reader as GET /profile.
+          const answer = profileVersion && await shownProfile(dir, draft).catch(() => null);
+          if (!answer || answer.source === 'template') continue;
+        }
         if (status && draft.status !== status) continue;
         const done = images.filter((x) => x.status === 'done');
         const cover = [draft.selection?.hero, ...done.map((x) => x.id)]
@@ -2120,6 +2144,7 @@ export function createCastService({
         rows.push({
           id: draft.id, kind: draft.kind, ...(draft.target && { target: draft.target }), status: draft.status, name: draft.brief?.name ?? '', style: draft.brief?.style ?? null,
           model: draft.model, images: images.length, done: done.length, active, profile: draft.profile?.state ?? 'none',
+          ...(profileVersion && { profileVersion }),
           cover, totals: ledgerTotals(draft), createdAt: draft.createdAt, updatedAt: draft.updatedAt,
         });
       }
@@ -2926,9 +2951,9 @@ export function createCastService({
      * is renamed to a tombstone INSIDE the lock and only then removed: a removal that fails half way
      * never leaves something that reads as a draft with missing images.
      * @param {string} id
-     * @param {{images:unknown, done:unknown, updatedAt:unknown}} o Counts and revision the person confirmed
+     * @param {{images:unknown, done:unknown, updatedAt:unknown, profileVersion?:unknown}} o Counts and revisions the person confirmed
      */
-    remove(id, { images, done, updatedAt } = {}) {
+    remove(id, { images, done, updatedAt, profileVersion } = {}) {
       const dir = dirOf(id);
       if (typeof images !== 'string' || !/^\d{1,4}$/.test(images)) {
         throw bad('say how many images you are deleting: ?images=<n>', 'the count the draft shows — a stale page must not delete images it never listed');
@@ -2958,7 +2983,7 @@ export function createCastService({
           if (typeof updatedAt !== 'string' || !updatedAt) {
             throw bad('confirm the draft revision with updatedAt', 'check the draft again before deleting it');
           }
-          if (draft.updatedAt !== updatedAt) {
+          if (draft.updatedAt !== updatedAt || profileVersion !== await profileVersionOf(dir)) {
             throw conflict('this draft changed since you reviewed it — nothing was deleted', 'check the draft and confirm again');
           }
           await fs.promises.rename(dir, tomb);

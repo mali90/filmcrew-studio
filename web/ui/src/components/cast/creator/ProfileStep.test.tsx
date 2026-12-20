@@ -114,6 +114,27 @@ beforeEach(() => { restoreStorage = installStorage(PAID_CONFIRMED); sessionStora
 afterEach(() => restoreStorage());
 
 describe('Profile — asking the LLM', () => {
+  it('reads a standalone answer before allowing changes, with no Studio job on record', async () => {
+    const seen = recordRequests();
+    serve({ profileVersion: 'a'.repeat(64) });
+    const { open, opened } = gate();
+    server.use(http.get('/api/cast/drafts/:id/profile', async () => {
+      await opened;
+      return HttpResponse.json(makeCastProfile({ source: 'profile/draft-1.md', text: drafted(1) }));
+    }));
+    try {
+      await openProfile();
+      await waitFor(() => expect(reads(seen)).toBe(1));
+      expect(box().readOnly).toBe(true);
+      expect(button('Draft again')).toBeDisabled();
+    } finally { open(); }
+    await shows(drafted(1));
+    expect(box().readOnly).toBe(false);
+    expect(rail()).toHaveTextContent(/drafted/);
+    await ready('Draft again');
+    expect(changesIn(seen)).toEqual([]);
+  });
+
   it('says what it uses instead of a price, and nothing leaves before the click', async () => {
     const seen = recordRequests();
     serve();

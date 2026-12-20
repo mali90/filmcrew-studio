@@ -14,6 +14,19 @@ const mount = (draft: CastDraft | null) => render(<RailSummary draft={draft} bri
 const chosen = (over: Partial<CastDraft> = {}) => makeCastDraft({ selection: { hero: 'i002', views: [], descriptions: {} }, ...over });
 
 describe('RailSummary', () => {
+  it('separates the LLM cost from image spend when a numbered profile exists', () => {
+    const profileVersion = 'a'.repeat(64);
+    const draft = makeCastDraft({ profileVersion });
+    const first = mount({ ...draft, images: [], totals: { ...draft.totals, submits: 0, estUsd: 0 } });
+    expect(pageText()).toContain('No image spend');
+    expect(pageText()).toContain('LLM cost separate');
+    expect(pageText()).not.toContain('nothing yet');
+    first.unmount();
+    mount(draft);
+    expect(pageText()).toContain('≈ $0.11');
+    expect(pageText()).toContain('LLM cost separate');
+  });
+
   it('shows the look, the name, the style and the spend', () => {
     const { container } = mount(chosen());
     expect(container.querySelector('img')).toHaveAttribute('src', makeCastImage({ id: 'i002' }).url!);

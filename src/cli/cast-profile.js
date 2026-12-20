@@ -46,7 +46,7 @@ import { complete, stopCliChildren } from '../lib/llm.js';
 import {
   PROFILE_JOB_RE, claimProfileJournal, readDraft, withDraftLock, writeProfileJournal,
 } from '../lib/cast-draft.js';
-import { assertNameFree } from '../lib/cast-commit.js';
+import { PROFILE_READ_MAX, assertNameFree, profileFor } from '../lib/cast-commit.js';
 import { PROFILE_SYSTEM, profilePrompt, profileStyleFooter } from '../lib/cast-prompts.js';
 import { argReader, assertKnownArgs, assertNoPendingProfile, bad, failAndExit, printJson, shown } from '../lib/cast-cli.js';
 
@@ -68,6 +68,21 @@ function unfence(text) {
   return (m ? m[1] : text).trim();
 }
 
+// Check capacity before paying. Gaps are never reused because the highest number wins at save.
+async function nextDraftNumber(dir, first = 1) {
+  const files = await fs.promises.readdir(dir).catch((e) => {
+    if (e.code === 'ENOENT') return [];
+    throw e;
+  });
+  let next = first;
+  for (const file of files) {
+    const match = /^draft-(\d+)\.md$/.exec(file);
+    if (match) next = Math.max(next, Number(match[1]) + 1);
+  }
+  if (next > MAX_DRAFTS) throw bad(`profile draft numbers are limited to ${MAX_DRAFTS}`, 'start a new draft');
+  return next;
+}
+
 /**
  * Write profile/draft-<N>.md for the next N on disk, with exclusive create: two runs racing for the
  * same N both succeed with different files, and an existing draft (maybe edited by hand) is never
@@ -75,16 +90,16 @@ function unfence(text) {
  */
 async function writeNextDraft(dir, text) {
   await fs.promises.mkdir(dir, { recursive: true });
-  const taken = (await fs.promises.readdir(dir)).map((f) => /^draft-(\d+)\.md$/.exec(f)).filter(Boolean).map((m) => Number(m[1]));
-  for (let n = Math.max(0, ...taken) + 1; n <= MAX_DRAFTS; n += 1) {
+  let n = await nextDraftNumber(dir);
+  for (;;) {
     try {
       await fs.promises.writeFile(path.join(dir, `draft-${n}.md`), text, { flag: 'wx' });
       return n;
     } catch (e) {
       if (e.code !== 'EEXIST') throw e;
+      n = await nextDraftNumber(dir, n + 1);
     }
   }
-  throw bad(`this draft already has ${MAX_DRAFTS} profile drafts`, 'start a new draft');
 }
 
 // Stopped (a cancel from the web app's queue, or any SIGTERM): the provider CLI it may be waiting
@@ -152,11 +167,24 @@ async function draftProfile(draftDir, { job = null } = {}) {
   // The profile lands in the draft's OWN profile folder: through a link out of the draft the file
   // would be written somewhere else, and the save (which reads only the draft's own files) would
   // never apply the call that paid for it.
-  const profileDir = await fs.promises.lstat(path.join(draftDir, 'profile')).catch(() => null);
-  if (profileDir && !profileDir.isDirectory()) {
+  const profileDir = path.join(draftDir, 'profile');
+  const folder = await fs.promises.lstat(profileDir).catch((e) => {
+    if (e.code === 'ENOENT') return null;
+    throw e;
+  });
+  if (folder && !folder.isDirectory()) {
     throw Object.assign(new Error(`draft ${draft.id}: its profile folder links elsewhere (or is not a folder) — the LLM was not called.`), {
       statusCode: 409, hint: 'replace profile/ with a real folder inside the draft',
     });
+  }
+  await nextDraftNumber(profileDir);
+  // Only a confirmed Studio redraft knows how to set aside an active edit.
+  if (!job && folder) {
+    const { source } = await profileFor(draftDir, brief.name, { maxBytes: PROFILE_READ_MAX });
+    if (source === 'profile/edited.md') {
+      throw bad('profile/edited.md takes priority over a new answer at save — the LLM was not called.',
+        'Draft the profile from Studio to replace the edit, or move edited.md somewhere safe before retrying.');
+    }
   }
   const style = brief.style || null;
   const prompt = profilePrompt({ brief, style });
@@ -182,7 +210,8 @@ async function draftProfile(draftDir, { job = null } = {}) {
   let n;
   try {
     // complete()'s typed errors (err.reason) propagate untouched: the catch below prints the reason.
-    const reply = unfence(String((await complete({ system: PROFILE_SYSTEM, prompt })) ?? ''));
+    // A lost response or gateway failure can still be billed. One purchase authorizes one POST.
+    const reply = unfence(String((await complete({ system: PROFILE_SYSTEM, prompt, retries: 0 })) ?? ''));
     if (!reply) {
       throw Object.assign(new Error(`${config.llm.provider} returned an empty profile — nothing was written. Draft it again.`), { reason: 'empty' });
     }
@@ -190,7 +219,7 @@ async function draftProfile(draftDir, { job = null } = {}) {
     // for it word for word; it is added here when the model left it out.
     const footer = style ? profileStyleFooter(style) : '';
     text = `${footer && !reply.includes(footer) ? `${reply}\n${footer}` : reply}\n`;
-    n = await writeNextDraft(path.join(draftDir, 'profile'), text);
+    n = await writeNextDraft(profileDir, text);
   } catch (e) {
     await end({ state: 'failed', error: String(e?.message ?? e).slice(0, 600), reason: e?.reason ?? null });
     throw e;

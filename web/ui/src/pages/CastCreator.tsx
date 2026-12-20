@@ -315,7 +315,10 @@ function OpenDraft({ draft, first, landing, startFresh }: { draft: CastDraft } &
       <DiscardDraftDialog
         open={discarding}
         onClose={closeDiscard}
-        draft={{ id: draft.id, updatedAt: draft.updatedAt, name: draft.brief.name, images: draft.images.length, done: draft.images.filter((i) => i.status === 'done').length, totals: draft.totals, pending }}
+        draft={{
+          id: draft.id, updatedAt: draft.updatedAt, profileVersion: draft.profileVersion, name: draft.brief.name,
+          images: draft.images.length, done: draft.images.filter((i) => i.status === 'done').length, totals: draft.totals, pending,
+        }}
         onDiscarded={() => navigate('/cast')}
       />
     </>

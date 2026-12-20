@@ -33,7 +33,8 @@ export function ProfileStep({ draft, brief, onBrief, autosave, first, nameIssue,
   const why = unnamed ? 'Give them a name first.' : issue ? 'Fix the name first.' : autosave?.refusal ? NOT_SAVED
     : profile && !profile.text.known ? 'Read the profile first.' : null;
   const problem = profile?.draft.problem;
-  const label = problem?.token ? 'Retry' : draft?.profile.drafts.length ? 'Draft again' : 'Draft the profile';
+  const hasDraft = !!draft?.profile.drafts.length || !!draft?.profileVersion;
+  const label = problem?.token ? 'Retry' : hasDraft ? 'Draft again' : 'Draft the profile';
   return (
     <>
       <p className="max-w-[640px] text-body text-ink-secondary">{SUB}</p>
@@ -79,7 +80,7 @@ export function ProfileStep({ draft, brief, onBrief, autosave, first, nameIssue,
         </div>
       ) : <p className="text-caption text-ink-muted">This draft is closed — its profile can no longer be changed here.</p>}
 
-      {profile && <TextBox name={brief.name} text={profile.text} readOnly={!isOpen || pending || profile.draft.asking} hasDraft={!!draft?.profile.drafts.length} />}
+      {profile && <TextBox name={brief.name} text={profile.text} readOnly={!isOpen || pending || profile.draft.asking} hasDraft={hasDraft} />}
     </>
   );
 }

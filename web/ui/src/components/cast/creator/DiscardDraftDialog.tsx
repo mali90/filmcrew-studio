@@ -1,12 +1,13 @@
 // Discarding a draft deletes paid images from disk, so the dialog says exactly what goes — the pictures that are
 // there — and what it cost (ux-spec §5.6). The request confirms the count of finished pictures and everything the draft lists, refused
 // requests and all: the server deletes nothing when its own is another one. It is the hard delete (DELETE
-// …/drafts/:id?images=n&done=m&updatedAt=revision) — the server's other route, POST …/discard, keeps every file, and "deletes from disk"
+// …/drafts/:id with counts and revisions) — the server's other route, POST …/discard, keeps every file, and "deletes from disk"
 // would be untrue of it. Shared by the creator and the Cast page's draft cards.
 import { useRef } from 'react';
 import { onlineManager, useMutation, useQueryClient } from '@tanstack/react-query';
 import type { CastTotals } from '../../../../../shared/api-types';
-import { api } from '../../../api/client';
+import { api, ApiClientError } from '../../../api/client';
+import { refreshCastQuery } from '../../../api/draft-query';
 import { castSpendLabel } from '../../../lib/format';
 import { Button } from '../../ui/Button';
 import { Dialog } from '../../ui/Dialog';
@@ -16,6 +17,7 @@ import { forgetDraft } from './creator-storage';
 export interface DiscardTarget {
   id: string;
   updatedAt: string;
+  profileVersion?: string;
   name: string;
   /** Every image the draft lists, arrived or not — the count the server checks. */
   images: number;
@@ -44,7 +46,8 @@ export function DiscardDraftDialog({ open, ...props }: DialogProps & { open: boo
 function Confirmation({ onClose, draft, onDiscarded }: DialogProps) {
   // A stream update behind the question is not consent to delete a different draft.
   const reviewed = useRef(draft);
-  const changed = reviewed.current.id !== draft.id || reviewed.current.updatedAt !== draft.updatedAt;
+  const changed = reviewed.current.id !== draft.id || reviewed.current.updatedAt !== draft.updatedAt
+    || reviewed.current.profileVersion !== draft.profileVersion;
   const sending = useRef(false);
   const qc = useQueryClient();
   const discard = useMutation({
@@ -52,7 +55,7 @@ function Confirmation({ onClose, draft, onDiscarded }: DialogProps) {
     networkMode: 'always',
     mutationFn: (target: DiscardTarget) => {
       if (!onlineManager.isOnline()) throw new Error('You are offline. Reconnect before discarding this draft.');
-      return api.deleteCastDraft(target.id, target.images, target.done, target.updatedAt);
+      return api.deleteCastDraft(target.id, target.images, target.done, target.updatedAt, target.profileVersion);
     },
     retry: false, // a refused count needs a person to read the new one
     onSuccess: (_result, target) => {
@@ -63,6 +66,7 @@ function Confirmation({ onClose, draft, onDiscarded }: DialogProps) {
     // A refusal means this page showed an older draft. The button stays busy until the new count is in.
     onError: (_error, target) => Promise.all([
       qc.invalidateQueries({ queryKey: ['cast-draft', target.id] }),
+      refreshCastQuery(qc, ['cast-draft-profile', target.id]),
       qc.invalidateQueries({ queryKey: ['cast-drafts'] }),
     ]),
     onSettled: () => { sending.current = false; },
@@ -75,6 +79,7 @@ function Confirmation({ onClose, draft, onDiscarded }: DialogProps) {
   };
 
   const who = draft.name.trim() || 'this character';
+  const staleRefusal = changed && discard.error instanceof ApiClientError && discard.error.status === 409;
   const images = draft.done ? ` and its ${draft.done} generated image${draft.done === 1 ? '' : 's'}` : '';
   const spent = draft.totals.submits ? `, and the ${castSpendLabel(draft.totals)} already spent isn't refunded` : '';
   return (
@@ -90,9 +95,14 @@ function Confirmation({ onClose, draft, onDiscarded }: DialogProps) {
       }
     >
       <p>This deletes {who}{images} from disk. It can't be undone{spent}.</p>
+      {draft.profileVersion && <p className="mt-2">All profile drafts for this character will also be deleted.</p>}
       {draft.pending && <p className="mt-2 text-status-warn">{PENDING_COPY[draft.pending]}</p>}
-      {changed && <p role="alert" className="mt-2 text-status-warn">This draft changed. Close this dialog and review the draft before discarding it.</p>}
-      {discard.error && <p role="alert" className="mt-2 text-status-failed">{wordsOf(discard.error)}</p>}
+      {changed && (
+        <p role="alert" className="mt-2 text-status-warn">
+          This draft changed. {staleRefusal && 'Nothing was deleted. '}Close this dialog and review the draft before discarding it.
+        </p>
+      )}
+      {discard.error && !staleRefusal && <p role="alert" className="mt-2 text-status-failed">{wordsOf(discard.error)}</p>}
     </Dialog>
   );
 }

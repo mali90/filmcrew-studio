@@ -323,6 +323,8 @@ export interface CastDraft {
   status: CastDraftStatus;
   createdAt: string;
   updatedAt: string;
+  /** Opaque revision of numbered profile answers, including those written from a terminal. */
+  profileVersion?: string;
   brief: { name: string; description: string; look: string; style: string | null };
   model: string;
   /** The endpoints behind a custom model, as the settings had them when the draft picked it: its batches run on
@@ -356,6 +358,7 @@ export interface CastDraftRow {
   done: number;
   active: number;
   profile: CastProfileState;
+  profileVersion?: string;
   cover: string | null;
   totals: CastTotals;
   createdAt: string;

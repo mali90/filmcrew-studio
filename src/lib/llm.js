@@ -594,9 +594,10 @@ async function completeViaCli(p, prompt) {
  * reply broke off mid-body (`interrupted`) or was not JSON (`malformed`), or that never got through
  * (`unreachable`; see postLlm). A setup that cannot send at all — no key, an unusable LLM_MAX_TOKENS
  * or LLM_TEMPERATURE, an unknown or CLI-only provider — throws `config` before any request.
- * @param {{prompt: string, system?: string}} p
+ * `retries` overrides API retries for fixed-call purchases such as a Cast profile.
+ * @param {{prompt: string, system?: string, retries?: number}} p
  */
-export async function complete({ prompt, system }) {
+export async function complete({ prompt, system, retries }) {
   const provider = PROVIDERS[LLM.provider];
   // Every refusal below happens before anything is sent and is the same on a second try, so each is
   // typed `config`: the planner stops on it with this message instead of re-asking.
@@ -626,7 +627,7 @@ export async function complete({ prompt, system }) {
   // A null temperature/maxTokens resolves in buildApiRequest: no temperature sent, the provider's
   // budget. A blank or refused reply throws readApiCompletion's typed error (err.reason).
   return provider.api({
-    model: LLM.model, system, prompt,
+    model: LLM.model, system, prompt, retries,
     temperature: LLM.temperature, maxTokens: LLM.maxTokens, apiKey: LLM.apiKey,
   });
 }

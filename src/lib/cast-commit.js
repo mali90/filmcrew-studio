@@ -39,6 +39,8 @@ const SLUG_RE = /^[a-z0-9][a-z0-9-]{0,63}$/;
 const RESERVED_SLUGS = new Set(['new']);
 /** Profiles are concatenated into every planner prompt (src/lib/engine.js), so they stay short. */
 export const MAX_PROFILE_CHARS = 4000;
+/** Upper bound on reads for Studio and the standalone redraft check. */
+export const PROFILE_READ_MAX = 256 * 1024;
 
 const IMAGE_EXT = /\.(png|jpe?g|webp)$/i;
 /** A draft image, relative to the draft folder: the only source a commit copies from. */
@@ -483,14 +485,17 @@ function sameDir(a, b) {
   }
 }
 
-/** Existing files the new slug would claim from another character (A.4 #11). Create mode only. */
+/** Create mode only. A new profile also claims loose images by name, even ones before its hero.
+ * Only the destinations recorded by an interrupted save can already belong to this draft. */
 function takeovers(existing, slug, roster, ownTargets = new Set()) {
   const out = [];
   for (const r of existing) {
     if (ownTargets.has(r.file)) continue;
     if (r.id !== slug && !r.id.startsWith(`${slug}-`)) continue;
     const owner = refOwner(r.id, roster);
-    if (owner && owner !== slug) {
+    if (!owner) {
+      out.push({ file: r.file, status: 409, reason: `${r.file} already exists — a character called "${slug}" would claim this unassigned reference` });
+    } else if (owner !== slug) {
       out.push({ file: r.file, status: 409, reason: `${r.file} belongs to ${owner} — a character called "${slug}" would claim it, since references are linked by file name` });
     }
   }
@@ -587,7 +592,9 @@ async function recordedPlan(draft, dirs, { roster, existingRefs, now } = {}) {
     if (mode === 'create') {
       const existing = await scanRefs(dirs.refsDir, existingRefs);
       const own = new Set(files.map((f) => path.basename(f.to)));
-      conflicts.push(...takeovers(existing, slug, rosterList, own));
+      // A crash can leave our profile on disk before the character record. Judge extra
+      // files against the roster before this create, or they look like ours already.
+      conflicts.push(...takeovers(existing, slug, rosterList.filter((s) => s !== slug), own));
     } else {
       conflicts.push(...await appendTargetGone(slug, dirs.profilesDir));
     }
@@ -762,7 +769,7 @@ async function inventoryConflicts({ files, slug, refsDir, mode, recorded }, rost
 async function freshConflicts(plan) {
   const roster = await rosterOf(plan.profilesDir, []);
   const out = await inventoryConflicts(plan, roster);
-  if (plan.mode === 'create') out.push(...takeovers(await scanRefs(plan.refsDir, []), plan.slug, roster, new Set(plan.files.map((f) => path.basename(f.to)))));
+  if (plan.mode === 'create') out.push(...takeovers(await scanRefs(plan.refsDir, []), plan.slug, roster));
   else out.push(...await appendTargetGone(plan.slug, plan.profilesDir));
   out.push(...claimedTargets(plan.files, plan.slug, roster));
   for (const f of plan.files) {
