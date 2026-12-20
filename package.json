@@ -52,6 +52,7 @@
     "cast-images": "node src/cli/cast-images.js",
     "cast-profile": "node src/cli/cast-profile.js",
     "cast-draft": "node src/cli/cast-draft.js",
+    "cast-smoke": "node src/cli/cast-smoke.js",
     "doctor": "node src/cli/doctor.js",
     "web:install": "npm --prefix web/server install && npm --prefix web/ui install",
     "web": "node web/server/server.js",

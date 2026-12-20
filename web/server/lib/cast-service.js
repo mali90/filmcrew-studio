@@ -2037,13 +2037,16 @@ export function createCastService({
       const models = IMAGE_MODEL_IDS.map((id) => {
         const caps = imageCapsFor(id);
         // The same per-image rule every quote uses: an unpriced shape is null, never 0.
-        const { perImage } = estimateImageItems(prices, id, [{ shape: 'square' }, { shape: 'portrait' }]);
+        const shapes = [{ shape: 'square' }, { shape: 'portrait' }];
+        const { perImage } = estimateImageItems(prices, id, shapes);
+        const { perImage: edits } = estimateImageItems(prices, id, shapes.map((s) => ({ ...s, inputs: ['reference'] })));
         return {
           id, model: caps.model, provider: caps.provider, label: caps.label, providerLabel: caps.providerLabel, family: caps.family,
           recommended: IMAGE_MODELS[caps.model]?.recommended === true,
           billedCost: caps.billedCost === true,
           maxRefs: caps.maxRefs ?? null,
           prices: perImage.every((v) => v == null) ? null : { square: perImage[0], portrait: perImage[1] },
+          ...(edits.some((v, i) => v !== perImage[i]) && { editPrices: { square: edits[0], portrait: edits[1] } }),
           available: !!k[caps.provider],
         };
       });

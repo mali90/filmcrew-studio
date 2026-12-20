@@ -37,8 +37,16 @@ export function createEnvSettings({ root, envRoot = root, envFile }) {
     /** Apply updates to <envRoot>/.env (seeding from .env.example when absent). */
     async write(updates) {
       const { readEnvFileOrExample, parseEnv, upsertEnv, writeEnv } = await import(path.join(root, 'src/lib/env-file.js'));
-      const { text } = readEnvFileOrExample(envRoot);
+      const { text, source } = readEnvFileOrExample(envRoot);
       const { entries, changed } = upsertEnv(parseEnv(text), updates);
+      // Cast can save a key or a default before video setup. A CLI transport
+      // counts as a configured planner, so keep the template suggestion
+      // commented until the user actually selects a transport.
+      if (source === '.env.example' && !Object.hasOwn(updates, 'LLM_TRANSPORT')) {
+        for (const entry of entries) {
+          if (entry.key === 'LLM_TRANSPORT') Object.assign(entry, { type: 'comment', raw: '# ' + entry.raw });
+        }
+      }
       writeEnv(envFile ?? path.join(envRoot, '.env'), entries);
       return { written: changed };
     },

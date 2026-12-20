@@ -110,6 +110,28 @@ test('a fresh install is still seeded from .env.example — and still keyless', 
   assert.equal(s.segmind.hasKey, false);
 });
 
+test('saving only a Cast image key does not opt into the example CLI planner', async () => {
+  const write = async (url, payload) => {
+    const r = await dotenvApp.inject({ method: 'POST', url, payload });
+    assert.equal(r.statusCode, 200);
+  };
+  const file = path.join(dotenvEnvRoot, '.env');
+  fs.copyFileSync(path.join(HOST_ROOT, '.env.example'), path.join(dotenvEnvRoot, '.env.example'));
+  for (const defaultsFirst of [false, true]) {
+    fs.rmSync(file, { force: true });
+    if (defaultsFirst) await write('/api/settings/defaults', { imageModel: 'nano-banana-3@fal' });
+    await write('/api/settings/env', { updates: { FAL_KEY: 'mock-cast-only' } });
+    const current = await status();
+    assert.equal(current.fal.hasKey, true);
+    assert.equal(current.complete, false, 'a key alone does not select a planner');
+    if (defaultsFirst) assert.match(fs.readFileSync(file, 'utf8'), /^IMAGE_MODEL=nano-banana-3@fal$/m);
+    await write('/api/settings/env', { updates: { LLM_PROVIDER: 'claude', LLM_TRANSPORT: 'cli' } });
+    assert.equal((await status()).complete, true, 'explicit wizard selection does complete setup');
+    await write('/api/settings/env', { updates: { FAL_KEY: 'mock-updated' } });
+    assert.equal((await status()).complete, true, 'an existing selection survives a key change');
+  }
+});
+
 // ── The GATE, pinned here rather than only in a browser ─────────────────────────────────────────
 // `complete` is the question "has this installation been configured yet", and the wizard exists to
 // WRITE the file that answers it — so an inherited variable must never be able to say the writing is

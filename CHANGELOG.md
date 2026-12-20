@@ -1,5 +1,41 @@
 # Changelog
 
+## 1.6.0 — Unreleased
+
+### Added
+
+- **Cast Creator** in Studio. Start from a description or a picture you have permission
+  to use. Compare eight styles, choose a look, add matching views and write or draft the
+  profile. Local uploads and saves work without an image-provider key.
+- **Generate** on an existing character. Choose the drawing source and append views
+  without replacing the original references, profile or voice. Studio checks ownership,
+  source changes, numbering and the seven-reference limit before ordering and saving.
+- **Studio history** keeps previous takes and unused images until confirmed character
+  deletion. Review pictures at full size with keyboard navigation and add an unused
+  picture to the references without paying again.
+- **Image model** in Settings → Defaults. Choose GPT Image 2.6 Sunburst, Flare or
+  Nano Banana 3 on fal.ai or Segmind, use Automatic, or configure a custom endpoint.
+  The creator shows estimates and records bills when providers return them.
+- Terminal support for `cast-draft`, `cast-images`, `cast-profile` and a paid Wren
+  comparison via `cast-smoke`. The smoke tool has its own cumulative $3 spending guard.
+  [Setup](docs/SETUP.md#cast-creator) · [Costs and recovery](docs/COST.md#cast-creator)
+
+### Changed
+
+- Studio checks loopback hosts on reads and writes and refuses cross-site browser writes.
+  Keep local clients on the Studio origin. [Request rules and draft API](web/README.md#local-requests)
+- Cast drafts, profiles and references need a filesystem with hard links for exclusive
+  writes. An interrupted save can resume using its recorded files. Check the owner
+  before removing a stale lock. [Storage and locks](docs/SETUP.md#cast-storage)
+
+### Fixed
+
+- Losing a purchase reply preserves the order and quote for retry. A provider receipt
+  can recover a result without buying it again. Changes in another tab invalidate stale
+  selections and confirmations, while autosave preserves unrelated edits.
+- The shared sticky header and step bars now paint their intended backgrounds over
+  scrolling content in both themes. Navigation also fits narrow screens.
+
 ## 1.5.1 — 2026-12-12
 
 ### Changed

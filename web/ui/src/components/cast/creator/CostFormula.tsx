@@ -34,7 +34,7 @@ export interface CostFormulaProps {
 export function inputCostNote(kind: CastBatchBody['kind'] = 'looks') {
   return kind === 'looks'
     ? 'The estimate excludes your prompt’s token costs. The provider may charge more.'
-    : 'The estimate excludes token costs for your prompt and reference image. The provider may charge more.';
+    : 'The estimate does not measure token costs for your prompt and reference image. The provider may charge more.';
 }
 
 export function CostFormula({ items, kind, noun, modelLabel, providerLabel, typS, unknown = false, reportsBilled = false, className }: CostFormulaProps) {

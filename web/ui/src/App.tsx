@@ -1,4 +1,4 @@
-import { Routes, Route, Navigate, useSearchParams } from 'react-router-dom';
+import { Routes, Route, Navigate, useMatch, useSearchParams } from 'react-router-dom';
 import { Shell } from './components/shell/Shell';
 import { useSetupGate } from './hooks/useSetupGate';
 import HomePage from './pages/Home';
@@ -16,10 +16,15 @@ import { useNotifications } from './hooks/useNotifications';
 
 export default function App() {
   const gate = useSetupGate();
+  const cast = useMatch('/cast/*');
+  const settings = useMatch('/settings');
   useNotifications();
 
   if (gate.loading) return null; // sub-400ms: no loading state, no flash
-  if (!gate.complete) {
+  // Uploading pictures, editing a character and adding keys do not require
+  // video setup. Keep the first-run gate on all other pages and failed reads.
+  const local = gate.status?.complete === false && (cast || settings);
+  if (!gate.complete && !local) {
     return (
       <ToastProvider>
         <Routes>

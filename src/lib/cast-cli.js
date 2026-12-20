@@ -1,4 +1,4 @@
-// Plumbing shared by the three cast CLIs (cast-images, cast-draft, cast-profile): reading flags,
+// Plumbing shared by the cast CLIs: reading flags,
 // finding the --draft folder, showing paths and refusals, and the one-writer guard. It imports
 // config (for resolvePath), so it is for the CLIs only — never for the config-free cast-draft.js /
 // cast-commit.js, nor for the web server.
@@ -14,7 +14,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { resolvePath } from '../../config.js';
 import {
-  ACTIVE_BATCH_STATES, DRAFT_ID_RE, PROFILE_JOB_RE, draftDirFor, isPidAlive, profileJobStatus, readProfileJournal, readRequest,
+  ACTIVE_BATCH_STATES, DRAFT_ID_RE, PROFILE_JOB_RE, draftDirFor, isPidAlive, profileJobStatus, readProfileJournal, readRequest, writeDraft, writeRequest,
 } from './cast-draft.js';
 
 /** A refusal before anything is sent or written: the CLI prints the message (and hint) and exits 1. */
@@ -176,6 +176,27 @@ export async function skipDeadRequests(draftDir, draft) {
 export const draftBusy = (batchId) => Object.assign(new Error(`another writer holds batch id ${batchId} on this draft (its request file exists); nothing was sent and nothing was written`), {
   statusCode: 409, hint: 'wait for it to finish, then run this again. One writer per draft.',
 });
+
+/**
+ * Standalone, under the draft's writer lock: write the immutable request, record the batch in
+ * draft.json. The caller runs and folds it. The request file is still created exclusively and FIRST, so a
+ * planner that meets one it does not own (a dead run's leftover is skipped beforehand; a live one is
+ * another writer) is refused having written nothing at all.
+ */
+export async function recordPlanned(draftDir, draft, { request, draftPatch }, now) {
+  // The writer's pid rides in the request, for skipDeadRequests if this process dies before the
+  // manifest lists the batch.
+  try {
+    await writeRequest(draftDir, { ...request, pid: process.pid });
+  } catch (e) {
+    if (e.code !== 'EEXIST') throw e;
+    throw draftBusy(request.batchId);
+  }
+  // The batch carries THIS process's pid: if it dies before the journal is claimed (nothing sent
+  // yet), the next fold ends the batch instead of leaving it queued forever.
+  const batches = draftPatch.batches.map((b) => (b.id === request.batchId ? { ...b, pid: process.pid } : b));
+  await writeDraft(draftDir, { ...draft, ...draftPatch, batches }, { now });
+}
 
 /**
  * How a cast CLI ends on an error: a refusal (statusCode, NO_KEY, ENOENT) or a typed LLM error

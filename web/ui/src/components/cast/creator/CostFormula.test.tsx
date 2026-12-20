@@ -52,7 +52,7 @@ describe('CostFormula', () => {
 
   it.each(['more', 'edit', 'restyle', 'views'] as const)('names both excluded inputs before a %s purchase', (kind) => {
     render(<CostFormula {...base} kind={kind} />);
-    expect(screen.getByText(wholeText('The estimate excludes token costs for your prompt and reference image. The provider may charge more.'))).toBeInTheDocument();
+    expect(screen.getByText(wholeText('The estimate does not measure token costs for your prompt and reference image. The provider may charge more.'))).toBeInTheDocument();
     expect(pageText()).not.toMatch(/slightly/);
   });
 

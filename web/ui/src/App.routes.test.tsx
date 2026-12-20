@@ -15,7 +15,7 @@ import { MemoryRouter } from 'react-router-dom';
 import App from './App';
 import { recordRequests, requestsTo } from './test/cast';
 import { http, HttpResponse, server } from './test/msw';
-import { CAST_DRAFT_ID, makeCastDraft } from './test/fixtures';
+import { CAST_DRAFT_ID, CAST_IMAGE_MODELS, SETUP_COMPLETE, makeCastDraft } from './test/fixtures';
 
 function openApp(path: string) {
   const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
@@ -28,6 +28,39 @@ function openApp(path: string) {
 const h1 = (name: string) => screen.findByRole('heading', { level: 1, name });
 
 describe('App — the cast creator routes', () => {
+  function noKeys() {
+    server.use(
+      http.get('/api/setup/status', () => HttpResponse.json({ ...SETUP_COMPLETE, complete: false, fal: { hasKey: false } })),
+      http.get('/api/cast/image-models', () => HttpResponse.json({
+        ...CAST_IMAGE_MODELS, keys: { fal: false, segmind: false },
+        models: CAST_IMAGE_MODELS.models.map((m) => ({ ...m, available: false })),
+      })),
+    );
+  }
+
+  it('a fresh install offers local Cast and access to keys, while video creation still needs setup', async () => {
+    noKeys();
+    const seen = recordRequests();
+    openApp('/');
+    await userEvent.click(await screen.findByRole('link', { name: 'Open Cast' }));
+    await h1('Cast');
+    await userEvent.click(await screen.findByRole('link', { name: /New character/ }));
+    await h1('New character');
+    expect(await screen.findByRole('button', { name: 'Use my own image' })).toBeEnabled();
+    await userEvent.click(await screen.findByRole('link', { name: 'Open Settings' }));
+    await h1('Settings');
+    await userEvent.click(screen.getByRole('link', { name: 'Create' }));
+    expect(await screen.findByRole('button', { name: 'Set up' })).toBeEnabled();
+    expect(requestsTo(seen, 'POST', '/api/cast/drafts')).toHaveLength(0);
+  });
+
+  it('a local draft remains reachable on reload with no provider keys', async () => {
+    noKeys();
+    openApp(`/cast/drafts/${CAST_DRAFT_ID}`);
+    await h1('Bea');
+    expect(screen.getByRole('navigation', { name: 'Character steps' })).toBeInTheDocument();
+  });
+
   it('/cast/new is the creator', async () => {
     openApp('/cast/new');
     await h1('New character');

@@ -70,7 +70,7 @@ test('prices.json carries the six registry image ids at their sourced per-shape 
     const row = PRICES[id];
     assert.ok(row && typeof row === 'object', `${id} has a row of its own (not an $alias)`);
     assert.deepEqual(row.perImageUsd, want, id);
-    assert.equal(row.perInputImageUsd, null, `${id}: input-image tokens on edits are NOT modelled — null, never 0`);
+    assert.equal(row.perInputImageUsd, id === 'nano-banana-3@fal' ? 0.0098 : null, `${id}: only a measured allowance`);
     assert.ok(!('perSecondUsd' in row), `${id} is not a render rate`);
   }
 });
@@ -87,6 +87,8 @@ test('estimateImages: exact per-image figures, a USD estimate label, and the req
   assert.deepEqual(mixed.perImage, [0.0527, 0.0412, 0.0412]);
   assert.equal(mixed.totalUsd, 0.1351);
   assert.equal(est.estimateImages('nano-banana-3@segmind', times(3, 'portrait')).totalUsd, 0.1179);
+  assert.equal(est.estimateImages('nano-banana-3@fal', [{ shape: 'portrait', inputs: ['wren'] }]).totalUsd, 0.0512);
+  assert.match(PRICES['nano-banana-3@fal']._source, /2026-12-20.*11.*0\.0512/);
   assert.equal(est.estimateImages('gpt-image-2.6-flare@segmind', shapes('portrait')).totalUsd, 0.0434);
 
   // The server quotes with the SAME table the request file is priced with (planBatch receives

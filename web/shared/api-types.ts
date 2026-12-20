@@ -375,6 +375,8 @@ export interface CastImageModel {
   billedCost: boolean;
   maxRefs: number | null;
   prices: { square: number | null; portrait: number | null } | null;
+  /** One-reference rates when they differ from a text look. */
+  editPrices?: { square: number | null; portrait: number | null };
   available: boolean;
 }
 export interface CastImageModelsResponse {

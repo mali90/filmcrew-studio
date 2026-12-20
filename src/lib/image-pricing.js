@@ -27,7 +27,7 @@ export const sumUsd = (values) => values.reduce((s, v) => s + Math.round(v * UNI
  * Estimate a batch of images, one figure per image.
  * @param {Record<string, {perImageUsd?:Record<string,number>|null, perInputImageUsd?:number|null}>|null|undefined} priceTable
  * @param {string} modelId  a compound image model id, e.g. 'gpt-image-2.6-sunburst@fal'
- * @param {{shape:string}[]} items
+ * @param {{shape:string, inputs?:string[]}[]} items
  * @returns {{perImage:(number|null)[], totalUsd:number|null, unknownPrice?:true}}
  */
 export function estimateImageItems(priceTable, modelId, items) {
@@ -40,11 +40,13 @@ export function estimateImageItems(priceTable, modelId, items) {
     && Object.hasOwn(priceTable, modelId) ? priceTable[modelId] : null;
   const perShape = row && typeof row.perImageUsd === 'object' && row.perImageUsd ? row.perImageUsd : null;
 
-  // perInputImageUsd is deliberately not read: null means "not modelled" (estimates exclude the
-  // reference image on edits, and the UI says so), and a measured figure replaces it in a later leg.
+  // An optional allowance based on sampled requests, not a meter for actual input tokens.
+  const allowance = row && Object.hasOwn(row, 'perInputImageUsd') ? row.perInputImageUsd : null;
   const perImage = list.map((item) => {
     const shape = item?.shape;
-    return perShape && typeof shape === 'string' && Object.hasOwn(perShape, shape) ? rate(perShape[shape]) : null;
+    const output = perShape && typeof shape === 'string' && Object.hasOwn(perShape, shape) ? rate(perShape[shape]) : null;
+    if (output === null || allowance == null || !Array.isArray(item.inputs) || !item.inputs.length) return output;
+    return rate(allowance) === null ? null : sumUsd([output, allowance * item.inputs.length]);
   });
 
   if (!perShape || perImage.some((v) => v === null)) return { perImage, totalUsd: null, unknownPrice: true };

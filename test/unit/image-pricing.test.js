@@ -144,3 +144,18 @@ test('the estimator is pure: the table and items are not mutated', P, () => {
   assert.deepEqual(table, structuredClone(TABLE));
   assert.deepEqual(items, [{ shape: 'square' }, { shape: 'portrait' }]);
 });
+
+test('measured reference allowance applies to the input list of each image, never to a text look', P, () => {
+  const row = { perImageUsd: { square: 0.0414, portrait: 0.0414 }, perInputImageUsd: 0.0098 };
+  const edits = [{ ...sq, inputs: ['a'] }, { ...pt, inputs: ['b'] }, { ...sq, inputs: ['a', 'b'] }];
+  assert.deepEqual(estimateImageItems({ nano: row }, 'nano', [sq, { ...pt, inputs: [] }, ...edits]), {
+    perImage: [0.0414, 0.0414, 0.0512, 0.0512, 0.061], totalUsd: 0.2462,
+  });
+  assert.equal(estimateImageItems(TABLE, 'gpt-image-2.6-sunburst@fal', edits).totalUsd, 0.1466);
+  assertUnknown(estimateImageItems({ nano: { ...row, perImageUsd: null } }, 'nano', edits), 3, 'no output rate');
+  for (const invalid of [-1, '0.0098', NaN, Infinity]) {
+    const rates = { nano: { ...row, perInputImageUsd: invalid } };
+    assertUnknown(estimateImageItems(rates, 'nano', edits), 3, 'invalid allowance');
+    assert.equal(estimateImageItems(rates, 'nano', [sq]).totalUsd, 0.0414);
+  }
+});

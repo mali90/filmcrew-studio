@@ -51,7 +51,26 @@ test.beforeEach(async ({ request }) => {
   await request.post('/__demo/env-reset', { data: { complete: true } });
 });
 
+test('saving an image key from Cast leaves first-run video setup available after reload', async ({ page, request }) => {
+  await request.post('/__demo/env-reset', { data: { complete: false } });
+  const before = await counts(request);
+  await page.goto('/');
+  await page.getByRole('link', { name: 'Open Cast' }).click();
+  await page.getByRole('link', { name: 'Settings', exact: true }).click();
+  await page.getByLabel('fal.ai key', { exact: true }).fill('mock-cast-only');
+  await button(page, /^Save keys$/).click();
+  await expect(page.getByText(/Keys saved/)).toBeVisible();
+  expect((await get(request, '/api/setup/status')).fal.hasKey).toBe(true);
+  await page.reload();
+  await page.getByRole('link', { name: 'Create', exact: true }).click();
+  await expect(page).toHaveURL(/\/setup$/);
+  await expect(page.getByRole('link', { name: 'Open Cast' })).toBeVisible();
+  expect(await counts(request)).toEqual(before);
+});
+
 test('no-key upload and replacement are local, history promotes once, and a stale deletion stops in another tab', async ({ page, request, context }) => {
+  await request.post('/__demo/env-reset', { data: { complete: false } });
+  expect((await get(request, '/api/setup/status')).complete).toBe(false);
   const before = await counts(request);
   // The demo always has both mock keys. Hide them only from this browser.
   await page.route('**/api/cast/image-models', async (route) => {
@@ -63,6 +82,7 @@ test('no-key upload and replacement are local, history promotes once, and a stal
   const name = unique();
   const slug = name.toLowerCase().replace(' ', '-');
   await page.goto('/cast/new');
+  await expect(page).toHaveURL(/\/cast\/new$/);
   await page.getByLabel(/^name/i).fill(name);
   await choose(page, 1);
   await expect(button(page, /Use my image as the look/)).toBeEnabled();

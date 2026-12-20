@@ -5,7 +5,7 @@ import { lstatSync, readdirSync, readFileSync } from 'node:fs';
 import fs from 'node:fs/promises';
 import path from 'node:path';
 import {
-  DRAFT_ID_RE, LIMITS, MAX_REFS, SAFE_NAME, draftDirFor, draftImagePath, imageSpecsFor, isUsable, readDraft,
+  DRAFT_ID_RE, LIMITS, MAX_DRAFT_IMAGES, MAX_REFS, occupiedImageIds, writeExclusive, SAFE_NAME, draftDirFor, draftImagePath, imageSpecsFor, isUsable, readDraft,
 } from './cast-draft.js';
 import { appendInventory, characterSlug } from './cast-commit.js';
 import { refOwner } from './cast-refs.js';
@@ -16,6 +16,42 @@ const sha = (bytes) => crypto.createHash('sha256').update(bytes).digest('hex');
 const fail = (status, message) => Object.assign(new Error(message), { status, statusCode: status });
 const changed = () => fail(409, 'The character or its drawing sources changed. Reopen the character and check the references.');
 const viewIds = new Set(VIEWS.map((v) => v.id));
+
+// An interrupted write can leave complete images without a manifest entry.
+// Never reuse an occupied id, including a different format or a dangling link.
+// The directory scan selects a candidate. Only the exclusive link claims it.
+async function placeLocalImage(dir, draft, ext, bytes) {
+  const taken = await occupiedImageIds(dir);
+  for (const image of draft.images) taken.add(image.id);
+  for (let n = draft.seq.image + 1; n <= 999; n++) {
+    const id = 'i' + String(n).padStart(3, '0');
+    if (taken.has(id)) continue;
+    const file = 'images/' + id + ext;
+    if (await writeExclusive(path.join(dir, file), bytes)) return { n, id, file };
+  }
+  throw fail(409, 'This draft has run out of image ids.');
+}
+
+/** Write one validated local image exclusively while the caller holds the draft's writer
+ * lock. The caller decides the selection and saves the whole manifest in one revision. */
+export async function addLocalImage(dir, draft, {
+  bytes, ext, width = null, height = null, origin = null, view = null, parentId = null, prompt = null, role = 'upload',
+}) {
+  if (draft.status !== 'open' || draft.images.length >= MAX_DRAFT_IMAGES || draft.seq.image >= 999) {
+    throw fail(409, 'This draft cannot take any more images.');
+  }
+  if (!/^\.(png|jpe?g|webp)$/.test(ext) || !Buffer.isBuffer(bytes) || !bytes.length) throw fail(400, 'Use PNG, JPEG or WebP.');
+  const { n, id, file } = await placeLocalImage(dir, draft, ext, bytes);
+  const image = {
+    id, batchId: null, role, view, parentId, file, prompt, status: 'done', error: null,
+    provenance: {
+      source: role === 'existing' ? 'existing' : 'upload', origin, model: null, provider: null, style: null,
+      target: null, requestId: null, statusUrl: null, responseUrl: null, seed: null, width, height,
+      sha256: sha(bytes), submits: 0, submittedAt: null, completedAt: new Date().toISOString(), estUsd: null, billedUsd: null,
+    },
+  };
+  return { image, draft: { ...draft, images: [...draft.images, image], seq: { ...draft.seq, image: n } } };
+}
 
 // A link must never turn into someone else's local file on the next paid submission.
 async function regular(file, { optional = false, missing = 409 } = {}) {

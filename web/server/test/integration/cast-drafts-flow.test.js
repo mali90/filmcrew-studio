@@ -68,6 +68,9 @@ test('GET /api/cast/image-models: every registry model with caps, prices and ava
   }
   const sunburst = body.models.find((m) => m.id === SUNBURST_FAL);
   assert.deepEqual(sunburst.prices, { square: 0.0527, portrait: 0.0412 });
+  const nano = body.models.find((m) => m.id === 'nano-banana-3@fal');
+  assert.deepEqual(nano.prices, { square: 0.0414, portrait: 0.0414 });
+  assert.deepEqual(nano.editPrices, { square: 0.0512, portrait: 0.0512 });
   assert.equal(sunburst.recommended, true);
   assert.deepEqual(body.models.find((m) => m.id === 'nano-banana-3@segmind').prices, { square: 0.0393, portrait: 0.0393 });
   assert.deepEqual(body.keys, { fal: true, segmind: false }, 'presence only');
@@ -651,6 +654,18 @@ test('billed replaces estimated: when the provider reports a cost (nano-banana-3
     assert.equal(row.billedSource, 'provider');
     const listed = (await api.get('/api/cast/drafts')).json().drafts.find((x) => x.id === d.id);
     assert.equal(listed.totals.billedUsd, 0.078, 'the list shows the same bill');
+    const edit = { kind: 'edit', imageId: b.imageIds[0], preset: 'clean-front' };
+    const quote = await api.post(`/api/cast/drafts/${d.id}/estimate`, edit);
+    assert.equal(quote.statusCode, 200, quote.body);
+    assert.equal(quote.json().estUsd, 0.0512);
+    assert.equal(S.imagePosts() - p0, 2, 'quoting a clean front is free');
+    const paid = await S.order(d.id, { ...edit, clientToken: token() });
+    assert.equal(paid.statusCode, 202, paid.body);
+    const request = JSON.parse(fs.readFileSync(path.join(S.draftDir(d.id), 'batches', 'b002.request.json'), 'utf8'));
+    assert.equal(request.items[0].estUsd, 0.0512);
+    assert.equal(request.estUsd, quote.json().estUsd);
+    assert.equal((await S.waitBatch(d.id, paid.json().batch.id)).billedUsd, 0.039);
+    assert.equal(S.imagePosts() - p0, 3);
   } finally { delete S.fal.opts.imageCost; }
 });
 

@@ -413,6 +413,24 @@ describe('Start from an image', () => {
 });
 
 describe('Requested edits of an upload', () => {
+  it('uses the one-reference price in Options and for the confirmed first clean front', async () => {
+    const seen = recordRequests();
+    const model = 'nano-banana-3@fal';
+    studio({ ...empty(), model });
+    models({ ...CAST_IMAGE_MODELS, default: model });
+    armBatches({ estimate: (_n, body) => HttpResponse.json(makeCastEstimate(body, { model, estUsd: 0.0512, perImage: [0.0512] })) });
+    renderCreator('/cast/new');
+    await preview();
+    await userEvent.click(screen.getByRole('button', { name: 'Options' }));
+    expect(screen.getByRole('radio', { name: /Nano Banana 3/i })).toHaveTextContent('≈ $0.051 square');
+    const purchase = await pricedButton(clean, '≈ $0.05');
+    expect(purchase.parentElement!.nextElementSibling).toHaveTextContent('1 image × ≈ $0.051');
+    await userEvent.click(purchase);
+    await confirm('Continue');
+    await focusedOnStep('look');
+    expect(ordersIn(seen).map(orderedBody)).toEqual([{ kind: 'edit', imageId: 'i001', preset: 'clean-front' }]);
+  });
+
   it('a cancelled question stores nothing, Continue buys one clean front on the uploaded revision', async () => {
     const seen = recordRequests();
     const { send } = studio();

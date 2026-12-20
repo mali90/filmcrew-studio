@@ -42,6 +42,105 @@ caps rather than one hardcoded set, so a spec planned for one model can exceed a
 re-plan (or revise) after switching instead of assuming every spec renders anywhere. Over-cap casts
 and unsupported aspect ratios are refused **before any LLM or render spend**, not after.
 
+## Cast Creator
+
+**One generated picture is one paid request.** Four looks use four requests. Another take,
+an edit, a restyle, a clean front view and each new angle also cost one request each.
+Uploading your own files, choosing an existing take, adding it from Studio history and
+saving a character are local operations. **Draft profile** uses one separate text-only
+LLM call. Writing the profile yourself or using the local template avoids that call.
+
+### Image estimates
+
+Approximate USD per output from the [Studio price table](../web/server/lib/prices.json).
+GPT Image uses high quality. Nano Banana uses 1K. Portrait applies to full-body and
+back views. The other views and the initial looks are square.
+
+| Model | Provider | Square | Portrait | Billed amount when available |
+|---|---|---:|---:|---|
+| GPT Image 2.6 Sunburst or Flare | fal.ai | $0.0527 | $0.0412 | Estimate only |
+| GPT Image 2.6 Sunburst or Flare | Segmind | $0.0555 | $0.0434 | `metrics.cost` |
+| Nano Banana 3 | fal.ai | $0.0414 | $0.0414 | `usage.cost` |
+| Nano Banana 3 | Segmind | $0.0393 | $0.0393 | `metrics.cost` |
+
+**With a reference image**, Nano Banana 3 on fal.ai is estimated at **$0.0512** per
+picture in either shape. On 2026-12-20, eleven 1K Wren edits cost $0.04606 to $0.05722
+each according to `usage.cost`. Their mean, rounded up to four decimals, adds $0.0098
+to the $0.0414 base example. This sample includes variable reasoning. The provider
+doesn't break out a fixed reference-image fee.
+
+The default four Sunburst looks on fal.ai have an estimated output cost of **$0.2108**.
+Two square views and a full-body view add **$0.1466**. Prompt tokens, reference-image
+inputs and variable reasoning can change the bill. Studio shows the price beside each
+purchase and uses the provider's reported amount when it receives one. A missing rate
+or custom endpoint shows **Price not set** and can still incur a charge.
+[Model selection and transfer settings](PROVIDERS.md#cast-image-models)
+
+### If a request is interrupted
+
+- **Retry** after losing Studio's reply reuses the original order. A second click on a
+  fresh generation action buys another picture.
+- **Check again** uses the accepted request ID to retrieve the existing result. Retrieval
+  makes no new purchase. Recover promptly because providers can expire receipts and files.
+- If the provider may have accepted an order and returned no ID, check the provider's request
+  history before ordering again. Cancelling, discarding or deleting local work cannot undo
+  an accepted charge. Keep the draft and its receipts while investigating.
+
+### Developer smoke checks
+
+Run these only when you intend to spend money on the bundled public Wren character.
+From a source checkout, `npm run cast-smoke -- --plan live` requests one Sunburst look
+and one edit from each configured image provider. The other plans use fal.ai when
+available, otherwise Segmind. They compare Sunburst with Nano Banana 3 on identical
+input. The command verifies the original `wren-01.png`, uses a fixed public brief,
+sends references inline and allows a single submit attempt per picture.
+
+| `--plan` | Requests with both keys | What it checks |
+|---|---:|---|
+| `live` | 4 | Text to image and a coat-colour edit on each provider |
+| `ab` | 16 | A restyle in each of eight presets on each model |
+| `views` | 6 | Three-quarter, profile and full-body views on each model |
+| `all` | 26 | All three plans in sequence, about $1.24 in output estimates before inputs |
+
+`estimatedOutputUsd` is the baseline across all planned images. With both keys,
+`estimatedOrderUsd` includes the eleven Nano allowances and comes to $1.3478 for
+`all` at these rates. The 2026-12-20 checks returned $0.6847318633 in reported
+bills for 13 pictures. The other 13 were fal.ai GPT images with an estimated
+output cost of $0.6736. Their final charges are unknown.
+
+**The $3 limit is cumulative across smoke commands in this checkout.** Pass `--cap 0.50`
+to lower the ceiling for an invocation. Each plan buys new images, including a repeat
+of an earlier plan. The limit applies only to this tool. It cannot impose a provider-side
+billing limit or cover other programs or checkouts.
+
+The command locks `work/cast-smoke/ledger.jsonl` and flushes a reservation to disk before
+each request. It reserves the larger of $0.11 and twice the order estimate to allow for
+inputs. A known bill counts at least the quoted amount. An image without a bill keeps the
+full reservation, even after a restart. A definitive rejection before submission releases
+its hold. An incomplete request, an unexpectedly high bill or insufficient room stops the
+plan. Inspect the results before placing another order.
+
+`npm run cast-smoke -- --report` reads the cumulative account offline. `billedUsd` sums
+reported bills, `estimatedUsd` covers completed outputs with no bill, and `uncertainUsd`
+is the amount held for unresolved requests. `accountedUsd` includes safety allowances.
+Keep the ledger, including after an interruption. For a stale `.ledger.lock`, follow
+[lock recovery](SETUP.md#cast-storage) and verify the owner has exited. A damaged ledger
+requires reconciliation with the journals and provider history before further spending.
+
+If a write fails, keep the terminal JSON report, including any accepted request ID.
+Look under the draft's `batches/` directory for `b001.journal.json` and, if the journal
+failed, a private `b001.recovery.json`. Keep receipt URLs private. Check the provider's
+history before spending again. Starting another plan buys new pictures.
+
+Each run writes local drafts, `run.json` and an `index.html` contact sheet under
+`work/cast-smoke/<run-id>/`. To publish your reviewed choices into the local UI, put
+`picks.json` beside the A/B run's report. Map all eight [preset IDs](../src/lib/cast-prompts.js)
+to the chosen full model IDs, for example `"comic": "nano-banana-3@fal"`. Run
+`npm run cast-smoke -- --install-thumbnails <run-id>` with that run's ID. This offline
+step needs FFmpeg and `cwebp` on PATH. It verifies each source and installs the eight
+512 × 512 WebP files (at most 60,000 bytes each) and `index.json` in
+`web/ui/public/cast-styles/`. A missing picture falls back to the style's icon.
+
 ## Cost 💳
 
 The render backends are **paid, pay-as-you-go** services — **every render spends money**, and

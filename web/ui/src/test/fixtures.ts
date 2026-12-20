@@ -234,7 +234,7 @@ export const CAST_IMAGE_MODELS: CastImageModelsResponse = {
     castModel('gpt-image-2.6-sunburst', 'GPT Image 2.6 Sunburst', 'segmind', { square: 0.0555, portrait: 0.0434 }),
     castModel('gpt-image-2.6-flare', 'GPT Image 2.6 Flare', 'fal', { square: 0.0527, portrait: 0.0412 }),
     castModel('gpt-image-2.6-flare', 'GPT Image 2.6 Flare', 'segmind', { square: 0.0555, portrait: 0.0434 }),
-    castModel('nano-banana-3', 'Nano Banana 3', 'fal', { square: 0.0414, portrait: 0.0414 }, { maxRefs: 14 }),
+    castModel('nano-banana-3', 'Nano Banana 3', 'fal', { square: 0.0414, portrait: 0.0414 }, { maxRefs: 14, editPrices: { square: 0.0512, portrait: 0.0512 } }),
     castModel('nano-banana-3', 'Nano Banana 3', 'segmind', { square: 0.0393, portrait: 0.0393 }, { maxRefs: 14 }),
   ],
   default: SUNBURST,

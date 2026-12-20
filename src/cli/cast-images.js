@@ -45,7 +45,7 @@ import log from '../lib/logger.js';
 import { parseArgs } from '../lib/args.js';
 import {
   LIMITS, createDraft, foldJournals, isPidAlive, occupiedImageIds, planBatch, readDraft, readJournal,
-  setSelection, withDraftLock, writeDraft, writeRequest,
+  setSelection, withDraftLock, writeDraft,
 } from '../lib/cast-draft.js';
 import { IMAGE_PROVIDER_LABELS, defaultImageModel, imageCapsFor, normalizeImageModel } from '../lib/image-models.js';
 import { STYLE_PRESETS, styleById } from '../lib/cast-prompts.js';
@@ -53,7 +53,7 @@ import { assertNameFree, withCastSaveLock } from '../lib/cast-commit.js';
 import { assertCliBinding, assertNewReferencesFree } from '../lib/cast-binding.js';
 import { assertImageKeys, hasFalKey, hasSegmindKey, runBatch } from '../lib/image-gen.js';
 import {
-  argReader, assertKnownArgs, assertNoActiveBatches, bad, draftBusy, failAndExit, printJson, shown, skipDeadRequests,
+  argReader, assertKnownArgs, assertNoActiveBatches, bad, failAndExit, recordPlanned, printJson, shown, skipDeadRequests,
 } from '../lib/cast-cli.js';
 
 const USAGE = [
@@ -209,27 +209,6 @@ async function settleUnrun(draftDir, batchId, err) {
   } catch (e) {
     log.warn(`could not record batch ${batchId} in draft.json (${e.message})`);
   }
-}
-
-/**
- * Standalone, under the draft's writer lock: write the immutable request, record the batch in
- * draft.json, run it, fold it back in. The request file is still created exclusively and FIRST, so a
- * planner that meets one it does not own (a dead run's leftover is skipped beforehand; a live one is
- * another writer) is refused having written nothing at all.
- */
-async function recordPlanned(draftDir, draft, { request, draftPatch }, now) {
-  // The writer's pid rides in the request, for skipDeadRequests if this process dies before the
-  // manifest lists the batch.
-  try {
-    await writeRequest(draftDir, { ...request, pid: process.pid });
-  } catch (e) {
-    if (e.code !== 'EEXIST') throw e;
-    throw draftBusy(request.batchId);
-  }
-  // The batch carries THIS process's pid: if it dies before the journal is claimed (nothing sent
-  // yet), the next fold ends the batch instead of leaving it queued forever.
-  const batches = draftPatch.batches.map((b) => (b.id === request.batchId ? { ...b, pid: process.pid } : b));
-  await writeDraft(draftDir, { ...draft, ...draftPatch, batches }, { now });
 }
 
 async function runPlanned(draftDir, draft, plan, caps, now, body) {

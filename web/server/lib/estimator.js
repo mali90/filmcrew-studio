@@ -444,10 +444,10 @@ export const IMAGE_PRICES = deepFreeze(structuredClone(Object.fromEntries(Object
  * Estimate a batch of images, one figure per image, for the model a batch would be sent to.
  * Delegates to the engine's estimateImageItems, so an unknown price (a custom@* model, an unpriced
  * row, a missing shape, an id with no row of its own) is `null` + `unknownPrice`, never 0, and a
- * total rounds UP at the 4th decimal. Input-image tokens on edits are not modelled (prices.json
- * says so on every priced row); the label says this is an estimate, never a bill.
+ * total rounds UP at the 4th decimal. Where available, edits include the measured allowance
+ * in prices.json. Actual input tokens and reasoning vary.
  * @param {string} modelId  a compound image model id, e.g. 'gpt-image-2.6-sunburst@fal'
- * @param {{shape:string}[]} items
+ * @param {{shape:string, inputs?:string[]}[]} items
  * @returns {{perImage:(number|null)[], totalUsd:number|null, unknownPrice?:true, currency:'USD', label:'estimate'}}
  */
 export function estimateImages(modelId, items) {

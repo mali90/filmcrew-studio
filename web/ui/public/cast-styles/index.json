@@ -1,0 +1,94 @@
+{
+  "v": 1,
+  "character": "Wren",
+  "images": [
+    {
+      "id": "3d-animated",
+      "label": "3D animated",
+      "model": "gpt-image-2.6-sunburst@fal",
+      "file": "3d-animated.webp",
+      "width": 512,
+      "height": 512,
+      "bytes": 54908,
+      "sha256": "83e5423bbd4b8b5ea697c609103b395c6bd648336a1fcd9d07ded5bcbcae06e4",
+      "sourceSha256": "25b4f2e6b3ed4171446c261e76bd7296cd4f122b4e6023b118632ecd2e6eb5bc"
+    },
+    {
+      "id": "realistic",
+      "label": "Realistic",
+      "model": "nano-banana-3@fal",
+      "file": "realistic.webp",
+      "width": 512,
+      "height": 512,
+      "bytes": 58754,
+      "sha256": "7fe605fb3a5b89b8d1960fd27967392458c0781bdc01ef67f493bd27b1a0ec2b",
+      "sourceSha256": "1b31454520e7b83eb8379e7076fec4e71d8336ce5cbcca6f3a1b4a3886393d50"
+    },
+    {
+      "id": "chibi",
+      "label": "Chibi",
+      "model": "gpt-image-2.6-sunburst@fal",
+      "file": "chibi.webp",
+      "width": 512,
+      "height": 512,
+      "bytes": 54282,
+      "sha256": "00806f17a5d4c390d140eac71422af985bbc7a097d3de9f15f4f2bc9546e6000",
+      "sourceSha256": "de0e3515bb62aa6d8b0785098d8e71826856b1591b1ae20e88be74b66bc214d5"
+    },
+    {
+      "id": "anime",
+      "label": "Anime",
+      "model": "gpt-image-2.6-sunburst@fal",
+      "file": "anime.webp",
+      "width": 512,
+      "height": 512,
+      "bytes": 59322,
+      "sha256": "bad24ab0d40b4fa86e00534697e68175826da33302672fc3f3d0773726c563a9",
+      "sourceSha256": "e1805217ab939ce4252263171e4b78ceb3085a53cae8612a78e4701ee7cacfdd"
+    },
+    {
+      "id": "2d-cartoon",
+      "label": "2D cartoon",
+      "model": "gpt-image-2.6-sunburst@fal",
+      "file": "2d-cartoon.webp",
+      "width": 512,
+      "height": 512,
+      "bytes": 57250,
+      "sha256": "b22a2ed715c12e7b192cfd516e5305f75c4a377afe22e2674ca691db046ef8d5",
+      "sourceSha256": "12493db96ff38eb0612b5384bf636b6ce0111ca7278b668ea97cfed0d8f437ea"
+    },
+    {
+      "id": "claymation",
+      "label": "Claymation",
+      "model": "gpt-image-2.6-sunburst@fal",
+      "file": "claymation.webp",
+      "width": 512,
+      "height": 512,
+      "bytes": 58908,
+      "sha256": "51c1da59f4195f4c8aac2edf76b8e0013146a463569796a0c6381b7f851c4917",
+      "sourceSha256": "418e59fac9fcf1d7d0a0c55c2f5e85c0ac700c5394a8629b37bb3e16c4356533"
+    },
+    {
+      "id": "storybook",
+      "label": "Storybook",
+      "model": "gpt-image-2.6-sunburst@fal",
+      "file": "storybook.webp",
+      "width": 512,
+      "height": 512,
+      "bytes": 55250,
+      "sha256": "c0be585244045e854f50b20a7fb52f66dafb1545c4cd9ad4850896f24ad72ed3",
+      "sourceSha256": "03bff40afcd2a7cb3c0eaadff76be61c530314ef30aa3ad6376236525bbcd6e5"
+    },
+    {
+      "id": "comic",
+      "label": "Comic",
+      "model": "gpt-image-2.6-sunburst@fal",
+      "file": "comic.webp",
+      "width": 512,
+      "height": 512,
+      "bytes": 56702,
+      "sha256": "65bcfcd1af1a2ddc762edf697702a7952f45dba5a96973c41ffff935148d6726",
+      "sourceSha256": "9f312788a8de2a584848e52c22992ff2d5bc3b4d85deddf0f0a26b7d832381cf"
+    }
+  ]
+}

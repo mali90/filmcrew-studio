@@ -23,9 +23,11 @@ export interface ModelOption {
 const noKey = (providerLabel: string) => `No ${providerLabel} key — add one in Settings.`;
 
 /** Only the active choice uses the draft's saved endpoint. New picks use the current settings. */
-export function modelOptions({ models, custom, keys }: CastImageModelsResponse, active?: Pick<CastDraft, 'model' | 'custom'> | null): ModelOption[] {
-  const listed = models.map(({ id, model, provider, label, providerLabel, prices, recommended, billedCost, available }) => (
-    { id, model, provider, label, providerLabel, prices, recommended, billedCost, available, reason: available ? null : noKey(providerLabel) }));
+export function modelOptions({ models, custom, keys }: CastImageModelsResponse, active?: Pick<CastDraft, 'model' | 'custom'> | null, mode: 'looks' | 'edit' = 'looks'): ModelOption[] {
+  const listed = models.map(({ id, model, provider, label, providerLabel, prices, editPrices, recommended, billedCost, available }) => ({
+    id, model, provider, label, providerLabel, prices: mode === 'edit' ? editPrices ?? prices : prices,
+    recommended, billedCost, available, reason: available ? null : noKey(providerLabel),
+  }));
   const own = (custom?.models ?? []).map((m) => ({
     id: m.id, model: 'custom', provider: m.provider, label: custom!.ready ? imageModelLabel(m.id, custom) : 'Custom model',
     providerLabel: m.providerLabel, prices: m.prices, recommended: false, billedCost: false,

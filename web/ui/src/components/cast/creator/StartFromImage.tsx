@@ -42,7 +42,7 @@ function UploadActions({ props, image, defaultBackend, disabled }: {
     onPreviewStyle?.(styleName(style) ?? 'Match my image');
     return () => onPreviewStyle?.();
   }, [style, onPreviewStyle]);
-  const choice = useImageChoice(draft, brief);
+  const choice = useImageChoice(draft, brief, 'edit');
   const { models, inUse } = choice;
   const [paid, setPaid] = useState(false);
   const held = useSyncExternalStore(watchHolds, () => isHeld(draft?.id));

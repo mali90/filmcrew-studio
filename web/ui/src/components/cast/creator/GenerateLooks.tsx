@@ -29,9 +29,9 @@ export const CLOSED = 'This draft is closed — nothing more can be generated in
 export const isBlank = (brief: CreatorBrief) => !brief.description.trim() && !brief.look.trim();
 
 /** The model the next batch runs on, and why it could not run right now. */
-function modelInUse(models: CastImageModelsResponse, brief: CreatorBrief, draft: CastDraft | null) {
+function modelInUse(models: CastImageModelsResponse, brief: CreatorBrief, draft: CastDraft | null, mode: 'looks' | 'edit' = 'looks') {
   const model = brief.model ?? models.default;
-  const options = modelOptions(models, draft?.model === model ? draft : null);
+  const options = modelOptions(models, draft?.model === model ? draft : null, mode);
   const option = options.find((o) => o.id === model);
   const names = draftModelNames(model, draft, models.custom);
   const maker: OrderMaker = { modelLabel: names.model, providerLabel: names.provider ?? 'its provider', reportsBilled: option?.billedCost };
@@ -59,11 +59,11 @@ export function ModelsUnread({ query }: { query: UseQueryResult<CastImageModelsR
   );
 }
 
-export function useImageChoice(draft: CastDraft | null, brief: CreatorBrief) {
+export function useImageChoice(draft: CastDraft | null, brief: CreatorBrief, mode: 'looks' | 'edit') {
   const modelsQ = useQuery({ queryKey: ['cast-image-models'], queryFn: api.castImageModels, refetchOnMount: !draft });
 
   const models = modelsQ.data;
-  const inUse = models && modelInUse(models, brief, draft);
+  const inUse = models && modelInUse(models, brief, draft, mode);
   // A cached catalog (or an earlier read still in flight) may predate a key
   // added in another tab. Verify a missing provider before changing a saved
   // model. Wait for a successful response even if cached data remains visible.
@@ -85,7 +85,7 @@ type ModelPickerProps = Pick<StepProps, 'brief' | 'onBrief'> & { disabled?: bool
 
 /** A drawing with a fixed number of images can still use another model or provider. */
 export function DraftModelOptions({ draft, ...props }: Pick<StepProps, 'draft'> & ModelPickerProps) {
-  const choice = useImageChoice(draft, props.brief);
+  const choice = useImageChoice(draft, props.brief, 'edit');
   return <ImageModelPicker {...props} choice={choice} />;
 }
 
@@ -123,7 +123,7 @@ export function GenerateLooks({ label, onPlaced, className, footer, ...props }: 
   footer?: ReactNode;
 }) {
   const { draft, brief, onBrief, first, autosave, nameIssue } = props;
-  const choice = useImageChoice(draft, brief);
+  const choice = useImageChoice(draft, brief, 'looks');
   const { modelsQ, models, inUse, canReplace } = choice;
   const [count, setCount] = useState(readLooksCount);
   let bar: ReactNode;

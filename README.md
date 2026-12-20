@@ -78,6 +78,14 @@ From there: type an idea → the agents plan it (uses your LLM, no render spend)
 - Give recurring characters a face and a voice on the **Cast** page, then star them in any idea.
 - Describe a reusable **environment** — a world, mood and palette in words — once on the **Cast** page, then set any idea in it.
 
+## Cast Creator
+
+On a fresh install, choose **Open Cast** on the welcome screen to work with local pictures before setting up video generation.
+
+Open **Cast → New character** to describe a character and generate looks, or choose **Use my own image** to start with a local picture. Choose a hero, add matching views, and save a reusable character. Open an existing character and select **Generate** to add views to its references. **Studio history** keeps the source images and earlier takes available for review.
+
+Image generation and edits require an image-provider key and can incur charges. Uploading, choosing images, editing profile text, and saving are local operations. **Draft profile** uses your configured planner and can incur a separate LLM charge. [Setup and everyday use](docs/SETUP.md#cast-creator) · [Pricing and recovery](docs/COST.md#cast-creator)
+
 ## Prefer the terminal?
 
 The same pipeline is fully drivable as CLIs:
@@ -95,6 +103,7 @@ npm run engine -- --brief "your idea here" --render --probe   # long multi-job v
 | `npm run render-job -- --spec runs/<id>/spec.json --job K2 --out runs/<id>/renders/t3` | Re-render one job as a new take (seam-chained). Pin either end to a neighbour with `--first-frame-from` / `--last-frame-from`, send edited words with `--prompt-overrides`, and keep or change the starting point with `--seed` (Segmind Seedance). |
 | `npm run render -- --spec <spec.json>` | Render an existing plan. |
 | `npm run assemble -- --from runs/<id>/renders/<take>` | Finish or re-stitch a prior render — free, no API calls (unless you pass `--upscale`, or have `UPSCALE_ENABLED=true` in your `.env`: either one adds a paid Topaz pass over every sub-1080p clip in it). |
+| `npm run cast-draft -- list` | List local drafts. See the [terminal workflow](docs/SETUP.md#cast-creator-from-a-terminal) for `cast-images` and `cast-profile`, which can incur charges. |
 | `npm run mint-voice -- <name> <clip.mp3>` | Give a character a persistent voice (once per character). |
 
 Three video models across two providers: **Kling 3.0** (default, fal-only), **Seedance 2.0** and **Seedance 2.5** — the two Seedance models render on **fal.ai or Segmind**, your choice. Pick per run with `--backend`, or set the default in Settings. Backends are named `<model>@<provider>` (`kling-o3@fal`, `seedance-2.0@fal`, `seedance-2.5@fal`, `seedance-2.0@segmind`, `seedance-2.5@segmind`); the old one-word `kling`/`seedance` names still work everywhere, including in specs already on disk. Only the Segmind pair lets a re-render reuse the clip's own seed to **fix this take** instead of rolling a new one — the fal backends offer no such choice. You only need a key for the provider you render on — a **Segmind-only install needs no fal account at all**. How they differ, and what a Segmind-only setup can and can't do: [docs/PROVIDERS.md](docs/PROVIDERS.md). Slow, hand-held setup (including editing `.env` yourself): [docs/SETUP.md](docs/SETUP.md).
@@ -173,11 +182,11 @@ Rendering is **paid, pay-as-you-go** at your render provider — every render sp
 ## Docs
 
 - [docs/SETUP.md](docs/SETUP.md) — manual setup, custom characters, config reference
-- [docs/PROVIDERS.md](docs/PROVIDERS.md) — video models, planners, `.env` options
-- [docs/COST.md](docs/COST.md) — model limits and current prices
+- [docs/PROVIDERS.md](docs/PROVIDERS.md) — render and cast image models, planners, and configuration
+- [docs/COST.md](docs/COST.md) — model limits, pricing estimates, and billing details
 - [docs/PROMPTS.md](docs/PROMPTS.md) — what gets sent per clip, the byte budgets, and editing it
 - [docs/STITCHING.md](docs/STITCHING.md) — how the clips become one video (seamless vs hard-cut seams)
-- [web/README.md](web/README.md) — web app architecture (for contributors)
+- [web/README.md](web/README.md) — web app architecture and API
 - [CHANGELOG.md](CHANGELOG.md)
 
 ## Contributing & support
