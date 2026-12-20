@@ -114,9 +114,22 @@ beforeEach(() => { restoreStorage = installStorage(PAID_CONFIRMED); sessionStora
 afterEach(() => restoreStorage());
 
 describe('Profile — asking the LLM', () => {
+  it('a handwritten profile on disk is written work, with a first draft still available', async () => {
+    const seen = recordRequests();
+    serve({ profileVersion: 'e'.repeat(64), hasProfileDraft: false });
+    server.use(http.get('/api/cast/drafts/:id/profile', () =>
+      HttpResponse.json(makeCastProfile({ source: 'profile/edited.md', text: 'My own profile.' }))));
+    await openProfile();
+    await shows('My own profile.');
+    expect(rail()).toHaveTextContent(/written/);
+    expect(screen.queryByRole('button', { name: 'Draft again' })).toBeNull();
+    await ready('Draft the profile');
+    expect(changesIn(seen)).toEqual([]);
+  });
+
   it('reads a standalone answer before allowing changes, with no Studio job on record', async () => {
     const seen = recordRequests();
-    serve({ profileVersion: 'a'.repeat(64) });
+    serve({ profileVersion: 'a'.repeat(64), hasProfileDraft: true });
     const { open, opened } = gate();
     server.use(http.get('/api/cast/drafts/:id/profile', async () => {
       await opened;

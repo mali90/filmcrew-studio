@@ -48,9 +48,18 @@ const keeper = { slug: 'keeper', name: 'Keeper', description: '# Keeper', refs: 
 const withCharacters = () => server.use(http.get('/api/cast/characters', () => HttpResponse.json({ characters: [keeper], unassigned: { references: [], voices: [] } })));
 
 describe('Cast — drafts in progress', () => {
+  it('labels a profile written by hand independently of the discard revision', async () => {
+    withCharacters();
+    serveDrafts([makeCastDraftRow({ profileVersion: 'e'.repeat(64), hasProfileDraft: false, images: 0, done: 0, cover: null })]);
+    renderCast();
+    const card = (await screen.findByRole('link', { name: 'Continue Bea (draft)' })).closest('article');
+    expect(card).toHaveTextContent(/written profile/i);
+    expect(card).not.toHaveTextContent(/profile draft|nothing yet|\$/i);
+  });
+
   it('explains a standalone profile-only draft without claiming nothing has been purchased', async () => {
     withCharacters();
-    serveDrafts([makeCastDraftRow({ profileVersion: 'b'.repeat(64), images: 0, done: 0, cover: null,
+    serveDrafts([makeCastDraftRow({ profileVersion: 'b'.repeat(64), hasProfileDraft: true, images: 0, done: 0, cover: null,
       totals: { ...makeCastDraftRow().totals, submits: 0, estUsd: 0, billedUsd: 0 } })]);
     renderCast();
     const card = (await screen.findByRole('link', { name: 'Continue Bea (draft)' })).closest('article');

@@ -229,6 +229,48 @@ const quoteFor = async (id, body) => {
 };
 const orderAt = (id, body, quote) => api.post(batches(id), { ...body, clientToken: token(), quote });
 
+test('a queued order with changed provider arguments is refused before claiming or charging any image', async (t) => {
+  const d = await S.newDraft({ name: 'Iris', model: SUNBURST_FAL });
+  t.after(() => { releaseImages(); return S.waitIdle(d.id); });
+  await idleCastLane();
+  holdImages();
+  const posts = S.imagePosts();
+  const first = await S.order(d.id, { kind: 'looks', count: 1, clientToken: token() });
+  assert.equal(first.statusCode, 202, first.body);
+  const active = first.json().batch.id;
+  await waitAccepted(d.id, active);
+  const body = { kind: 'looks', count: 2 };
+  const order = { ...body, clientToken: token(), quote: await quoteFor(d.id, body) };
+  const queued = await api.post(batches(d.id), order);
+  assert.equal(queued.statusCode, 202, queued.body);
+  assert.ok(queued.json().queued.position >= 1);
+  const bid = queued.json().batch.id;
+  const pathBase = path.join(S.draftDir(d.id), 'batches', bid);
+  const request = JSON.parse(fs.readFileSync(pathBase + '.request.json', 'utf8'));
+  request.items.at(-1).args.prompt = 'Changed behind the quote';
+  fs.writeFileSync(pathBase + '.request.json', JSON.stringify(request));
+  releaseImages();
+  assert.equal((await S.waitBatch(d.id, active)).state, 'done');
+  const refused = await S.waitBatch(d.id, bid);
+  assert.equal(S.imagePosts() - posts, 1, 'only the first order was submitted');
+  assert.equal(refused.state, 'failed');
+  assert.match(refused.error, /nothing was sent.*no charge/i);
+  assert.match(refused.error, /verify.*order|order.*verified/i);
+  assert.match(refused.error, /review.*price/i);
+  assert.doesNotMatch(refused.error, /fingerprint|draft\.json|cast-images/i);
+  assert.ok(!fs.existsSync(pathBase + '.journal.json'));
+  const v = await S.view(d.id);
+  assert.equal(v.totals.submits, 1);
+  for (const img of v.images.filter((x) => x.batchId === bid)) {
+    assert.equal(img.status, 'not-sent');
+    assert.equal(img.provenance.submits, 0);
+  }
+  const replay = await api.post(batches(d.id), order);
+  assert.equal(replay.statusCode, 200, replay.body);
+  assert.equal(replay.json().batch.id, bid);
+  assert.equal(S.imagePosts() - posts, 1);
+});
+
 test('an order for views is bound to the takes the draft holds of them: another tab\'s order for the same views since → 409, ZERO POSTs, draft.json byte-identical — while they are drawn, and after; a Redraw at a fresh quote buys one', async (t) => {
   const d = await S.newDraft({ name: 'Two Tabs', model: SUNBURST_FAL });
   t.after(() => { releaseImages(); return S.waitIdle(d.id); }); // whatever it bought: a held batch would hold up the end of the file

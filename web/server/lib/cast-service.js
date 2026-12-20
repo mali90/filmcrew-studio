@@ -65,7 +65,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import {
   ACTIVE_BATCH_STATES, BATCH_ID_RE, BATCH_KINDS, DRAFT_ID_RE, IMAGE_ID_RE, LIMITS, MAX_DRAFT_IMAGES, MAX_REFS, PROFILE_JOB_RE, SAFE_NAME,
-  createDraft, draftDirFor, draftImagePath, draftOwnFile, draftView, foldJournals, imageSpecsFor, isPidAlive, ledgerTotals,
+  canonicalJson, createDraft, draftDirFor, draftImagePath, draftOwnFile, draftView, foldJournals, imageSpecsFor, isPidAlive, ledgerTotals,
   occupiedImageIds, planBatch, profileJobStatus, readDraft, readProfileJournal, setSelection, withDraftLock, withLock, writeDraft, writeRequest,
 } from '../../../src/lib/cast-draft.js';
 import { PROFILE_READ_MAX, appendInventory, applyCommit, assertNameFree, characterSlug, planCommit, profileFor, withCastSaveLock, writeCharacterMeta } from '../../../src/lib/cast-commit.js';
@@ -167,7 +167,7 @@ const labelOf = (v) => (typeof v === 'string' && v.trim() && v.trim().length <= 
  * profile: `edited`, with the failure in `error` — not `failed` while the edit is what a save uses.
  */
 function landProfile(draft, { found = [], error = null, at }) {
-  const { serverPid: _queuedBy, pid: _worker, ...p } = draft.profile ?? {};
+  const { serverPid: _queuedBy, pid: _worker, reviewedEditRev: _reviewed, ...p } = draft.profile ?? {};
   const overEdit = p.file === PROFILE_EDITED;
   const drafts = Array.isArray(p.drafts) ? [...p.drafts] : [];
   const ledger = Array.isArray(draft.ledger) ? [...draft.ledger] : [];
@@ -270,13 +270,6 @@ function checkFields(body, spec, what) {
   return body;
 }
 
-/** JSON with every object's keys in one order, so two equal plans always hash alike. */
-function canonical(v) {
-  if (Array.isArray(v)) return `[${v.map(canonical).join(',')}]`;
-  if (v && typeof v === 'object') return `{${Object.keys(v).sort().map((k) => `${JSON.stringify(k)}:${canonical(v[k])}`).join(',')}}`;
-  return JSON.stringify(v ?? null);
-}
-
 /** The images a draft already lists of the view `planned` would draw: from the same look and, a custom view being
  *  whatever its words say, in the same words. */
 function takesOf(draft, planned) {
@@ -320,7 +313,7 @@ export function quoteOf(draft, plan) {
       role: it.role, view: it.view, parentId: it.parentId, estUsd: it.estUsd,
       ...(r.kind === 'views' ? { takes: takesOf(draft, planned(it)) } : {}),
     }));
-  return crypto.createHash('sha256').update(canonical({
+  return crypto.createHash('sha256').update(canonicalJson({
     v: 2, draftId: draft.id, kind: r.kind, provider: r.provider, model: r.model, family: r.family, items,
     estUsd: plan.estUsd, unknownPrice: plan.unknownPrice === true, skipped: plan.skipped ?? [],
   })).digest('hex');
@@ -719,6 +712,21 @@ export function createCastService({
       throw conflict(`drafts/${path.basename(dir)} holds draft ${raw.id} (a copied folder?) — the studio leaves it alone`, 'move it back under its own id, or delete the copy');
     }
     const folded = withReports(await reconcile(await foldJournals(withFacts(raw), dir, { isAlive: alive }), dir));
+    // Check both a live completion and a journal recovered after a restart. A local
+    // editor can change the file while the worker runs, or while a fold waits for
+    // the writer lock. Only the exact edit reviewed at purchase may be set aside.
+    if (PROFILE_PENDING.has(raw.profile?.state) && folded.profile.state === 'ready' && raw.profile.reviewedEditRev !== undefined) {
+      const current = await profileFor(dir, '', { maxBytes: PROFILE_READ_MAX }).catch(() => null);
+      if (!current || (current.source === PROFILE_EDITED && textRev(current) !== raw.profile.reviewedEditRev)) {
+        const p = folded.profile;
+        delete p.setAsideEdit;
+        p.error = `The local profile changed or could not be checked. Your LLM answer is saved in ${p.file}.`;
+        if (current) {
+          p.file = PROFILE_EDITED;
+          p.state = 'edited';
+        }
+      }
+    }
     return { raw, draft: folded };
   }
 
@@ -803,9 +811,9 @@ export function createCastService({
    * open '/Users/…'`), and a child's journal may carry one too.
    */
   async function viewOf(dir, draft) {
-    const [urls, profileVersion] = await Promise.all([mediaUrls(dir, draft), visibleProfileVersion(dir)]);
+    const [urls, inventory] = await Promise.all([mediaUrls(dir, draft), visibleProfileInventory(dir)]);
     const view = draftView(draft, dir, (abs) => urls.get(abs) ?? null);
-    if (profileVersion) view.profileVersion = profileVersion;
+    Object.assign(view, inventory);
     if (view.target && view.status === 'open') {
       const reason = restartReason(view);
       if (reason) view.target.restartReason = reason;
@@ -820,6 +828,7 @@ export function createCastService({
     for (const b of view.batches ?? []) if (b) delete b.evidence; // a record for the fold; its outcomes are in images
     if (view.profile) {
       delete view.profile.setAsideEdit; // a note to save(), not part of the profile
+      delete view.profile.reviewedEditRev;
       delete view.profile.jobs; // the double-click record (enqueueProfile), not part of the profile
       if ('error' in view.profile) view.profile.error = said(view.profile.error);
     }
@@ -1183,6 +1192,7 @@ export function createCastService({
   /** Why a job that ended WITHOUT a journal ended. No journal means no request: it is claimed first. */
   function unsentEnd(evt, dir) {
     const said = scrub(refusalOf(evt.logTail), dir);
+    if (/nothing was (sent|fetched) \(no charge\)/i.test(said)) return said;
     if (said) return `cast-images refused the batch before sending anything: ${said}${/nothing was (sent|fetched)/i.test(said) ? '' : ' — nothing was sent'} (no charge).`;
     const why = evt.type === 'done' ? 'ended without recording its batch' : `could not run (${scrub(oneLine(evt.message ?? 'no reason given', 300), dir)})`;
     return `The image job ${why} — nothing was sent (no charge).`;
@@ -1403,24 +1413,35 @@ export function createCastService({
     return st ? folder : null;
   }
 
-  // Standalone cast-profile adds numbered answers under the writer lock without touching
-  // draft.json. Bind a discard to those files too. lstat keeps the inventory bounded to
-  // metadata, even for a huge file or a link planted in a copied draft.
-  async function profileVersionOf(dir) {
+  // Neither a standalone answer nor a manual edit has to touch draft.json. Bind
+  // discard to both. Only numbered answers are evidence of an LLM draft.
+  async function profileInventoryOf(dir) {
     const folder = await profileFolder(dir);
-    if (!folder) return undefined;
-    const answers = [];
+    if (!folder) return {};
+    const files = [];
+    let hasProfileDraft = false;
     for (const file of (await fs.promises.readdir(folder)).sort()) {
-      if (!PROFILE_DRAFT_RE.test(`profile/${file}`)) continue;
+      const edited = `profile/${file}` === PROFILE_EDITED;
+      if (!edited && !PROFILE_DRAFT_RE.test(`profile/${file}`)) continue;
       const st = await fs.promises.lstat(path.join(folder, file), { bigint: true });
-      if (st.isFile()) answers.push([file, String(st.ino), String(st.size), String(st.mtimeNs), String(st.ctimeNs)]);
+      if (!st.isFile()) continue;
+      const entry = [file, String(st.ino), String(st.size), String(st.mtimeNs), String(st.ctimeNs)];
+      if (!edited) hasProfileDraft = true;
+      else if (st.size <= PROFILE_READ_MAX) {
+        // An editor may preserve the size and timestamps. Hash the actual text
+        // with the same bounded, link-safe reader used for profile confirmation.
+        const edit = await profileFor(dir, '', { maxBytes: PROFILE_READ_MAX });
+        if (edit.source !== PROFILE_EDITED) continue; // blank text is no edit
+        entry.push(textRev(edit));
+      }
+      files.push(entry);
     }
-    return answers.length ? sha256(JSON.stringify(answers)) : undefined;
+    return files.length ? { profileVersion: sha256(JSON.stringify(files)), hasProfileDraft } : {};
   }
 
   // A damaged profile folder must not hide the draft's images. Deletion always checks
   // the real inventory again under the writer lock and refuses an unreadable folder.
-  const visibleProfileVersion = (dir) => profileVersionOf(dir).catch(() => undefined);
+  const visibleProfileInventory = (dir) => profileInventoryOf(dir).catch(() => ({}));
 
   let tmpSeq = 0;
   /**
@@ -2116,12 +2137,12 @@ export function createCastService({
         const dir = dirOf(id);
         let draft;
         let urls;
-        let profileVersion;
+        let inventory;
         try {
-          ({ draft, urls, profileVersion } = await withDraft(id, async () => {
+          ({ draft, urls, inventory } = await withDraft(id, async () => {
             await assertFolder(dir);
             const { draft: d } = await loadFolded(dir);
-            return { draft: d, urls: await mediaUrls(dir, d), profileVersion: await visibleProfileVersion(dir) };
+            return { draft: d, urls: await mediaUrls(dir, d), inventory: await visibleProfileInventory(dir) };
           }));
         } catch { continue; } // not a draft (yet), damaged, or a link: never listed
         if (draft.target?.promote) continue;
@@ -2132,7 +2153,7 @@ export function createCastService({
         if (!images.length && !active && !profiled) {
           // A terminal answer is real work without a Studio job. Ignore blank files and
           // the generated template, using the same safe, bounded reader as GET /profile.
-          const answer = profileVersion && await shownProfile(dir, draft).catch(() => null);
+          const answer = inventory.profileVersion && await shownProfile(dir, draft).catch(() => null);
           if (!answer || answer.source === 'template') continue;
         }
         if (status && draft.status !== status) continue;
@@ -2144,7 +2165,7 @@ export function createCastService({
         rows.push({
           id: draft.id, kind: draft.kind, ...(draft.target && { target: draft.target }), status: draft.status, name: draft.brief?.name ?? '', style: draft.brief?.style ?? null,
           model: draft.model, images: images.length, done: done.length, active, profile: draft.profile?.state ?? 'none',
-          ...(profileVersion && { profileVersion }),
+          ...inventory,
           cover, totals: ledgerTotals(draft), createdAt: draft.createdAt, updatedAt: draft.updatedAt,
         });
       }
@@ -2477,7 +2498,9 @@ export function createCastService({
           await profileFolder(dir); // the child writes into it: never through a link out of the draft
           // Check after clientToken replay, while holding the same writer lock as the job.
           // A local edit to the profile file can leave the draft revision unchanged.
-          if (body.expect && (draft.updatedAt !== body.expect.updatedAt || textRev(await shownProfile(dir, draft)) !== body.expect.textRev)) {
+          const reviewed = await shownProfile(dir, draft);
+          const rev = textRev(reviewed);
+          if (body.expect && (draft.updatedAt !== body.expect.updatedAt || rev !== body.expect.textRev)) {
             throw conflict(`the brief or profile changed since you reviewed it — ${notCalled}`, 'read both again before drafting a new profile');
           }
           const n = (Number(draft.seq?.profile) || 0) + 1;
@@ -2489,6 +2512,8 @@ export function createCastService({
             // pid: the worker's, recorded when it starts (its journal names it too, once claimed).
             profile: {
               ...(draft.profile ?? {}), state: 'queued', jobId, serverPid: process.pid, pid: null, error: null,
+              file: reviewed.source === 'template' ? null : reviewed.source,
+              reviewedEditRev: reviewed.source === PROFILE_EDITED ? rev : null,
               // every profile job this draft was asked for, by the click that asked (see `dup` above)
               jobs: [...(Array.isArray(draft.profile?.jobs) ? draft.profile.jobs : []), { jobId, clientToken: token, at: nowIso() }],
             },
@@ -2702,7 +2727,7 @@ export function createCastService({
             // The sidecar line each saved image gets: the descriptions of the saved images, nothing else.
             const stored = Object.fromEntries([sel.hero, ...views].filter((x) => typeof sel.descriptions?.[x] === 'string' && sel.descriptions[x])
               .map((x) => [x, sel.descriptions[x]]));
-            if (canonical(stored) !== canonical(wantDescriptions)) {
+            if (canonicalJson(stored) !== canonicalJson(wantDescriptions)) {
               throw conflict('the image descriptions changed since this page showed them — nothing was saved', 'reload the draft, check the descriptions, and save again');
             }
             // applyCommit reads draft.json and records into it, and planCommit reads the profile from
@@ -2983,7 +3008,7 @@ export function createCastService({
           if (typeof updatedAt !== 'string' || !updatedAt) {
             throw bad('confirm the draft revision with updatedAt', 'check the draft again before deleting it');
           }
-          if (draft.updatedAt !== updatedAt || profileVersion !== await profileVersionOf(dir)) {
+          if (draft.updatedAt !== updatedAt || profileVersion !== (await profileInventoryOf(dir)).profileVersion) {
             throw conflict('this draft changed since you reviewed it — nothing was deleted', 'check the draft and confirm again');
           }
           await fs.promises.rename(dir, tomb);

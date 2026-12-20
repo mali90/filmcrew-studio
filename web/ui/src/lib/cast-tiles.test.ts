@@ -28,9 +28,10 @@ const AMBIGUOUS = { kind: 'ambiguous', message: 'no answer' };
 const rejected = (over: Partial<CastImage> = {}) => makeCastImage({ status: 'failed', provenance: prov({ submits: 0, requestId: null }), error: { kind: 'validation', message: 'image_size is invalid' }, ...over });
 
 describe('tileStateOf', () => {
-  const settled: Partial<Record<CastImageStatus, TileState>> = { done: 'done', refused: 'refused', failed: 'failed', abandoned: 'unknown', 'not-sent': 'cancelled' };
+  const settled: Partial<Record<CastImageStatus, TileState>> = { done: 'done', refused: 'refused', failed: 'failed', abandoned: 'unknown' };
   it.each(IMAGE_STATUSES.flatMap((status) => BATCH_STATES.map((state) => [status, state] as const)))('%s in a %s batch', (status, state) => {
-    const expected = settled[status] ?? (state === 'queued' ? 'queued' : state === 'running' ? 'drawing' : 'unknown');
+    const expected = status === 'not-sent' ? (state === 'cancelled' ? 'cancelled' : 'stopped')
+      : settled[status] ?? (state === 'queued' ? 'queued' : state === 'running' ? 'drawing' : 'unknown');
     expect(tileStateOf(makeCastImage({ status, error: null }), makeCastBatch({ state }))).toBe(expected);
   });
 
@@ -166,6 +167,7 @@ describe('the words', () => {
     const image = makeCastImage({ status: 'not-sent' });
     expect(unsentCopy(image, makeCastBatch({ state: 'cancelled' }))).toBe('Cancelled before sending — nothing billed.');
     expect(unsentCopy(image, makeCastBatch({ state: 'interrupted' }))).toBe('Stopped before sending — nothing billed.');
+    expect(unsentCopy(image, makeCastBatch({ state: 'failed' }))).toBe('Stopped before sending — nothing billed.');
     const said = { kind: 'unknown', message: 'Not sent: the disk is full (no charge).' };
     expect(unsentCopy({ ...image, error: said }, makeCastBatch({ state: 'failed' }))).toBe(said.message);
   });

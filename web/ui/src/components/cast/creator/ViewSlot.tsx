@@ -30,7 +30,7 @@ function Nothing({ slot }: { slot: Slot }) {
       {state === 'queued' && <span className={clsx(PILL_CLASS, 'bg-surface-3 text-ink-muted')}>Queued</span>}
       {/* the shimmer is on the words: on an empty box it would paint nothing (base.css clips it to text) */}
       {state === 'drawing' && <span className="shimmer">Drawing the {label.toLowerCase()} view…</span>}
-      {(state === 'empty' || state === 'cancelled') && <span className="line-clamp-4 break-words">{hint}</span>}
+      {(state === 'empty' || state === 'cancelled' || state === 'stopped') && <span className="line-clamp-4 break-words">{hint}</span>}
       {state === 'done' && <span>This image arrived, but its file is not in the draft folder any more.</span>}
     </span>
   );

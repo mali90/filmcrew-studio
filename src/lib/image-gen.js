@@ -29,7 +29,7 @@ import { submitSegmind, awaitSegmind, segmindHeaders } from './segmind.js';
 import {
   mimeFor, downloadImageResult, isRefusedImageResult, imageContentPolicyError, isContentPolicyError, resultImageFiles,
 } from './queue-transport.js';
-import { IMAGE_ID_RE, draftImagePath, occupiedImageIds, readDraft, readRequest, readJournal, writeJournal, writeExclusive } from './cast-draft.js';
+import { IMAGE_ID_RE, draftImagePath, occupiedImageIds, readDraft, readRequest, readJournal, requestSha256, writeJournal, writeExclusive } from './cast-draft.js';
 import { IMAGE_PROVIDER_LABELS, imageCapsFor } from './image-models.js';
 import { isUsd as money, sumUsd } from './image-pricing.js';
 
@@ -632,6 +632,11 @@ export async function runBatch(draftDir, batchId, opts = {}) {
         // Legacy requests may omit hashes even when the draft knows them.
         if (!it.inputSha256 && hash != null) it.inputSha256 = [hash];
       }
+    }
+    // Check the original order, unaffected by any legacy digests added to the
+    // execution copies. Even one changed slot must stop the whole batch before claim.
+    if (listed.requestSha256 !== requestSha256(request)) {
+      throw refuse(409, `We couldn't verify the saved order for ${batchId}, so nothing was sent (no charge). Review your batch history and the current price before ordering again.`);
     }
   } else {
     // A check fetches the job whose receipt THIS image holds. Another image's receipt — valid, on the

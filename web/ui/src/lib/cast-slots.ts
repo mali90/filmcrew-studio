@@ -197,7 +197,7 @@ export function buildSlots(draft: Draft, added: CastViewRequest[] = []): Slot[] 
     const priced = pending ?? chosen ?? onItsWay ?? (state === 'empty' ? undefined : last);
     return [{
       view, label, shape,
-      hint: kept ? `${plural(takes.length, 'take')} kept, not in the set` : state === 'cancelled' && last ? unsentCopy(last, batchOf(last)) : text ?? hint,
+      hint: kept ? `${plural(takes.length, 'take')} kept, not in the set` : (state === 'cancelled' || state === 'stopped') && last ? unsentCopy(last, batchOf(last)) : text ?? hint,
       extra: chosen ? beyondFour(chosen.id) : extra, locked: false, request, takes, current, chosen, state, stale, coming: !!pending,
       open,
       removable: !!chosen || (!!asked && (open || (!busy && !lost.length))),

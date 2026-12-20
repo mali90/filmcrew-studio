@@ -1,4 +1,4 @@
-// One look in the grid, in whichever of its seven states (ux-spec §3.7, §5.4). An image that arrived is a
+// One look in the grid (ux-spec §3.7, §5.4). An image that arrived is a
 // radio button; any other is a well that says what became of it, with at most one way on beside the words:
 //   · certainly not made → "Try again", a new purchase with its price on it
 //   · perhaps made, perhaps billed → "Check again", which only fetches. It is never sent again — not by
@@ -67,7 +67,7 @@ function Outcome({ tile, onCheck, checking }: Pick<CandidateTileProps, 'tile' | 
       );
     case 'refused': return <Well tone="warn" pill="Refused"><p title={image.error?.message}>{refusalCopy(image, model, provider)}</p></Well>;
     case 'failed': return <Well tone="failed" pill="Failed"><p title={image.error?.message}>{failureCopy(image, provider)}</p></Well>;
-    case 'cancelled': return <Well><p>{unsentCopy(image, batch)}</p></Well>;
+    case 'cancelled': case 'stopped': return <Well><p>{unsentCopy(image, batch)}</p></Well>;
     case 'unknown':
       return (
         <Well

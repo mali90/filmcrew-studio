@@ -31,18 +31,73 @@ const count = () => fal.requests.length + sg.requests.length;
 
 async function planned(provider, { legacy = false } = {}) {
   const { draftDir, draft, request, heroBytes } = await makeBatch(dir, {
-    model: 'nano-banana-3@' + provider, hero: true, body: { kind: 'views', heroId: 'i001', views: [{ view: 'back' }] },
+    model: 'nano-banana-3@' + provider, hero: true, hashHero: !legacy, body: { kind: 'views', heroId: 'i001', views: [{ view: 'back' }] },
   });
-  draft.images[0].provenance.sha256 = sha(heroBytes);
-  await writeDraft(draftDir, draft);
+  if (legacy) {
+    // This older request predates the manifest's input digest.
+    draft.images[0].provenance.sha256 = sha(heroBytes);
+    await writeDraft(draftDir, draft);
+  }
   const file = path.join(draftDir, 'images/i001.png');
   const order = path.join(draftDir, 'batches/b001.request.json');
-  if (!legacy) {
-    request.items[0].inputSha256 = [sha(heroBytes)];
-    fs.writeFileSync(order, JSON.stringify(request));
-  }
   return { draftDir, file, order, request, heroBytes };
 }
+
+for (const [model, field, change] of [
+  ['gpt-image-2.6-sunburst@fal', 'prompt', (it) => { it.args.prompt = 'A different order'; }],
+  ['gpt-image-2.6-sunburst@segmind', 'quality', (it) => { it.args.quality = 'low'; }],
+  ['gpt-image-2.6-sunburst@fal', 'nested size', (it) => { it.args.image_size.width += 128; }],
+  ['nano-banana-3@fal', 'resolution', (it) => { it.args.resolution = '4K'; }],
+  ['nano-banana-3@segmind', 'extra argument', (it) => { it.args.extra = { value: 1 }; }],
+  ['nano-banana-3@fal', 'input field', (it) => { it.inputArg = 'different_field'; }],
+  ['nano-banana-3@fal', 'input digest field', (it) => { delete it.inputSha256; }],
+  ['nano-banana-3@fal', 'price', (it) => { it.estUsd = 1; }],
+]) {
+  test(`a changed ${field} on the last ${model} item refuses the entire paid order before claim or upload`, async () => {
+    const { draftDir, request } = await makeBatch(dir, {
+      model, hero: true, hashHero: true, body: { kind: 'views', heroId: 'i001', views: [{ view: 'profile' }, { view: 'back' }] },
+    });
+    const manifest = path.join(draftDir, 'draft.json');
+    const bytes = fs.readFileSync(manifest);
+    const order = path.join(draftDir, 'batches/b001.request.json');
+    const altered = structuredClone(request);
+    change(altered.items.at(-1));
+    assert.notDeepEqual(altered, request);
+    fs.writeFileSync(order, JSON.stringify(altered));
+    const before = count();
+    let reservations = 0;
+    await assert.rejects(runBatch(draftDir, 'b001', {
+      intervalMs: 5, beforeSubmit() { reservations++; },
+    }), (e) => e.statusCode === 409 && /nothing was sent/.test(e.message));
+    assert.equal(reservations, 0);
+    assert.equal(count(), before);
+    assert.equal(fs.existsSync(path.join(draftDir, 'batches/b001.journal.json')), false);
+    assert.deepEqual(fs.readFileSync(manifest), bytes);
+  });
+}
+
+test('a paid order needs its manifest fingerprint, regardless of JSON key order or the writer pid', async () => {
+  const { draftDir, request, order } = await planned('fal');
+  const manifest = path.join(draftDir, 'draft.json');
+  const draft = JSON.parse(fs.readFileSync(manifest, 'utf8'));
+  const batch = draft.batches[0];
+  const original = batch.requestSha256;
+  assert.match(original, /^[a-f0-9]{64}$/);
+  const before = count();
+  for (const bad of [undefined, '0'.repeat(64)]) {
+    batch.requestSha256 = bad;
+    await writeDraft(draftDir, draft);
+    await assert.rejects(runBatch(draftDir, 'b001'), (e) => e.statusCode === 409);
+    assert.equal(count(), before);
+    assert.equal(fs.existsSync(path.join(draftDir, 'batches/b001.journal.json')), false);
+  }
+  batch.requestSha256 = original;
+  await writeDraft(draftDir, draft);
+  request.items[0].args = Object.fromEntries(Object.entries(request.items[0].args).reverse());
+  fs.writeFileSync(order, JSON.stringify({ ...request, pid: process.pid }));
+  assert.equal((await runBatch(draftDir, 'b001', { intervalMs: 5 })).submits, 1);
+  await assert.rejects(runBatch(draftDir, 'b001'), /already run/);
+});
 
 for (const [provider, mode] of [['fal', 'data-uri'], ['segmind', 'data-uri'], ['fal', 'storage'], ['segmind', 'fal-storage']]) {
   test(provider + ' ' + mode + ' refuses changed input bytes after queueing before any upload or charge', async (t) => {

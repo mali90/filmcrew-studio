@@ -1147,6 +1147,82 @@ const profileSettled = (id) => waitFor(async () => {
   return !['queued', 'running'].includes(x.profile?.state) && x;
 }, { timeoutMs: 30000, what: `the profile job on ${id} to end` });
 
+test('a Studio redraft replaces the reviewed on-disk edit even if the manifest never knew about it', async () => {
+  const d = await S.newDraft({ name: 'Cora' });
+  await S.seedImages(d.id, 1);
+  const base = `/api/cast/drafts/${d.id}`;
+  assert.equal((await api.put(base + '/selection', { hero: 'i001', views: [] })).statusCode, 200);
+  const folder = path.join(S.draftDir(d.id), 'profile');
+  const file = path.join(folder, 'edited.md');
+  const before = S.draftBytes(d.id);
+  const calls = S.llmCalls();
+  const review = async () => ({
+    clientToken: token(),
+    expect: { updatedAt: (await S.view(d.id)).updatedAt, textRev: (await api.get(base + '/profile')).json().textRev },
+  });
+  fs.writeFileSync(file, 'Earlier words');
+  const stale = await review();
+  const mine = '# Cora\n\nWritten outside Studio.\n';
+  fs.writeFileSync(file, mine);
+  assert.equal((await api.post(base + '/profile', stale)).statusCode, 409);
+  assert.deepEqual(S.draftBytes(d.id), before);
+  assert.equal(S.llmCalls(), calls);
+  const order = await review();
+  const accepted = await api.post(base + '/profile', order);
+  assert.equal(accepted.statusCode, 202, accepted.body);
+  await profileSettled(d.id);
+  await waitFor(() => S.draftJson(d.id).profile.state === 'ready', { what: 'redraft persisted' });
+  const replay = await api.post(base + '/profile', order);
+  assert.equal(replay.statusCode, 200, replay.body);
+  assert.ok(replay.json().duplicate);
+  assert.equal(S.llmCalls() - calls, 1);
+  const shown = (await api.get(base + '/profile')).json();
+  assert.equal(shown.source, 'profile/draft-1.md');
+  assert.match(shown.text, /fake-llm cast profile/);
+  assert.ok(!fs.existsSync(file));
+  assert.equal(fs.readFileSync(path.join(folder, 'edited-before-draft-1.md'), 'utf8'), mine);
+  assert.equal((await S.commit(d.id)).statusCode, 201);
+  assert.equal(fs.readFileSync(path.join(S.dirs.profiles, 'cora.md'), 'utf8'), shown.text);
+});
+
+test('a failed Studio redraft over an on-disk edit keeps the reviewed profile with the failure', async () => {
+  const d = await S.newDraft({ name: 'Nell' });
+  const file = path.join(S.draftDir(d.id), 'profile', 'edited.md');
+  fs.writeFileSync(file, 'My own words');
+  S.overlay.FAKE_LLM_PROFILE = 'empty';
+  try {
+    assert.equal((await S.draftProfile(d.id)).statusCode, 202);
+    const { profile } = await profileSettled(d.id);
+    assert.equal(profile.state, 'edited');
+    assert.equal(profile.file, 'profile/edited.md');
+    assert.match(profile.error, /empty profile/);
+    assert.deepEqual(profile.drafts, []);
+    assert.equal(fs.readFileSync(file, 'utf8'), 'My own words');
+  } finally { delete S.overlay.FAKE_LLM_PROFILE; }
+});
+
+test('a newer local edit while the LLM is drafting stays active and the paid answer remains available', async () => {
+  const d = await S.newDraft({ name: 'Etta' });
+  const route = `/api/cast/drafts/${d.id}/profile`;
+  const folder = path.join(S.draftDir(d.id), 'profile');
+  const file = path.join(folder, 'edited.md');
+  assert.equal((await api.put(route, { markdown: 'Original' })).statusCode, 200);
+  S.overlay.FAKE_LLM_SLEEP_MS = '1000';
+  try {
+    assert.equal((await S.draftProfile(d.id)).statusCode, 202);
+    fs.writeFileSync(file, 'Updated after approval');
+    const v = await profileSettled(d.id);
+    assert.equal(v.profile.state, 'edited');
+    assert.equal(v.profile.file, 'profile/edited.md');
+    assert.match(v.profile.error, /draft-1\.md/);
+    assert.equal(v.profile.drafts.length, 1);
+    assert.equal(v.ledger.filter((row) => row.llm).length, 1);
+    assert.equal((await api.get(route)).json().text, 'Updated after approval');
+    assert.match(fs.readFileSync(path.join(folder, 'draft-1.md'), 'utf8'), /fake-llm cast profile/);
+    assert.ok(!fs.existsSync(path.join(folder, 'edited-before-draft-1.md')));
+  } finally { delete S.overlay.FAKE_LLM_SLEEP_MS; }
+});
+
 test('"Draft again" over the person\'s edit: the new LLM draft replaces the text — what the page shows is what the save writes — and the edit is kept beside it', async () => {
   const d = await S.newDraft({ name: 'Redo' });
   await S.seedImages(d.id, 1);

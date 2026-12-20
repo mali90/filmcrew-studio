@@ -3,6 +3,7 @@
 //
 // Every src/lib import here is LAZY: the specs set env (mock base urls, fake keys) before config.js
 // is first imported, and a missing module must fail through the spec's own armed() call.
+import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 
@@ -28,9 +29,9 @@ export const isPng = (buf) => Buffer.isBuffer(buf) && buf.length > 8 && buf.suba
  * Create a draft under `studio`, optionally with a done hero (i001, on disk, no batch), plan `body`
  * against it, write draft.json and the immutable request file. Returns what runBatch needs.
  * @param {string} studio
- * @param {{model:string, body:object, prices?:object, custom?:object, hero?:boolean, heroRgb?:number[]}} o
+ * @param {{model:string, body:object, prices?:object, custom?:object, hero?:boolean, hashHero?:boolean, heroRgb?:number[]}} o
  */
-export async function makeBatch(studio, { model, body, prices = {}, custom, hero = false, heroRgb = [200, 180, 40] }) {
+export async function makeBatch(studio, { model, body, prices = {}, custom, hero = false, hashHero = false, heroRgb = [200, 180, 40] }) {
   const cd = await import('../../src/lib/cast-draft.js');
   const im = await import('../../src/lib/image-models.js');
   const { solidPng } = await import('./png.js');
@@ -51,6 +52,7 @@ export async function makeBatch(studio, { model, body, prices = {}, custom, hero
       }],
     };
   }
+  if (heroBytes && hashHero) d.images[0].provenance.sha256 = crypto.createHash('sha256').update(heroBytes).digest('hex');
   const caps = im.imageCapsFor(model, { custom: d.custom ?? custom });
   const { request, draftPatch } = await cd.planBatch(d, body, { caps, prices, now });
   d = { ...d, ...draftPatch };

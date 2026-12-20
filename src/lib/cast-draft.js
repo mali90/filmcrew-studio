@@ -593,6 +593,19 @@ function specsFor(draft, body) {
 // A local view upload needs the same identity, prompt and capacity checks without a provider.
 export { specsFor as imageSpecsFor };
 
+/** JSON with every object's keys in one order, so two equal plans always hash alike. */
+export function canonicalJson(v) {
+  if (Array.isArray(v)) return `[${v.map(canonicalJson).join(',')}]`;
+  if (v && typeof v === 'object') return `{${Object.keys(v).sort().map((k) => `${JSON.stringify(k)}:${canonicalJson(v[k])}`).join(',')}}`;
+  return JSON.stringify(v ?? null);
+}
+
+/** The paid work recorded in draft.json, including every item and its exact arguments.
+ * The writer adds its pid later. Neither that nor the creation time affects the order. */
+export function requestSha256({ pid, createdAt, ...order }) {
+  return crypto.createHash('sha256').update(canonicalJson(order)).digest('hex');
+}
+
 function newBatch(draft, { id, kind, model, provider, imageIds, parentId = null, instruction = null, estUsd, now }) {
   return {
     id, kind, jobId: `cast:${draft.id}/${id}`, queueId: null, pid: null, state: 'queued',
@@ -724,6 +737,7 @@ export function planBatch(draft, body, { caps, prices, now, occupied } = {}) {
     items, estUsd: est.totalUsd, createdAt: at,
   };
   const batch = newBatch(draft, { id: batchId, kind, model: c.id, provider: c.provider, imageIds: items.map((i) => i.imageId), parentId, instruction, estUsd: est.totalUsd, now: at });
+  batch.requestSha256 = requestSha256(request);
   const newImages = items.map((item, k) => ({
     id: item.imageId, batchId, role: item.role, view: item.view, parentId: item.parentId, file: null, prompt: specs[k].prompt,
     status: 'pending',

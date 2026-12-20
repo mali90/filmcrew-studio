@@ -9,7 +9,7 @@ import { profileNameNote } from '../../../lib/character-name';
 import { Button } from '../../ui/Button';
 import { AutosaveTrouble, NOT_SAVED } from './AutosaveTrouble';
 import { Elapsed } from './BatchProgress';
-import { isProfilePending } from './creator-steps';
+import { hasNumberedProfile, isProfilePending } from './creator-steps';
 import { FIELD } from './GrowingText';
 import { NameField } from './NameField';
 import type { StepProps } from './step-props';
@@ -33,7 +33,7 @@ export function ProfileStep({ draft, brief, onBrief, autosave, first, nameIssue,
   const why = unnamed ? 'Give them a name first.' : issue ? 'Fix the name first.' : autosave?.refusal ? NOT_SAVED
     : profile && !profile.text.known ? 'Read the profile first.' : null;
   const problem = profile?.draft.problem;
-  const hasDraft = !!draft?.profile.drafts.length || !!draft?.profileVersion;
+  const hasDraft = hasNumberedProfile(draft);
   const label = problem?.token ? 'Retry' : hasDraft ? 'Draft again' : 'Draft the profile';
   return (
     <>

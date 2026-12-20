@@ -3,12 +3,13 @@
 import { UserPlus } from 'lucide-react';
 import { castSpendLabel, mayHaveBilledLabel } from '../../../lib/format';
 import { shownLook, shownStyle, UNNAMED, type CharacterSoFar } from './CharacterRail';
+import { hasNumberedProfile } from './creator-steps';
 
 export function RailSummary(props: CharacterSoFar) {
   const { draft, brief } = props;
   const look = shownLook(props);
   const inDoubt = mayHaveBilledLabel(draft?.totals);
-  const hasProfileDraft = !!draft?.profileVersion || !!draft?.profile.drafts.length;
+  const hasProfileDraft = hasNumberedProfile(draft);
   return (
     <div role="group" aria-label="Character so far, in short" className="flex items-center gap-3 lg:hidden">
       {look ? (

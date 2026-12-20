@@ -76,6 +76,7 @@ describe('CandidateTile — every other state', () => {
     ['unknown', { status: 'abandoned', error: { kind: 'ambiguous', message: 'no answer' } }, { state: 'failed' },
       'Outcome unknown — fal.ai may have accepted this request, so it may have been billed. Check again fetches the result; it never sends a new request.'],
     ['cancelled', { status: 'not-sent', provenance: unsent }, { state: 'cancelled' }, 'Cancelled before sending — nothing billed.'],
+    ['stopped', { status: 'not-sent', provenance: unsent }, { state: 'failed' }, 'Stopped before sending — nothing billed.'],
   ];
   it.each(states)('%s: says so, and is no radio', async (_state, image, batch, copy) => {
     const seen = recordRequests();

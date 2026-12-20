@@ -90,14 +90,21 @@ export function viewsWord(draft: Pick<CastDraft, 'images' | 'selection' | 'targe
   return `${held} of ${DEFAULT_VIEWS.length}${extra > 0 ? ` + ${extra}` : ''}`;
 }
 
+type ProfileSummary = Pick<CastDraft, 'profile' | 'profileVersion' | 'hasProfileDraft'>;
+
+/** Studio records its own jobs. The server also finds numbered answers from the CLI. */
+export function hasNumberedProfile(draft: ProfileSummary | null): boolean {
+  return !!(draft?.hasProfileDraft || draft?.profile.drafts.length);
+}
+
 /** Where the profile stands, in a word. */
-export function profileWord(draft: Pick<CastDraft, 'profile' | 'profileVersion'> | null): string {
+export function profileWord(draft: ProfileSummary | null): string {
   switch (draft?.profile.state) {
     case 'queued': case 'running': return 'drafting';
     case 'ready': return 'drafted';
     case 'edited': return 'written';
     case 'failed': return 'draft failed';
-    default: return draft?.profileVersion ? 'drafted' : 'optional';
+    default: return hasNumberedProfile(draft) ? 'drafted' : draft?.profileVersion ? 'written' : 'optional';
   }
 }
 

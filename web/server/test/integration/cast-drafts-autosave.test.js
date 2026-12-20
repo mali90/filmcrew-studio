@@ -33,12 +33,71 @@ test('standalone profile-only work appears in the list without an invented Studi
   assert.equal(card.totals.submits, 0);
   assert.match(card.profileVersion, /^[a-f0-9]{64}$/);
   assert.equal(card.profileVersion, (await S.view(d.id)).profileVersion);
+  assert.equal(card.hasProfileDraft, true);
+  assert.equal((await S.view(d.id)).hasProfileDraft, true);
   assert.ok(!rows.some((row) => row.id === empty.id), 'a blank draft still only has the local template');
   assert.deepEqual(S.draftBytes(d.id), before);
   const profile = (await S.api.get(`/api/cast/drafts/${d.id}/profile`)).json();
   assert.equal(profile.source, 'profile/draft-1.md');
   assert.match(profile.text, /fake-llm cast profile/);
   assert.deepEqual((await S.view(d.id)).profile.drafts, []);
+});
+
+test('a manually written profile appears in the list with no assumed LLM job or charge', async () => {
+  const d = await S.newDraft({ name: 'Reed' });
+  const file = path.join(S.draftDir(d.id), 'profile', 'edited.md');
+  const before = S.draftBytes(d.id);
+  const listed = async () => (await S.api.get('/api/cast/drafts?status=open')).json().drafts.find((row) => row.id === d.id);
+  fs.writeFileSync(file, '  \n');
+  assert.equal(await listed(), undefined);
+  fs.writeFileSync(file, 'My local profile.');
+  const row = await listed();
+  assert.ok(row, 'a local edit is work worth returning to');
+  assert.equal(row.hasProfileDraft, false);
+  assert.match(row.profileVersion, /^[a-f0-9]{64}$/);
+  const view = await S.view(d.id);
+  assert.equal(view.profileVersion, row.profileVersion);
+  assert.equal(view.hasProfileDraft, false);
+  assert.deepEqual(view.profile.drafts, []);
+  assert.equal(view.totals.submits, 0);
+  assert.deepEqual(S.draftBytes(d.id), before);
+});
+
+test('a new local edit invalidates an empty discard with no manifest change', async () => {
+  const d = await S.newDraft({ name: 'Wes' });
+  const file = path.join(S.draftDir(d.id), 'profile', 'edited.md');
+  const url = `/api/cast/drafts/${d.id}?images=0&done=0&updatedAt=${encodeURIComponent(d.updatedAt)}`;
+  fs.writeFileSync(file, 'New work since confirmation');
+  const stale = await S.api.del(url);
+  assert.equal(stale.statusCode, 409, stale.body);
+  assert.equal(fs.readFileSync(file, 'utf8'), 'New work since confirmation');
+  const current = await S.view(d.id);
+  assert.equal(current.updatedAt, d.updatedAt);
+  assert.equal((await S.api.del(url + '&profileVersion=' + current.profileVersion)).statusCode, 200);
+});
+
+test('a local edit over a numbered answer expires discard even at the same length and mtime', async () => {
+  const d = await S.newDraft({ name: 'Ida' });
+  const folder = path.join(S.draftDir(d.id), 'profile');
+  const file = path.join(folder, 'edited.md');
+  const before = S.draftBytes(d.id);
+  fs.writeFileSync(path.join(folder, 'draft-1.md'), 'Earlier answer');
+  const replace = (text) => {
+    fs.writeFileSync(file, text);
+    fs.utimesSync(file, 1700000000, 1700000000);
+  };
+  replace('First');
+  const initial = await S.view(d.id);
+  replace('Later');
+  const url = `/api/cast/drafts/${d.id}?images=0&done=0&updatedAt=${encodeURIComponent(d.updatedAt)}&profileVersion=`;
+  const stale = await S.api.del(url + initial.profileVersion);
+  assert.equal(stale.statusCode, 409, stale.body);
+  assert.deepEqual(S.draftBytes(d.id), before);
+  assert.equal(fs.readFileSync(file, 'utf8'), 'Later');
+  const current = await S.view(d.id);
+  assert.notEqual(initial.profileVersion, current.profileVersion);
+  assert.equal(current.hasProfileDraft, true);
+  assert.equal((await S.api.del(url + current.profileVersion)).statusCode, 200);
 });
 
 test('a standalone profile purchase invalidates a discard with the same manifest, even on redraft', async () => {
@@ -181,7 +240,9 @@ test('DELETE refuses a confirmation that predates new profile text, even with no
   assert.deepEqual(S.draftBytes(d.id), before);
   assert.equal((await S.api.del(confirm)).statusCode, 400);
   assert.deepEqual(S.draftBytes(d.id), before);
-  const fresh = await S.api.del(`${confirm}&updatedAt=${encodeURIComponent(current.updatedAt)}`);
+  const reviewed = `${confirm}&updatedAt=${encodeURIComponent(current.updatedAt)}`;
+  assert.equal((await S.api.del(reviewed)).statusCode, 409);
+  const fresh = await S.api.del(`${reviewed}&profileVersion=${current.profileVersion}`);
   assert.equal(fresh.statusCode, 200, fresh.body);
   assert.ok(!fs.existsSync(S.draftDir(d.id)));
 });

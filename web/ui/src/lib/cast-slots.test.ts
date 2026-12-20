@@ -169,6 +169,14 @@ describe('buildSlots', () => {
 });
 
 describe('openForBatch', () => {
+  it('a failed preflight leaves the view open and never announces a user cancellation', () => {
+    const d = draftOf([view('i003', 'profile', { status: 'not-sent', url: null, provenance: unsent })], [], { state: 'failed' });
+    const slot = slotOf(buildSlots(d), 'profile');
+    expect(slotLabel(slot)).toBe('Profile view, stopped');
+    expect(slot.hint).toBe('Stopped before sending — nothing billed.');
+    expect(openViews(d)).toContain('profile');
+  });
+
   it('counts empty, failed and never-sent slots', () => {
     expect(openViews(draftOf([]))).toEqual(['three-quarter', 'profile', 'full-body']);
     expect(openViews(draftOf([THREE[0]!, view('i004', 'profile', failed)], ['i003'], { state: 'partial' }))).toEqual(['profile', 'full-body']);

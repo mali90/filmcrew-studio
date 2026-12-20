@@ -36,14 +36,14 @@ export const isUsableLook = (image: CastImage): boolean => image.status === 'don
 
 // ── One image ─────────────────────────────────────────────────────────────────────────────────
 
-export type TileState = 'queued' | 'drawing' | 'done' | 'refused' | 'failed' | 'unknown' | 'cancelled';
+export type TileState = 'queued' | 'drawing' | 'done' | 'refused' | 'failed' | 'unknown' | 'cancelled' | 'stopped';
 
 /** `batch` is the one the image was ordered in; undefined when the draft does not list it. */
 export function tileStateOf(image: Pick<CastImage, 'status' | 'error'>, batch: Pick<CastBatch, 'state'> | undefined): TileState {
   switch (image.status) {
     case 'done': return 'done';
     case 'refused': return 'refused';
-    case 'not-sent': return 'cancelled';
+    case 'not-sent': return batch?.state === 'cancelled' ? 'cancelled' : 'stopped';
     case 'failed': return image.error?.kind === 'ambiguous' ? 'unknown' : 'failed';
     case 'abandoned': return 'unknown';
     default: // pending or submitted: what that means depends on whether anyone is still working on it
@@ -176,7 +176,7 @@ export function unknownCopy(provider: string, { canCheck: checkable, answered }:
 /** What the tile of an image that was never sent says. */
 export function unsentCopy(image: CastImage, batch: CastBatch | undefined): string {
   if (batch?.state !== 'cancelled' && image.error) return image.error.message;
-  return `${batch?.state === 'interrupted' ? 'Stopped' : 'Cancelled'} before sending — nothing billed.`;
+  return `${batch?.state === 'cancelled' ? 'Cancelled' : 'Stopped'} before sending — nothing billed.`;
 }
 
 // ── The looks, batch by batch ─────────────────────────────────────────────────────────────────
@@ -305,7 +305,7 @@ export const countOf = (tiles: Stated[], state: TileState): number => tiles.filt
 
 /** "1 refused · 1 failed": what is missing from a batch, and why. Null when everything arrived. */
 export function shortfall(tiles: Stated[], separator = ' · '): string | null {
-  const words: [TileState, string][] = [['refused', 'refused'], ['failed', 'failed'], ['unknown', 'outcome unknown'], ['cancelled', 'never sent']];
+  const words: [TileState, string][] = [['refused', 'refused'], ['failed', 'failed'], ['unknown', 'outcome unknown'], ['cancelled', 'never sent'], ['stopped', 'never sent']];
   return words.flatMap(([state, word]) => (countOf(tiles, state) ? [`${countOf(tiles, state)} ${word}`] : [])).join(separator) || null;
 }
 

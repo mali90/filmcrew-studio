@@ -39,7 +39,9 @@ export function DraftCard({ draft: d }: { draft: CastDraftRow }) {
         <div className="min-w-0">
           <h3 className="truncate text-body font-medium text-ink">{name}</h3>
           <p className="tnum mt-0.5 text-caption text-ink-muted">
-            {!d.images && d.profileVersion ? 'Profile draft' : <>Draft · {d.done} image{d.done === 1 ? '' : 's'} · {castSpendLabel(d.totals)}</>}
+            {!d.images && d.profileVersion
+              ? (d.hasProfileDraft ? 'Profile draft' : 'Written profile')
+              : <>Draft · {d.done} image{d.done === 1 ? '' : 's'} · {castSpendLabel(d.totals)}</>}
           </p>
           {pending && <span className={clsx(PILL_CLASS, 'mt-1.5 bg-[var(--accent-soft)] text-status-active')}>Generating</span>}
         </div>

@@ -323,8 +323,10 @@ export interface CastDraft {
   status: CastDraftStatus;
   createdAt: string;
   updatedAt: string;
-  /** Opaque revision of numbered profile answers, including those written from a terminal. */
+  /** Discard revision of numbered answers and local edits, including changes outside Studio. */
   profileVersion?: string;
+  /** True for a numbered answer. A manual edit alone has a revision but no LLM draft. */
+  hasProfileDraft?: boolean;
   brief: { name: string; description: string; look: string; style: string | null };
   model: string;
   /** The endpoints behind a custom model, as the settings had them when the draft picked it: its batches run on
@@ -359,6 +361,7 @@ export interface CastDraftRow {
   active: number;
   profile: CastProfileState;
   profileVersion?: string;
+  hasProfileDraft?: boolean;
   cover: string | null;
   totals: CastTotals;
   createdAt: string;
