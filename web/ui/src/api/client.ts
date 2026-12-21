@@ -1,8 +1,10 @@
 // Typed same-origin API client. Every non-2xx response throws ApiClientError carrying the
 // server's {error, hint} body — surfaces verbatim in the UI's error states.
 import type {
-  ApproveBody, CharactersResponse, CliStatus, CreateRunBody, DoctorReport, EnvironmentsResponse, Estimate, EstimateParams,
-  InstallCliEvent, ModelsResponse, PromptView, PromptsResponse, ReferencesList, RerenderJobBody, RerenderJobResult,
+  ApproveBody, CastBatchBody, CastCancelResult, CastCommitExpect, CastCommitResult, CastDeleteResult, CastDraft, CastDraftRow,
+  CastDraftStatus, CastEstimate, CastHistory, CastImage, CastImageModelsResponse, CastOrderBody, CastOrderResult, CastProfileBody, CastProfileDraftResult, CastProfileExpect, CastProfileSaved, CastProfileView, CastSelectionBody,
+  CharactersResponse, CliStatus, CreateRunBody, DoctorReport, EnvironmentsResponse, Estimate, EstimateParams,
+  CreateCastDraftBody, ExtendCastDraftBody, UploadCastImageOptions, InstallCliEvent, ModelsResponse, PatchCastDraftBody, PromptView, PromptsResponse, ReferencesList, RerenderJobBody, RerenderJobResult,
   RunDetail, RunSummary, SetPromptBody, SetupStatus, UpscaleProvider, VoicesList,
 } from '../../../shared/api-types';
 
@@ -20,7 +22,7 @@ export class ApiClientError extends Error {
 
 async function req<T>(path: string, init?: RequestInit): Promise<T> {
   const res = await fetch(`${BASE}${path}`, {
-    headers: init?.body ? { 'content-type': 'application/json' } : undefined,
+    headers: init?.body && !(init.body instanceof FormData) ? { 'content-type': 'application/json' } : undefined,
     ...init,
   });
   const body = res.status === 204 ? null : await res.json().catch(() => null);
@@ -30,7 +32,35 @@ async function req<T>(path: string, init?: RequestInit): Promise<T> {
 
 const get = <T,>(p: string) => req<T>(p);
 const post = <T,>(p: string, body?: unknown) => req<T>(p, { method: 'POST', body: body === undefined ? undefined : JSON.stringify(body) });
+const put = <T,>(p: string, body: unknown, how?: Outlives) => req<T>(p, { method: 'PUT', body: JSON.stringify(body), ...how });
 const del = <T,>(p: string) => req<T>(p, { method: 'DELETE' });
+
+/** `keepalive`: the request gets through although the page that sends it is being left (64 KiB at most). */
+type Outlives = { keepalive?: boolean };
+
+// A cast draft's own routes. The id comes from the page's URL, so it is encoded: one that is not a
+// draft id must reach that route (and its refusal), never resolve to a different one.
+const draftPath = (id: string, rest = '') => `/cast/drafts/${encodeURIComponent(id)}${rest}`;
+
+/** Include recoverable only after a separate decision to give up those requests. */
+export type HistoryConfirmation = Pick<CastHistory, 'draftImages' | 'version' | 'recoverable'>;
+const isCount = (n: number) => Number.isSafeInteger(n) && n >= 0;
+const validConfirmation = ({ draftImages, version, recoverable = 0 }: HistoryConfirmation) =>
+  typeof version === 'string' && /^[a-f0-9]{64}$/.test(version) && isCount(draftImages) && isCount(recoverable);
+
+// A missing count is safe only when no draft has a receipt for Check again.
+// Count the images once, even if a later retrieval batch also lists their IDs.
+function matchesReceipts({ drafts, recoverable = 0 }: CastHistory) {
+  let count = 0;
+  for (const draft of drafts) {
+    if (!Array.isArray(draft?.images) || !Array.isArray(draft.batches)) return false;
+    for (const image of draft.images) {
+      if (!image || typeof image !== 'object') return false;
+      if (image.status === 'abandoned' && image.provenance?.requestId) count++;
+    }
+  }
+  return count === recoverable;
+}
 
 export const api = {
   health: () => get<{ ok: boolean; bootId: string; setupComplete: boolean }>('/health'),
@@ -47,9 +77,9 @@ export const api = {
   envWrite: (updates: Record<string, string>) => post<{ written: string[] }>('/settings/env', { updates }),
   // `resolution` is the DEFAULT backend's effective tier (read off the knob that backend's model
   // actually uses); `resolutions` carries every model's, keyed by model id, for per-model pickers.
-  defaults: () => get<{ backend: string; aspect: string; resolution: string; resolutions: Record<string, string>; seedanceResolution: string }>('/settings/defaults'),
+  defaults: () => get<{ backend: string; aspect: string; resolution: string; resolutions: Record<string, string>; seedanceResolution: string; imageModel?: string | null }>('/settings/defaults'),
   /** `resolution` is written to the knob of `d.backend`'s model (or the saved default backend's). */
-  saveDefaults: (d: { backend?: string; aspect?: string; resolution?: string; seedanceResolution?: string }) => post<{ written: string[] }>('/settings/defaults', d),
+  saveDefaults: (d: { backend?: string; aspect?: string; resolution?: string; seedanceResolution?: string; imageModel?: string }) => post<{ written: string[] }>('/settings/defaults', d),
   doctor: () => post<DoctorReport>('/doctor'),
   storage: () => get<{ runs: { bytes: number; count: number }; out: { bytes: number; count: number } }>('/storage'),
 
@@ -121,6 +151,11 @@ export const api = {
    *  timestamp in the manifest — the delivered file stays on disk and stays downloadable. */
   reopen: (id: string) => post<{ reopenedAt: string; final: string }>(`/runs/${id}/reopen`),
   cancel: (id: string) => post<{ cancelled: 'queued' | 'active' | 'stale' | false }>(`/runs/${id}/cancel`),
+  /** Cancel ONE job through the queue's own route — for work that is not a run, whose id the run route would not know.
+   *  A cast creator job goes by its run id (`cast:<draft>/<job>`), which names it for good. A voice mint shares its own
+   *  with every other mint of that character, and queue numbers (j<N>) start over with the server: it takes both. */
+  cancelQueued: (job: string, runId?: string) =>
+    post<{ cancelled: unknown; jobId: string; runId: string }>(`/queue/${encodeURIComponent(job)}/cancel`, runId === undefined ? undefined : { runId }),
   dismissError: (id: string) => post<{ dismissed: boolean }>(`/runs/${id}/dismiss-error`),
   replan: (id: string) => post<{ queued: unknown }>(`/runs/${id}/plan`),
   reviseForContentPolicy: (id: string) => post<{ revisionId: string }>(`/runs/${id}/revise-content-policy`),
@@ -134,13 +169,108 @@ export const api = {
   createProfile: (body: { name: string; description?: string }) => post<{ slug: string }>('/cast/profiles', body),
   updateProfile: (slug: string, body: { name?: string; description: string }) =>
     req<{ slug: string }>(`/cast/profiles/${slug}`, { method: 'PUT', body: JSON.stringify(body) }),
-  deleteProfile: (slug: string, deleteRefs = false) =>
-    del<{ deleted: string; refsDeleted: number }>(`/cast/profiles/${slug}${deleteRefs ? '?deleteRefs=1' : ''}`),
+  deleteProfile: async (slug: string, deleteRefs = false, history?: HistoryConfirmation) => {
+    const query = new URLSearchParams();
+    if (deleteRefs) query.set('deleteRefs', '1');
+    if (history !== undefined) {
+      if (!history || !validConfirmation(history)) throw new Error('Check Studio history before deleting this character.');
+      query.set('draftImages', String(history.draftImages));
+      query.set('historyVersion', history.version);
+      if (history.recoverable) query.set('abandonRequests', String(history.recoverable));
+    }
+    return del<{ deleted: string; refsDeleted: number }>(`/cast/profiles/${encodeURIComponent(slug)}${query.size ? `?${query}` : ''}`);
+  },
+  castHistory: async (slug: string) => {
+    const history = await get<CastHistory>(`/cast/profiles/${encodeURIComponent(slug)}/history`);
+    if (!Array.isArray(history?.drafts) || !validConfirmation(history) || !matchesReceipts(history)
+      || !Array.isArray(history.refs) || !history.refs.every((r) => typeof r === 'string' && r.length > 0)
+      || new Set(history.refs).size !== history.refs.length
+      || ![history.generated, history.uploads, history.unused].every(isCount)
+      || history.generated + history.uploads !== history.draftImages || !history.used) {
+      throw new Error('Studio history was incomplete. Try reading it again.');
+    }
+    return history;
+  },
+  addCastReference: (slug: string, source: { draftId: string; imageId: string; version: string }) =>
+    post<CastCommitResult>(`/cast/profiles/${encodeURIComponent(slug)}/references`, source),
   environments: () => get<EnvironmentsResponse>('/environments'),
   createEnvironment: (body: { name: string; description?: string }) => post<{ slug: string }>('/environments', body),
   updateEnvironment: (slug: string, body: { description: string }) =>
     req<{ slug: string }>(`/environments/${slug}`, { method: 'PUT', body: JSON.stringify(body) }),
   deleteEnvironment: (slug: string) => del<{ deleted: string }>(`/environments/${slug}`),
+
+  // ── The cast creator (web/server/routes/cast-drafts.js) ──
+  castImageModels: () => get<CastImageModelsResponse>('/cast/image-models'),
+  castDrafts: (status?: CastDraftStatus) => get<{ drafts: CastDraftRow[] }>(`/cast/drafts${status ? `?status=${status}` : ''}`),
+  createCastDraft: (body: CreateCastDraftBody | ExtendCastDraftBody) => post<{ draft: CastDraft }>('/cast/drafts', body),
+  uploadCastImage: async (id: string, file: File, options: UploadCastImageOptions) => {
+    const { consent, expectUpdatedAt, view, heroId, select, style } = options;
+    const form = new FormData();
+    form.append('consent', String(consent));
+    form.append('expectUpdatedAt', expectUpdatedAt);
+    if (view) for (const [key, value] of Object.entries(view)) if (value != null) form.append(key, value);
+    if (heroId) form.append('heroId', heroId);
+    if (view) form.append('expectImageId', options.expectImageId ?? '');
+    if (select != null) form.append('select', String(select));
+    if (style !== undefined) form.append('style', style ?? '');
+    form.append('file', file);
+    const result = await req<{ draft: CastDraft; image: CastImage }>(draftPath(id, '/uploads'), { method: 'POST', body: form });
+    if (result?.draft?.id !== id || !result.draft.updatedAt || !result.image?.id
+      || !result.draft.images?.some((i) => i.id === result.image.id)) {
+      throw new Error('The upload response was incomplete. Check the draft before trying again.');
+    }
+    return result;
+  },
+  castDraft: async (id: string) => {
+    const result = await get<{ draft: CastDraft }>(draftPath(id));
+    // An unreadable success is no answer at all. In particular, never count it as
+    // evidence that an outstanding paid request did not reach the draft.
+    const draft = result?.draft;
+    if (draft?.id !== id || !draft.updatedAt || !draft.brief || !Array.isArray(draft.batches) || !Array.isArray(draft.images)) {
+      throw new Error('The draft response was incomplete. Try reading it again.');
+    }
+    return result;
+  },
+  patchCastDraft: (id: string, body: PatchCastDraftBody, how?: Outlives) =>
+    req<{ draft: CastDraft }>(draftPath(id), { method: 'PATCH', body: JSON.stringify(body), ...how }),
+  /** Hard delete. `images` is the count the person confirmed: a stale page is a 409, nothing deleted. */
+  deleteCastDraft: (id: string, images: number, done: number, updatedAt: string, profileVersion?: string) => {
+    const version = profileVersion ? `&profileVersion=${encodeURIComponent(profileVersion)}` : '';
+    return del<CastDeleteResult>(draftPath(id, `?images=${images}&done=${done}&updatedAt=${encodeURIComponent(updatedAt)}${version}`));
+  },
+  /** Prices a batch; spends nothing and writes nothing. */
+  estimateCastBatch: (id: string, body: CastBatchBody) => post<CastEstimate>(draftPath(id, '/estimate'), body),
+  /** PAID. The estimate's body plus the quote it returned and one clientToken per click. A plan that
+   *  changed since is a 409 and buys nothing; a token already seen answers with the order it placed. */
+  orderCastBatch: (id: string, body: CastOrderBody) => post<CastOrderResult>(draftPath(id, '/batches'), body),
+  /** Never buys more — but images already with the provider may still bill. */
+  cancelCastBatch: (id: string, bid: string) => post<CastCancelResult>(draftPath(id, `/batches/${bid}/cancel`)),
+  /** "Check again": GETs only at the provider — never a new submission. */
+  retrieveCastBatch: (id: string, bid: string) => post<CastOrderResult>(draftPath(id, `/batches/${bid}/retrieve`)),
+  setCastSelection: (id: string, body: CastSelectionBody) => put<{ draft: CastDraft }>(draftPath(id, '/selection'), body),
+  castProfile: async (id: string) => {
+    const profile = await get<CastProfileView>(draftPath(id, '/profile'));
+    // A truncated 200 is a failed read. Both revisions are needed before editing or
+    // saving. A commit being resumed can still have its recorded hash without a file.
+    const revision = (v: unknown) => typeof v === 'string' && /^[a-f0-9]{64}$/.test(v);
+    if (!profile || typeof profile.state !== 'string' || !profile.state
+      || !(profile.file === null || typeof profile.file === 'string')
+      || typeof profile.source !== 'string' || !profile.source
+      || !(typeof profile.text === 'string' || profile.source === 'recorded' && profile.text === null)
+      || profile.chars !== (profile.text?.length ?? 0) || typeof profile.capped !== 'boolean'
+      || !revision(profile.rev)
+      || !(revision(profile.textRev) || profile.textRev === null && ['template', 'recorded'].includes(profile.source))) {
+      throw new Error('The profile response was incomplete. Try reading it again.');
+    }
+    return profile;
+  },
+  /** One LLM call (no image spend); the same clientToken again never calls it twice. */
+  draftCastProfile: (id: string, clientToken: string, expect: CastProfileExpect) => post<CastProfileDraftResult>(draftPath(id, '/profile'), { clientToken, expect }),
+  /** Replaces the whole text. `expect` is the revision of the one it was based on: a 409, when the draft holds another. */
+  saveCastProfile: (id: string, body: CastProfileBody, how?: Outlives) => put<CastProfileSaved>(draftPath(id, '/profile'), body, how),
+  /** The save. `expect` is everything the person reviewed: anything that moved since is a 409. */
+  commitCastDraft: (id: string, expect: CastCommitExpect) => post<CastCommitResult>(draftPath(id, '/commit'), { expect }),
+  discardCastDraft: (id: string) => post<{ draft: CastDraft }>(draftPath(id, '/discard')),
 
   assignReference: (id: string, character: string | null) =>
     post<{ id: string }>(`/cast/references/${id}/assign`, character ? { character } : {}),

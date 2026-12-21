@@ -7,7 +7,7 @@ import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
 import { MemoryRouter, Route, Routes, useParams } from 'react-router-dom';
 import { http, HttpResponse, server } from '../test/msw';
 import { makeRun } from '../test/fixtures';
-import type { CharactersResponse } from '../../../shared/api-types';
+import type { CharactersResponse, QueueItem } from '../../../shared/api-types';
 import type { GlobalLive } from '../hooks/useGlobalEvents';
 import { ToastProvider } from '../components/ui/Toast';
 import HomePage from './Home';
@@ -276,6 +276,62 @@ describe('Home — queue strip', () => {
     renderHome();
     await userEvent.click(await screen.findByRole('button', { name: /cancel queued planning for web-queued-1/i }));
     await vi.waitFor(() => expect(cancelled).toBe('web-queued-1'));
+  });
+
+  // Cast creator jobs share the global queue (runId `cast:<draft>/<job>`, lane `cast`, kinds
+  // cast-looks…cast-profile). They are not runs: no /runs link, and their Cancel goes through the
+  // queue's own route — by the job's runId, never the run route (which would take `cast:…` for a run
+  // id) and never the queue number (j<N> restarts at j1 with every server start).
+  it('labels cast creator jobs, links each to its DRAFT (never a run page), and cancels one through the QUEUE route by its runId', async () => {
+    const hits: string[] = [];
+    server.use(
+      http.post('/api/queue/:queueId/cancel', ({ params }) => {
+        hits.push(`queue ${String(params.queueId)}`);
+        return HttpResponse.json({ cancelled: true, state: 'queued', jobId: String(params.queueId), runId: 'cast:20261212-100000-abcd/b002' });
+      }),
+      http.post('/api/runs/:id/cancel', ({ params }) => {
+        hits.push(`run ${String(params.id)}`);
+        return HttpResponse.json({ cancelled: 'queued' });
+      }),
+    );
+    globalLive.state = {
+      active: [{ id: 'j7', runId: 'cast:20261212-100000-abcd/b001', lane: 'cast', kind: 'cast-looks', startedAt: '2026-12-12T10:00:00.000Z' }],
+      queued: [
+        { id: 'j8', runId: 'cast:20261212-100000-abcd/b002', lane: 'cast', kind: 'cast-views', startedAt: null },
+        { id: 'j9', runId: 'cast:20261212-100000-abcd/p1', lane: 'plan', kind: 'cast-profile', startedAt: null },
+        { id: 'j10', runId: 'cast:20261212-100000-abcd/b003', lane: 'cast', kind: 'cast-retrieve', startedAt: null },
+        { id: 'j11', runId: 'cast:20261212-100000-abcd/b004', lane: 'cast', kind: 'cast-edit', startedAt: null },
+      ],
+      lastRunStatus: null,
+    };
+    renderHome();
+    const strip = await screen.findByRole('region', { name: 'Queue' });
+    for (const label of ['Generating looks', 'Generating views', 'Drafting a profile', 'Checking for finished images', 'Editing an image']) {
+      expect(within(strip).getByText(label)).toBeInTheDocument();
+    }
+    // A3 gives cast jobs somewhere to go: the draft they work on (QueueStrip.cast.test.tsx has the rest).
+    const links = within(strip).getAllByRole('link');
+    expect(links.map((a) => a.getAttribute('href')), 'one link per job, all to the draft').toEqual(Array(5).fill('/cast/drafts/20261212-100000-abcd'));
+    await userEvent.click(within(strip).getByRole('button', { name: /cancel queued generating views for cast:20261212-100000-abcd\/b002/i }));
+    await vi.waitFor(() => expect(hits).toEqual(['queue cast:20261212-100000-abcd/b002']));
+  });
+
+  it('an item of a kind this build has no label for still renders — never a crash — and a run job still cancels by its run', async () => {
+    let cancelled: string | undefined;
+    server.use(http.post('/api/runs/:id/cancel', ({ params }) => {
+      cancelled = String(params.id);
+      return HttpResponse.json({ cancelled: 'queued' });
+    }));
+    globalLive.state = {
+      active: [{ id: 'j1', runId: 'web-active-1', lane: 'spend', kind: 'teleport' as unknown as QueueItem['kind'], startedAt: '2026-12-12T10:00:00.000Z' }],
+      queued: [{ id: 'j2', runId: 'web-queued-9', lane: 'free', kind: 'mystery' as unknown as QueueItem['kind'], startedAt: null }],
+      lastRunStatus: null,
+    };
+    renderHome();
+    const strip = await screen.findByRole('region', { name: 'Queue' });
+    expect(within(strip).getAllByText('Working')).toHaveLength(2);
+    await userEvent.click(within(strip).getByRole('button', { name: /cancel queued working for web-queued-9/i }));
+    await vi.waitFor(() => expect(cancelled).toBe('web-queued-9'));
   });
 
   it('hides entirely when nothing is active or queued', async () => {

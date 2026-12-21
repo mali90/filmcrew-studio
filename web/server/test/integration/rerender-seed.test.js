@@ -39,7 +39,7 @@ const voicesFile = path.join(voicesDir, 'voices.json');
 for (const d of [runsDir, outDir, envRoot, voicesDir]) fs.mkdirSync(d, { recursive: true });
 fs.writeFileSync(path.join(envRoot, '.env'), '');
 
-const app = await buildApp({ root: HOST_ROOT, runsDir, outDir, envRoot, voicesFile });
+const app = await buildApp({ root: HOST_ROOT, castStudioDir: path.join(tmpRoot, 'studio'), runsDir, outDir, envRoot, voicesFile });
 test.after(async () => { await app.close(); fs.rmSync(tmpRoot, { recursive: true, force: true }); });
 const post = (url, payload) => app.inject({ method: 'POST', url, payload });
 

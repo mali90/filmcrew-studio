@@ -2,46 +2,23 @@
 // The whole card is a stretched link to the editor; delete is a hover overlay + confirm dialog.
 import { useState } from 'react';
 import { Link } from 'react-router-dom';
-import { useMutation, useQueryClient } from '@tanstack/react-query';
 import { FileImage, Trash2 } from 'lucide-react';
 import type { CharacterView } from '../../../../shared/api-types';
-import { api, ApiClientError } from '../../api/client';
-import { Button } from '../ui/Button';
-import { Dialog } from '../ui/Dialog';
-import { useToast } from '../ui/Toast';
+import { plural } from '../../lib/cast-tiles';
+import { DeleteCharacterDialog } from './DeleteCharacterDialog';
 
-const errText = (e: unknown) =>
-  e instanceof ApiClientError ? `${e.message} — ${e.hint}` : e instanceof Error ? e.message : 'Something went wrong.';
-
-const initials = (name: string) =>
+export const initials = (name: string) =>
   name.split(/\s+/).filter(Boolean).slice(0, 2).map((w) => w[0]!.toUpperCase()).join('');
 
 /** First non-heading, non-empty line of the profile markdown — the card's two-line excerpt. */
-const excerptOf = (description: string) =>
+export const excerptOf = (description: string) =>
   description.split('\n').map((l) => l.trim()).find((l) => l !== '' && !l.startsWith('#')) ?? '';
 
 export function CharacterCard({ character: c }: { character: CharacterView }) {
-  const qc = useQueryClient();
-  const { toast } = useToast();
   const [confirming, setConfirming] = useState(false);
-  const [alsoRefs, setAlsoRefs] = useState(false);
 
   const excerpt = excerptOf(c.description);
   const avatarUrl = c.refs.find((r) => r.url)?.url ?? null;
-  const refWord = c.refs.length === 1 ? 'reference image' : 'reference images';
-
-  const remove = useMutation({
-    mutationFn: () => api.deleteProfile(c.slug, alsoRefs),
-    onSuccess: () => {
-      qc.invalidateQueries({ queryKey: ['cast-characters'] });
-      qc.invalidateQueries({ queryKey: ['cast-references'] });
-      qc.invalidateQueries({ queryKey: ['cast-voices'] });
-      toast({ kind: 'success', text: `Deleted ${c.name}.` });
-    },
-    onError: (e) => toast({ kind: 'error', text: errText(e) }),
-    onSettled: () => setConfirming(false),
-  });
-
   return (
     <article className="group relative rounded-r3 border border-line bg-surface-1 p-4 transition-colors duration-[120ms] hover:border-line-strong">
       {/* stretched link — the whole card opens the editor */}
@@ -66,6 +43,7 @@ export function CharacterCard({ character: c }: { character: CharacterView }) {
             {excerpt ? <span>bio</span> : <span className="text-status-warn">no bio</span>}
             {' · '}
             {c.voice ? <span>voice</span> : <span className="text-ink-faint">no voice</span>}
+            {!!c.waitingViews && <span className="tnum text-ink-secondary"> · {plural(c.waitingViews, 'view')} waiting</span>}
           </p>
         </div>
       </div>
@@ -94,39 +72,13 @@ export function CharacterCard({ character: c }: { character: CharacterView }) {
       <button
         type="button"
         aria-label={`Delete ${c.name}`}
-        onClick={() => { setAlsoRefs(false); setConfirming(true); }}
+        onClick={() => setConfirming(true)}
         className="absolute right-1.5 top-1.5 z-10 flex h-7 w-7 items-center justify-center rounded-r2 bg-surface-0/80 text-ink-muted opacity-0 backdrop-blur-sm transition-colors duration-[120ms] hover:text-status-failed focus-visible:opacity-100 group-hover:opacity-100"
       >
         <Trash2 size={14} aria-hidden />
       </button>
 
-      <Dialog
-        open={confirming}
-        onClose={() => setConfirming(false)}
-        title={`Delete ${c.name}?`}
-        actions={
-          <>
-            <Button variant="ghost" onClick={() => setConfirming(false)}>Cancel</Button>
-            <Button variant="destructive" loading={remove.isPending} onClick={() => remove.mutate()}>
-              Delete character
-            </Button>
-          </>
-        }
-      >
-        <p>The profile file is removed. Its {c.refs.length} {refWord} and minted voice stay and move to Unassigned.</p>
-        <p className="mt-2">The minted voice is kept — minting it again would cost money.</p>
-        {c.refs.length > 0 && (
-          <label className="mt-3 flex items-center gap-2 text-dense text-ink">
-            <input
-              type="checkbox"
-              checked={alsoRefs}
-              onChange={(e) => setAlsoRefs(e.target.checked)}
-              className="accent-[var(--status-failed)]"
-            />
-            Also delete its {c.refs.length} {refWord}
-          </label>
-        )}
-      </Dialog>
+      {confirming && <DeleteCharacterDialog character={c} onClose={() => setConfirming(false)} />}
     </article>
   );
 }

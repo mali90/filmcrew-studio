@@ -43,7 +43,7 @@ const childEnv = {
 const envRoot = path.join(tmpRoot, 'envroot');
 fs.mkdirSync(envRoot, { recursive: true });
 fs.writeFileSync(path.join(envRoot, '.env'), '# isolated test env — the dev repo .env must never leak into assertions\n');
-const app = await buildApp({ root: HOST_ROOT, runsDir, outDir, childEnv, envRoot });
+const app = await buildApp({ root: HOST_ROOT, castStudioDir: path.join(tmpRoot, 'studio'), runsDir, outDir, childEnv, envRoot });
 await app.listen({ port: 0, host: '127.0.0.1' }); // SSE tests need a real socket
 const base = `http://127.0.0.1:${app.server.address().port}`;
 
@@ -156,7 +156,9 @@ test('SSE per-run: snapshot first, then live agent/spec-block/status events duri
   await reader.cancel();
   assert.equal(events[0].type, 'snapshot', 'snapshot always leads');
   assert.equal(events[0].run.id, runId);
-  assert.ok(events.some((e) => e.type === 'agent' && e.idx === 0 && e.state === 'started'), 'agent sentinels stream');
+  // any planning agent, not agent 0: planning starts with the POST, so on a busy machine agent 0 can start
+  // before this stream is open, and its one 'started' event is never replayed. (7 is QC: its own line.)
+  assert.ok(events.some((e) => e.type === 'agent' && e.idx < 7 && e.state === 'started'), 'agent sentinels stream');
   assert.ok(events.some((e) => e.type === 'spec-block' && /spec-00\.json/.test(e.file)), 'artifact watcher announces spec blocks');
   assert.ok(events.some((e) => e.type === 'log'), 'raw log lines stream');
 });

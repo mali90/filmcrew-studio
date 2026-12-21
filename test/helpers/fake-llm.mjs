@@ -8,6 +8,9 @@
 // can assert what actually reached the model (e.g. that director feedback rode along).
 // TWO-JOB (in the prompt, i.e. in the brief/idea): the golden plan's single K1 job is split into
 // K1+K2 — per-run knob for probe tests, since probes only exist on multi-job plans.
+// `# CAST PROFILE DRAFT` (in the prompt): the cast-profile CLI's request — answered with a canned
+// Markdown profile under Wren's headings, named from the prompt's `Name:` line, containing the literal
+// `fake-llm cast profile`. FAKE_LLM_PROFILE=empty answers it with nothing at all (the blank-reply path).
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -32,8 +35,37 @@ if (mode === 'qc-fail-once' && n === 7) { // first QC call (agents 0..6 were cle
 const specOut = JSON.stringify(spec);
 if (stateFile) { try { fs.writeFileSync(stateFile, JSON.stringify({ n: n + 1 })); } catch { /* best effort */ } }
 
+/** The canned cast profile: Wren's five headings, so a commit of it reads like a real profile. */
+function castProfile(prompt) {
+  const name = /^Name:[ \t]*(.+)$/m.exec(prompt)?.[1]?.trim() || 'Wren';
+  return [
+    `# ${name}`,
+    '',
+    `${name} is an original character (fake-llm cast profile — canned text for the tests, no model was called).`,
+    '',
+    '## Personality & voice',
+    '',
+    'Warm, quick and a little theatrical; speaks in short, bright sentences. Catchphrase: "Right on cue."',
+    '',
+    '## Behaviour & running gags',
+    '',
+    '- Hums while working and stops mid-note when surprised.',
+    '- Counts to three under their breath before anything brave.',
+    '',
+    '## World & style',
+    '',
+    'A small, cosy town at night; gentle comedy with a warm ending.',
+    '',
+    "## Do / Don't",
+    '',
+    '- Let the reference images carry their look: scene prompts describe setting, pose and action, never hair, face or outfit.',
+    '- Keep them kind, even when they are flustered.',
+  ].join('\n');
+}
+
 // Consume stdin (so the parent's stdin.end() doesn't EPIPE), then print. The reply depends on the
-// PROMPT: router prompts get a tags object, everything else gets the (mode-mutated) spec.
+// PROMPT: router prompts get a tags object, cast-profile prompts a Markdown profile, everything else
+// gets the (mode-mutated) spec.
 let buf = '';
 process.stdin.on('data', (d) => (buf += d));
 process.stdin.on('end', () => {
@@ -47,6 +79,8 @@ process.stdin.on('end', () => {
   let out = specOut;
   if (buf.includes('# REVISION ROUTER')) {
     out = process.env.FAKE_LLM_ROUTER || '{"tags":["content"]}';
+  } else if (buf.includes('# CAST PROFILE DRAFT')) {
+    out = process.env.FAKE_LLM_PROFILE === 'empty' ? '' : castProfile(buf);
   } else if (buf.includes('TWO-JOB')) {
     // the brief rides every agent prompt, so all 8 calls agree on the same two-job plan
     const s = JSON.parse(specOut);

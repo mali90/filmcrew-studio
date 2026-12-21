@@ -22,7 +22,10 @@ export type RunStatus = 'planning' | 'plan-ready' | 'rendering' | 'attention' | 
  *  wire — 'auto' is a config value, never a payload one (the server 400s anything else). */
 export type UpscaleProvider = 'fal' | 'segmind';
 export type Phase = 'plan' | 'render' | 'review' | 'deliver';
-export type ActionKind = 'plan' | 'revise' | 'render' | 'probe' | 'render-job' | 'assemble' | 'upscale' | 'mint-voice';
+export type ActionKind = 'plan' | 'revise' | 'render' | 'probe' | 'render-job' | 'assemble' | 'upscale' | 'mint-voice'
+  // The cast creator's jobs (runId `cast:<draftId>/<job>` — never a run): image batches on the `cast`
+  // lane, and a profile draft (an LLM call) on the `plan` lane.
+  | 'cast-looks' | 'cast-views' | 'cast-edit' | 'cast-retrieve' | 'cast-profile';
 
 export interface AgentProgress { done: number; total: 8; qcCycles: number }
 
@@ -206,12 +209,320 @@ export type RunEvent =
   | { type: 'done'; kind: ActionKind; result: unknown }
   | { type: 'error'; kind: ActionKind; message: string };
 
-export interface QueueItem { id: string; runId: string; lane: 'plan' | 'spend' | 'free'; kind: ActionKind; startedAt: string | null }
+export interface QueueItem { id: string; runId: string; lane: 'plan' | 'spend' | 'free' | 'cast'; kind: ActionKind; startedAt: string | null }
 export type GlobalEvent =
   | { type: 'snapshot'; queue: { active: QueueItem[]; queued: QueueItem[] } }
   | { type: 'queue'; active: QueueItem[]; queued: QueueItem[] }
   | { type: 'run-status'; runId: string; status: RunStatus }
-  | { type: 'run-activity'; runId: string; eventType: string };
+  | { type: 'run-activity'; runId: string; eventType: string }
+  // The cast creator (web/server/lib/cast-service.js announce() / jobStatus() / profileStatus()).
+  // `status: 'deleted'` is a hard-deleted draft. A job's `state` is its batch state at the end
+  // ('done' | 'partial' | 'failed' | 'cancelled' | 'interrupted'), or 'queued' / 'running' before.
+  | { type: 'cast-changed'; slug?: string; deleted?: boolean }
+  | { type: 'cast-status'; slug?: string; draftId: string; status: CastDraftStatus | 'deleted'; active: number; updatedAt: string }
+  | { type: 'job-status'; jobId: string; draftId: string; batchId: string | null; kind: ActionKind | null; state: string; message?: string };
+
+// ── Cast creator (leg A3) ──
+// Wire shapes of web/server/routes/cast-drafts.js. The cast service is the reference
+// implementation (its header comment first), with src/lib/cast-draft.js draftView/ledgerTotals for
+// the draft itself. Only the fields the UI reads are described; the server sends more.
+export type CastDraftStatus = 'open' | 'committing' | 'committed' | 'discarded';
+export type CastBatchKind = 'looks' | 'more' | 'edit' | 'restyle' | 'views' | 'retrieve';
+export type CastBatchState = 'queued' | 'running' | 'done' | 'partial' | 'failed' | 'cancelled' | 'interrupted';
+export type CastImageStatus = 'pending' | 'submitted' | 'done' | 'failed' | 'refused' | 'abandoned' | 'not-sent';
+export type CastImageRole = 'look' | 'view' | 'edit' | 'variation' | 'upload' | 'existing';
+export type CastViewId = 'front' | 'three-quarter' | 'profile' | 'full-body' | 'expression' | 'back' | 'custom';
+export type CastProfileState = 'none' | 'queued' | 'running' | 'ready' | 'edited' | 'failed';
+export type ImageShape = 'square' | 'portrait';
+
+/** ledgerTotals: what providers BILLED, what we ESTIMATE for submits with no bill, and how much of
+ *  that estimate sits on refused or unconfirmed images. `unpriced` = an image with no known price
+ *  was sent: the sum is a floor, never a confident figure. The LLM profile draft is never in here. */
+export interface CastTotals {
+  billedUsd: number;
+  estUsd: number;
+  mayHaveBilledUsd: number;
+  unpriced: boolean;
+  submits: number;
+  counts: { refused: number; unconfirmed: number };
+}
+
+export interface CastImage {
+  id: string;
+  batchId: string | null;
+  role: CastImageRole;
+  view: CastViewId | null;
+  parentId: string | null;
+  status: CastImageStatus;
+  /** The media URL the server built, or null while the image has no bytes. Never built in the UI. */
+  url: string | null;
+  /** What the image model was asked for, in full (styleOfPrompt reads the art style back out of it). */
+  prompt?: string | null;
+  provenance: {
+    source?: 'generated' | 'upload' | 'existing';
+    /** File name of a locked reference copied into this draft. */
+    origin?: string | null;
+    originalId?: string;
+    /** The chosen picture's preset, or null for its original style. */
+    style?: string | null;
+    completedAt?: string | null;
+    model?: string | null;
+    provider?: string | null;
+    /** The endpoint it was sent to. */
+    target?: string | null;
+    requestId?: string | null;
+    submits?: number;
+    width?: number | null;
+    height?: number | null;
+    estUsd?: number | null;
+    billedUsd?: number | null;
+  } | null;
+  error: { kind: string; message: string } | null;
+}
+
+export interface CastBatch {
+  id: string;
+  kind: CastBatchKind;
+  jobId: string;
+  queueId: string | null;
+  state: CastBatchState;
+  model: string;
+  provider: string;
+  imageIds: string[];
+  parentId: string | null;
+  instruction: string | null;
+  estUsd: number | null;
+  billedUsd: number | null;
+  error: string | null;
+  createdAt: string;
+  startedAt: string | null;
+  endedAt: string | null;
+  /** The key of the click that ordered it (CastOrderBody); none for a check, or a batch from a terminal. */
+  clientToken?: string;
+}
+
+export interface CastSelection { hero: string | null; views: string[]; descriptions: Record<string, string> }
+
+export interface CastDraftTarget {
+  slug: string;
+  name: string;
+  heroRef: string | null;
+  existingRefs: string[];
+  /** A null style can itself be a remembered choice (Match my image). */
+  remembered?: boolean;
+  unavailableModel?: string;
+  /** The server can start another session without removing this one from history. */
+  restartReason?: 'full' | 'one-left' | 'orders';
+}
+
+export interface CastDraft {
+  v: 1;
+  id: string;
+  kind: 'scratch' | 'upload' | 'extend';
+  target?: CastDraftTarget | null;
+  status: CastDraftStatus;
+  createdAt: string;
+  updatedAt: string;
+  /** Discard revision of numbered answers and local edits, including changes outside Studio. */
+  profileVersion?: string;
+  /** True for a numbered answer. A manual edit alone has a revision but no LLM draft. */
+  hasProfileDraft?: boolean;
+  brief: { name: string; description: string; look: string; style: string | null };
+  model: string;
+  /** The endpoints behind a custom model, as the settings had them when the draft picked it: its batches run on
+   *  these, whatever the settings name by now. Null for a listed model. */
+  custom: { provider: string; family: string; t2i: string; edit: string | null } | null;
+  batches: CastBatch[];
+  images: CastImage[];
+  selection: CastSelection;
+  profile: {
+    state: CastProfileState;
+    jobId: string | null;
+    drafts: { n: number; file: string; at?: string; provider?: string | null; model?: string | null }[];
+    file: string | null;
+    error: string | null;
+  };
+  commit: { slug: string; mode: 'create' | 'append' } | null;
+  lastError: string | { message: string } | null;
+  totals: CastTotals;
+}
+
+/** GET /api/cast/drafts — one row per draft worth coming back to (an image, a pending job, or a profile). */
+export interface CastDraftRow {
+  id: string;
+  kind: CastDraft['kind'];
+  target?: CastDraftTarget | null;
+  status: CastDraftStatus;
+  name: string;
+  style: string | null;
+  model: string;
+  images: number;
+  done: number;
+  active: number;
+  profile: CastProfileState;
+  profileVersion?: string;
+  hasProfileDraft?: boolean;
+  cover: string | null;
+  totals: CastTotals;
+  createdAt: string;
+  updatedAt: string;
+}
+
+/** GET /api/cast/image-models. `prices` is null when no shape is priced; a single unpriced shape is null. */
+export interface CastImageModel {
+  id: string;
+  model: string;
+  provider: 'fal' | 'segmind';
+  label: string;
+  providerLabel: string;
+  family: string;
+  recommended: boolean;
+  /** The provider reports what each image cost: billed amounts replace estimates as they land. */
+  billedCost: boolean;
+  maxRefs: number | null;
+  prices: { square: number | null; portrait: number | null } | null;
+  /** One-reference rates when they differ from a text look. */
+  editPrices?: { square: number | null; portrait: number | null };
+  available: boolean;
+}
+export interface CastImageModelsResponse {
+  models: CastImageModel[];
+  default: string;
+  defaultSource: 'env' | 'auto';
+  defaultError?: string;
+  keys: { fal: boolean; segmind: boolean };
+  custom: null | {
+    family: string | null; t2i: string | null; edit: string | null; ready: boolean; error: string | null;
+    models: { id: string; provider: string; providerLabel: string; prices: null; available: boolean }[];
+  };
+}
+
+export interface CreateCastDraftBody { kind?: 'scratch' | 'upload'; name?: string; description: string; look?: string; style?: string | null; model?: string }
+export interface ExtendCastDraftBody {
+  kind: 'extend'; target: string; heroRef?: string;
+  /** Replace only the capacity-limited session currently shown, never an unrelated draft. */
+  replace?: string; expectUpdatedAt?: string;
+}
+export interface UploadCastImageOptions {
+  consent: true;
+  expectUpdatedAt: string;
+  /** The selected take for this precise view (including its custom text), or an empty slot. */
+  expectImageId?: string | null;
+  heroId?: string;
+  view?: CastViewRequest;
+  select?: boolean;
+  style?: string | null;
+}
+export interface CastHistory {
+  /** Accepted requests with no downloaded result. Deletion needs separate consent when present. */
+  recoverable?: number;
+  /** Owned reference filenames covered by the same version as the draft images. */
+  refs: string[];
+  /** A local append stopped after recording its plan. No new picture is ordered to finish it. */
+  resume?: { draftId: string; imageId: string };
+  drafts: CastDraft[];
+  draftImages: number;
+  generated: number;
+  uploads: number;
+  unused: number;
+  version: string;
+  /** Draft id → images already present in this character's references. */
+  used: Record<string, string[]>;
+}
+interface CastDraftEdit { brief?: { name?: string; description?: string; look?: string }; style?: string | null; model?: string }
+export interface PatchCastDraftBody extends CastDraftEdit {
+  /** The values these fields replace. A change to a different field never conflicts. */
+  expect?: CastDraftEdit;
+  /** A previous edit with no answer, which may already be on the draft. */
+  pending?: CastDraftEdit;
+}
+
+export interface CastViewRequest { view: CastViewId; expression?: string; text?: string }
+/** A batch body — what POST …/estimate prices and POST …/batches buys (validateBatchBody). A model or
+ *  provider is never part of it: a batch always runs on the draft's own model. */
+export type CastBatchBody =
+  | { kind: 'looks'; count: number }
+  | { kind: 'more'; imageId: string; count: number }
+  | { kind: 'edit'; imageId: string; instruction: string }
+  | { kind: 'edit'; imageId: string; preset: 'clean-front' }
+  | { kind: 'restyle'; imageId: string }
+  | { kind: 'views'; heroId: string; views: CastViewRequest[] }
+  | { kind: 'retrieve'; imageIds?: string[] };
+/** The paid order: the estimate body plus the quote that estimate returned and one token per click. */
+export type CastOrderBody = CastBatchBody & {
+  quote: string;
+  clientToken: string;
+  /** The revision on the paid button. Already accepted tokens still return their original batch. */
+  expectUpdatedAt?: string;
+};
+
+/** POST …/estimate. `estUsd` null + `unknownPrice` = no rate on file — never 0. */
+export interface CastEstimate {
+  estUsd: number | null;
+  perImage: (number | null)[];
+  unknownPrice?: true;
+  model: string;
+  provider: string;
+  skipped?: string[];
+  /** The plan's fingerprint: the order sends it back; a changed plan is a 409 and buys nothing. For views, the takes
+   *  the draft has of them are part of it: ordered by somebody else meanwhile, they are not bought again unseen. */
+  quote: string;
+  /** The revision of the draft it was priced on. A page that shows another one is behind: for it this is no price. */
+  updatedAt: string;
+}
+/** POST …/batches: 202 for a new order, 200 {duplicate:true} for a repeated clientToken (nothing bought). */
+export type CastOrderResult =
+  | { duplicate?: undefined; batch: CastBatch; queued: { id: string; position: number }; estUsd: number | null; unknownPrice?: true; skipped?: string[] }
+  | { duplicate: true; batch: CastBatch; estUsd: number | null };
+export interface CastCancelResult { cancelled: boolean; state: string }
+
+/** PUT …/selection: the whole set. `expect` is the one it was worked out from: a 409 when the draft holds another
+ *  by now (views join it on the server as they arrive). Descriptions left out stay as they are. */
+export interface CastSelectionBody { hero: string | null; views: string[]; descriptions?: Record<string, string>; expect?: Pick<CastSelection, 'hero' | 'views'> }
+
+/** GET …/profile — the text a save would write now, and its revision (`rev`, sent back by the save). */
+export interface CastProfileView {
+  state: CastProfileState;
+  file: string | null;
+  source: string;
+  text: string | null;
+  chars: number;
+  rev: string;
+  capped: boolean;
+  /** The revision of `text` itself, all of it: what an edit of it expects. Null for the template. */
+  textRev: string | null;
+}
+/** PUT …/profile: the whole text. `expect` is the revision (textRev) of the one it was based on: a 409 when the draft
+ *  holds another by now — unless that is this very text, or `pending`, the text of an earlier save of this page that
+ *  got no answer. */
+export interface CastProfileBody { markdown: string; expect?: string | null; pending?: string }
+/** `textRev`: what the draft holds now, so the next edit can be based on it without a read. */
+export interface CastProfileSaved { draft: CastDraft; textRev: string | null }
+/** Brief and profile the person reviewed before asking for a new profile. */
+export interface CastProfileExpect { updatedAt: string; textRev: string | null }
+/** POST …/profile: one LLM call, no image spend (never "free"); a repeated clientToken is a duplicate. */
+export type CastProfileDraftResult =
+  | { duplicate?: undefined; queued: { id: string; position: number }; profile: CastDraft['profile']; note: string }
+  | { duplicate: true; jobId: string; queued: null; profile: CastDraft['profile']; note: string };
+
+/** POST …/commit `expect`: everything of the save the person reviewed, as the draft stores it now. */
+export interface CastCommitExpect { name: string; style: string | null; hero: string; views: string[]; descriptions: Record<string, string>; profile: string | null }
+export interface CastCommitResult {
+  slug: string;
+  files: { file: string; imageId: string | null; view: string | null; sha256: string | null }[];
+  profile: string | null;
+  mode: 'create' | 'append';
+}
+export interface CastDeleteResult { deleted: string; images: number }
+
+/** GET /api/cast/drafts/:id/events — the snapshot first, then the draft's own events. Nothing in an
+ *  event beyond "this draft moved" is load-bearing: the UI refetches. */
+export type CastDraftEvent =
+  | { type: 'snapshot'; draft: CastDraft }
+  | { type: 'draft'; draftId: string; status: CastDraftStatus | 'deleted'; active: number; updatedAt: string }
+  | { type: 'batch'; draftId: string; batchId: string; state: string; message?: string }
+  | { type: 'image'; draftId: string; batchId: string; imageId: string; state: string }
+  | { type: 'profile'; draftId: string; state: string; message?: string };
 
 // ── Endpoint payloads ──
 export interface CreateRunBody {
@@ -443,6 +754,7 @@ export interface ReferenceRow { id: string; type: string; file: string; abs: str
 export interface ReferencesList { references: ReferenceRow[] }
 /** A character = profiles/<slug>.md + refs linked by filename prefix + a voice keyed by the slug. */
 export interface CharacterView {
+  waitingViews?: number;
   slug: string;
   name: string;
   description: string;         // the profile markdown (first heading = display name)

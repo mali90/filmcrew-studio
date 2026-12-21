@@ -33,7 +33,7 @@ const fakeNpmFail = shim('fake-npm-fail', `#!/bin/sh\nif [ "$1" = "prefix" ]; th
 process.env.FILMCREW_NPM_BIN = fakeNpmOk; // the install route reads this from the server process env
 
 const childEnv = { HOME: process.env.HOME, PATH: `${binDir}${path.delimiter}${process.env.PATH}`, LLM_PROVIDER: 'claude', LLM_TRANSPORT: 'cli' };
-const app = await buildApp({ root: HOST_ROOT, runsDir: path.join(tmpRoot, 'runs'), outDir: path.join(tmpRoot, 'out'), childEnv, envRoot });
+const app = await buildApp({ root: HOST_ROOT, castStudioDir: path.join(tmpRoot, 'studio'), runsDir: path.join(tmpRoot, 'runs'), outDir: path.join(tmpRoot, 'out'), childEnv, envRoot });
 test.after(async () => { await app.close(); fs.rmSync(tmpRoot, { recursive: true, force: true }); delete process.env.FILMCREW_NPM_BIN; });
 
 const get = (url) => app.inject({ method: 'GET', url });

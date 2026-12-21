@@ -8,11 +8,13 @@
 // against exactly this. Every backend the UI offers must be drivable here: a Segmind entry in the
 // picker with no mock behind it would reach for the vendor's live queue — hanging on a fake key,
 // or billing on a real one.
+import { createHash } from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { buildApp } from '../app.js';
 import { SEAM_DEMO_RUN_ID, seedSeamDemoRun } from './seed-demo-run.js';
+import { imageOptsPatch, imageSubmitInputs, isImageSubmit, isRenderSubmit, llmCallCounts } from './demo-submits.js';
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const ROOT = path.resolve(HERE, '../../..');
@@ -71,8 +73,13 @@ const childEnv = {
   SEGMIND_TOPAZ_SLUG: 'topaz-video-upscale',
   SEGMIND_UPLOAD_MODE: 'data-uri', SEGMIND_MAX_RETRIES: '1',
   VIDEO_SHORT_SIDE: '270', VIDEO_FPS: '15', VIDEO_INTERPOLATE: 'false', // canvas shape follows each run's aspect
+  FAKE_LLM_DUMP: path.join(RUNS_DIR, '.llm-calls'), // the fake LLM writes down each prompt it is sent; the dot keeps the folder off the run list
   ...(process.env.FAKE_LLM_SLEEP_MS ? { FAKE_LLM_SLEEP_MS: process.env.FAKE_LLM_SLEEP_MS } : {}), // probes: hold completions open
 };
+
+// /__demo/llm-calls counts the calls of THIS demo, so the last one's prompts go before anything runs.
+fs.rmSync(childEnv.FAKE_LLM_DUMP, { recursive: true, force: true });
+fs.mkdirSync(childEnv.FAKE_LLM_DUMP, { recursive: true });
 
 // A run that already has a mixed cut, seeded before the app boots. Planning and rendering one by
 // hand is the demo's headline path, but it always lands on a cut whose joins are all intact — the
@@ -93,7 +100,9 @@ const app = await buildApp({
   outDir: OUT_DIR,
   envRoot,
   // the demo's cast workspace is isolated too — creating characters, uploading refs and
-  // re-keying voices must never write into the real repo's profiles/, elements/ or voices/
+  // re-keying voices must never write into the real repo's profiles/, elements/ or voices/. The cast
+  // creator's studio (drafts, generated images, character files) follows elementsRoot by buildApp's
+  // default, so it lands in runs-demo/ too; it is deliberately not passed here.
   profilesDir: path.join(ROOT, 'runs-demo', 'cast', 'profiles'),
   environmentsDir: path.join(ROOT, 'runs-demo', 'cast', 'environments'),
   elementsRoot: path.join(ROOT, 'runs-demo', 'cast', 'elements'),
@@ -118,11 +127,11 @@ app.get('/__demo/health', async () => ({ demo: true, fal: fal.baseUrl, segmind: 
 // How many RENDER submits each mock has taken. e2e reads it either side of the surfaces that are
 // supposed to cost nothing — a previewed prompt, an edited one, a re-render dialog that was
 // cancelled, a reopen — because "no spend" is a claim about what left the process, and only the
-// provider's own end can settle it. Voice minting and the storage handshake are not renders and do
-// not count; a probe is (it bills like a short render).
-// One predicate, two readers below — the count and the last body — so "how many renders left the
-// process" and "what was in the last one" can never disagree about what counts as a render submit.
-const isRenderSubmit = (r) => r.method === 'POST' && (/(submit|probe)$/.test(r.path) || r.path.startsWith('/v2/'));
+// provider's own end can settle it. Voice minting, the storage handshake and cast images are not
+// renders and do not count; a probe is (it bills like a short render).
+// One predicate (dev/demo-submits.js), two readers below — the count and the last body — so "how
+// many renders left the process" and "what was in the last one" can never disagree about what counts
+// as a render submit.
 const renderSubmits = (requests) => requests.filter(isRenderSubmit).length;
 app.get('/__demo/submits', async () => ({ fal: renderSubmits(fal.requests), segmind: renderSubmits(segmind.requests) }));
 // The last render request body each mock received, parsed. A count proves a render happened; only
@@ -137,6 +146,33 @@ const lastSubmit = (requests) => {
   try { return JSON.parse(last.body); } catch { return null; }
 };
 app.get('/__demo/last-submit', async () => ({ fal: lastSubmit(fal.requests), segmind: lastSubmit(segmind.requests) }));
+// The cast creator's spend, counted apart from renders: how many image submits each mock has taken,
+// 429'd ones included (a POST is what a provider would bill). A GET, for the reason above.
+app.get('/__demo/image-submits', async () => ({
+  fal: fal.requests.filter(isImageSubmit).length,
+  segmind: segmind.requests.filter(isImageSubmit).length,
+}));
+// What each image submit was drawn from: the sha256 of every picture it carried, in the order sent ([]
+// for a look made from words alone). "Views are drawn from the chosen look" is a claim about bytes, so
+// it is settled by the bytes the provider's end received. One row per submit counted above.
+const sha256 = (base64) => createHash('sha256').update(base64, 'base64').digest('hex');
+const imageRequests = (requests) => requests.filter(isImageSubmit).map((r) => ({ path: r.path, inputs: imageSubmitInputs(r).map(sha256) }));
+app.get('/__demo/image-requests', async () => ({ fal: imageRequests(fal.requests), segmind: imageRequests(segmind.requests) }));
+// How often the LLM was called. The fake one is a command, so no mock's request log has it; what it
+// leaves is one file per prompt it was sent.
+app.get('/__demo/llm-calls', async () => llmCallCounts(
+  fs.readdirSync(childEnv.FAKE_LLM_DUMP).filter((f) => /^prompt-.*\.txt$/.test(f))
+    .map((f) => fs.readFileSync(path.join(childEnv.FAKE_LLM_DUMP, f), 'utf8')),
+));
+// The image failure modes (refusals, stalls, 429s, the result's shape), armed like /__demo/fal-opts but
+// limited to image knobs, so a cast spec can never flip a render failure mode by accident. The whole
+// body is checked before either mock is touched: a bad key is a 400 and changes nothing.
+app.post('/__demo/image-opts', async (req) => {
+  const patch = imageOptsPatch(req.body);
+  Object.assign(fal.opts, patch.fal);
+  Object.assign(segmind.opts, patch.segmind);
+  return { fal: fal.opts, segmind: segmind.opts };
+});
 
 // Both mocks must go down with the app: a leaked listener wedges the next `npm run demo`.
 process.on('SIGINT', async () => { await app.close(); await fal.close(); await segmind.close(); process.exit(0); });

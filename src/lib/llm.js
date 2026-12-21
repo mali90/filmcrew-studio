@@ -525,10 +525,31 @@ async function callApi(provider, { model, system, prompt, temperature, maxTokens
   return readApiCompletion(provider, data, { maxTokens: budget, probe });
 }
 
+/** The provider CLIs (or ssh) this process has running, until each one exits — see stopCliChildren. */
+const liveCli = new Set();
+
+/**
+ * Stop every provider CLI this process has running, and wait for each to exit (SIGTERM, then SIGKILL
+ * after `graceMs`) — for a command that is itself being stopped (a cancelled job): a provider process
+ * left behind keeps working, and may keep billing, with nobody left to read its answer.
+ * @param {{graceMs?:number}} [o]
+ * @returns {Promise<void>}
+ */
+export function stopCliChildren({ graceMs = 5000 } = {}) {
+  return Promise.all([...liveCli].map((child) => new Promise((resolve) => {
+    if (child.exitCode !== null || child.signalCode !== null) return resolve();
+    const hard = setTimeout(() => { try { child.kill('SIGKILL'); } catch { /* gone */ } }, graceMs);
+    child.once('close', () => { clearTimeout(hard); resolve(); });
+    try { child.kill('SIGTERM'); } catch { clearTimeout(hard); resolve(); }
+  }))).then(() => {});
+}
+
 /** Run a child process, piping `input` to stdin, resolving with stdout. */
 function run(cmd, args, { env, input } = {}) {
   return new Promise((resolve, reject) => {
     const child = spawn(cmd, args, { env, stdio: ['pipe', 'pipe', 'pipe'] });
+    liveCli.add(child);
+    child.once('close', () => liveCli.delete(child));
     let stdout = '';
     let stderr = '';
     child.stdout.on('data', (d) => (stdout += d));
@@ -573,9 +594,10 @@ async function completeViaCli(p, prompt) {
  * reply broke off mid-body (`interrupted`) or was not JSON (`malformed`), or that never got through
  * (`unreachable`; see postLlm). A setup that cannot send at all — no key, an unusable LLM_MAX_TOKENS
  * or LLM_TEMPERATURE, an unknown or CLI-only provider — throws `config` before any request.
- * @param {{prompt: string, system?: string}} p
+ * `retries` overrides API retries for fixed-call purchases such as a Cast profile.
+ * @param {{prompt: string, system?: string, retries?: number}} p
  */
-export async function complete({ prompt, system }) {
+export async function complete({ prompt, system, retries }) {
   const provider = PROVIDERS[LLM.provider];
   // Every refusal below happens before anything is sent and is the same on a second try, so each is
   // typed `config`: the planner stops on it with this message instead of re-asking.
@@ -605,7 +627,7 @@ export async function complete({ prompt, system }) {
   // A null temperature/maxTokens resolves in buildApiRequest: no temperature sent, the provider's
   // budget. A blank or refused reply throws readApiCompletion's typed error (err.reason).
   return provider.api({
-    model: LLM.model, system, prompt,
+    model: LLM.model, system, prompt, retries,
     temperature: LLM.temperature, maxTokens: LLM.maxTokens, apiKey: LLM.apiKey,
   });
 }

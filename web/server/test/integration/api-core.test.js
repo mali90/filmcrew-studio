@@ -37,7 +37,7 @@ const childEnv = {
 const envRoot = path.join(tmpRoot, 'envroot');
 fs.mkdirSync(envRoot, { recursive: true });
 fs.writeFileSync(path.join(envRoot, '.env'), '# isolated test env — the dev repo .env must never leak into assertions\n');
-const app = await buildApp({ root: HOST_ROOT, runsDir, outDir, childEnv, envRoot });
+const app = await buildApp({ root: HOST_ROOT, castStudioDir: path.join(tmpRoot, 'studio'), runsDir, outDir, childEnv, envRoot });
 test.after(async () => { await app.close(); await fal.close(); fs.rmSync(tmpRoot, { recursive: true, force: true }); });
 
 const get = async (url) => app.inject({ method: 'GET', url });

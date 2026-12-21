@@ -198,19 +198,50 @@ default `1080p`) and keeps the source frame rate.
 
 ## Add your own characters / look (Elements & profiles)
 
-**Elements (reference images)** — pin the look by showing pictures, not words. Drop
-`.png`/`.jpg`/`.jpeg`/`.webp` files (any filename) into:
-- `elements/references/` — main batch (up to **7** per generation).
-- `elements/first-frame/` — *(optional)* lock the opening frame.
-- `elements/last-frame/` — *(optional)* lock the closing frame.
+### Cast Creator
 
-> ⚠️ **Switching to your own images? Remove the bundled sample first.** The engine feeds **every**
-> image in `elements/references/` to the render model, so delete/move the bundled sample images
-> (macOS `rm elements/references/wren-*.png` · Windows `Remove-Item elements/references/wren-*.png`,
-> or drag them to Trash) before rendering your own brief.
+Select **Open Cast** on the welcome screen or use **Cast** in Studio. Choose
+**New character**. You can use your own images, write a profile and save a character
+before configuring a provider. **Open Settings** lets you add keys. Saving an image key
+on a fresh install leaves the video planner choice open. **Create** takes you back
+to video setup if you have not finished it.
 
-**Profiles** — a recurring character/world is a short Markdown file in `profiles/` describing tone,
-behaviour, and world so the engine keeps it consistent. Copy `profiles/example-subject.md` to start.
+For a character from words, add a description, pick an art style and image model, then review the quote and generate looks. Pick a look and add matching views. Review or edit the character's profile before saving. **Draft profile** makes one text-only request through your configured planner. You can write the profile yourself or save the local template. **Create a blank character** on the Describe step opens the manual editor. [Image models and defaults](PROVIDERS.md#cast-image-models) · [Costs](COST.md#cast-creator)
+
+To start with your own picture, choose **Use my own image** and confirm that you have consent to use it. The creator accepts PNG, JPEG and WebP with a short side of at least 512 px and a file size of up to 20 MiB. Local FFmpeg prepares a copy when a wide or tall hero needs a centered square crop or when transparency needs a flat background. The original stays in history alongside the prepared copy. You can also upload directly into an individual view slot. Choose **Match my image** and **Use my image as the look** to keep the input style. Uploads and selections work without an image key. **Make a clean front view**, **Restyle**, and generating views each send paid requests only after you place an order. A paid edit or generated view can send the chosen input image to the provider. [Image transfer settings](PROVIDERS.md#cast-image-models)
+
+Open a saved character and choose **Generate** to add views. Choose which existing reference is the drawing source. Existing images, their order, the profile, and the voice are preserved when new views are appended. For a character with no references, **Generate a look** opens a shorter flow with the profile notes available for the brief. A character can have up to seven references, including the hero. Use **Studio history** to inspect old batches, open full-size images or add an unused image locally if there is room. Character deletion requires confirmation of the current history and separate confirmation if recoverable requests would be discarded.
+
+A draft with image or profile work can be reopened under **In progress**. To reopen an extension, return to the character's **Generate** page. **Check again** uses a saved request receipt to fetch an existing result without ordering another image. A request with an unknown outcome and no receipt can still appear on the provider bill. Check the provider's dashboard before placing a fresh order. **Cancel** stops pending work where possible, and a request already in flight or accepted can still incur a charge.
+
+### Cast Creator from a terminal
+
+These commands use the same drafts and saved characters as Studio. Use the draft ID printed by `new` in the following commands.
+
+```bash
+npm run cast-draft -- new --name "Keeper" --description "A retired lighthouse keeper"
+npm run cast-draft -- show --draft <draft-id>
+npm run cast-images -- --draft <draft-id> --looks --count 1
+npm run cast-images -- --draft <draft-id> --views three-quarter,profile,full-body --hero <image-id>
+npm run cast-profile -- --draft <draft-id>
+npm run cast-draft -- commit --draft <draft-id> --hero <image-id> --views <comma-separated-image-ids>
+```
+
+Replace the angle-bracket placeholders with IDs from the command output. `cast-draft` supports `list` and `discard` as well. The image and profile commands can incur provider charges. The standalone image CLI leaves its estimate unknown and records a billed amount when one is available. Use `npm run cast-images -- --draft <draft-id> --retrieve` to recover accepted images with receipts. [Costs](COST.md)
+
+The profile command sends one text request. If the connection drops or the gateway fails, check your provider's usage before trying again. Each successful run writes a new `profile/draft-N.md`. A nonblank `profile/edited.md` takes priority at save, so the terminal command stops before purchase when that edit exists. To replace it, draft the profile from Studio or move the edit somewhere safe before running the command. Wait for an active Studio profile job to finish before changing the style from the terminal.
+
+### Cast storage
+
+By default, `elements/studio/` holds drafts, source images, job receipts, and character history. It is Git-ignored and outside the render inventory. Saving copies selected pictures to `elements/references/` and creates a profile in `profiles/` for a new character. Keep the Studio directory with your character backups. `CAST_STUDIO_DIR`, `ELEMENTS_REFERENCES_DIR`, and `PROFILES_DIR` can point at different directories. Restart Studio after changing a storage path so the server and its child processes point at the same locations. Keep a custom Studio directory out of version control.
+
+Cast operations use hard links for exclusive file placement. Use a filesystem with hard-link support for the Studio, references, and profiles, such as APFS, ext4, or NTFS. FAT/exFAT and some network mounts refuse these writes. Keep the existing draft files and receipts if a write fails.
+
+For a lock error, wait and retry first. The error identifies the lock directory and reports its owner when available. A missing or unreadable `owner.json` can mean a writer is starting. If the error persists, stop Studio and verify that all relevant cast commands and workers have exited. Only then remove the exact stale lock directory named in the error, such as `drafts/<id>/.writer.lock` or `characters/.saves.lock`, and retry. Keep the surrounding draft, character data, and receipts.
+
+### Manual references and profiles
+
+For a manually managed cast, put PNG, JPEG or WebP files in `elements/references/` and a character's Markdown profile in `profiles/<slug>.md`. In Studio, assign library images from the Character page. Star the character on Home, or pass `--cast <names>` at the terminal, so the planner includes their references within the render backend's limits. The plan's elements determine the references sent for a render. Optional opening and closing frames go in `elements/first-frame/` and `elements/last-frame/`. [Bundled Wren profile](../profiles/wren.md)
 
 **Environments** — a reusable *setting* (world, mood, look) is a short, purely descriptive Markdown
 file in `environments/` (`environments/<slug>.md`): a `# Name` heading followed by prose (mood, time,
@@ -225,6 +256,8 @@ across videos and orthogonal to your characters. Select it on Home's **Set in** 
 ---
 
 ## Troubleshooting
+
+**Studio returns 403** — open it at `http://127.0.0.1:5177` or `http://localhost:5177`, using your configured port. The server binds to IPv4 loopback and requires a loopback host for reads and writes. It also refuses state-changing requests marked as cross-origin by the browser. Send API calls from Studio's origin or use a local CLI.
 
 **"command not found" / "is not recognized"** (node, npm, ffmpeg, or a CLI) — not installed, or the
 terminal hasn't noticed it yet. Finish the relevant install (or `npm install -g …`), then **close and

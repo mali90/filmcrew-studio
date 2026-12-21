@@ -30,7 +30,7 @@
 import fsSync from 'node:fs';
 import config from '../../config.js';
 import log from './logger.js';
-import { fetchRetry, pollUntil, sleep, debugBody } from './util.js';
+import { fetchRetry, fetchTextRetry, pollUntil, sleepUnlessAborted, debugBody } from './util.js';
 import {
   fileToDataUri, downloadResultFiles, paidClipOf,
   isContentPolicyError, contentPolicyError,
@@ -59,13 +59,22 @@ export function segmindHeaders(extra = {}) {
 }
 
 /** One request, returned as data: a non-2xx is NOT thrown, because only the caller knows whether a
- *  given status is fatal (422 on a submit) or terminal state (422 on a poll). */
+ *  given status is fatal (422 on a submit) or terminal state (422 on a poll). With `bodyDeadline`
+ *  (cast images) the timeout also covers the body (fetchTextRetry); renders read as before. */
 async function sgFetch(url, opts, retryOpts) {
-  const res = await fetchRetry(url, opts, retryOpts);
-  const text = await res.text();
+  let status;
+  let ok;
+  let text;
+  if (retryOpts?.bodyDeadline) {
+    ({ status, ok, text } = await fetchTextRetry(url, opts, retryOpts));
+  } else {
+    const res = await fetchRetry(url, opts, retryOpts);
+    ({ status, ok } = res);
+    text = await res.text();
+  }
   let body;
   try { body = text ? JSON.parse(text) : null; } catch { body = text; }
-  return { status: res.status, ok: res.ok, body };
+  return { status, ok, body };
 }
 
 /** The human-readable part of a Segmind error/status blob (FastAPI puts it under `detail`). */
@@ -78,6 +87,10 @@ function detailOf(body) {
 
 /** Mark an error as "asking again cannot help" — the submit loop must not retry it. */
 const noRetry = (err) => Object.assign(err, { noRetry: true });
+
+/** A moderation flag, worded for a render. The message keeps the start of Segmind's answer; all of it is the
+ *  `cause`, which cast images word their own refusal from. */
+const flagged = (err, slug) => Object.assign(contentPolicyError(err, slug, 'Segmind'), { cause: err });
 
 /** Classify a non-2xx answer to a SUBMIT. Nothing is queued yet, so only `noRetry` is at stake. */
 function submitError(slug, { status, body }) {
@@ -94,7 +107,7 @@ function submitError(slug, { status, body }) {
   if (status === 400 || status === 422) {
     const err = new Error(`Segmind ${slug}: the request was rejected as invalid (HTTP ${status}): ${detail}`);
     // Moderation can bite at submit time too — keep the token so the web banner still lights up.
-    return noRetry(isContentPolicyError(err) ? contentPolicyError(err, slug, 'Segmind') : err);
+    return noRetry(isContentPolicyError(err) ? flagged(err, slug) : err);
   }
   if (status === 429) {
     // Rate-limited IS a rejection — nothing was queued, a resubmit is safe.
@@ -157,9 +170,14 @@ function transportSubmitError(slug, e) {
  * prove is free to retry: an HTTP status from Segmind that means "nothing was queued", or a
  * transport failure from before the request could land. Deterministic rejections (bad args, bad key,
  * no credits) stop on the first answer; ambiguous ones (see transportSubmitError) stop too.
+ * An optional `signal` (cast images' cancel) is checked before every send and cuts the backoff
+ * short; a POST in flight is never aborted. Cancelled before a send, the error carries
+ * `aborted:true`: every earlier attempt was provably not queued. `bodyDeadline` holds the request
+ * timeout through the answer's body too (a stall after the headers is then "may be queued", like
+ * any other abort). Renders pass neither and behave as before.
  * @returns {Promise<{slug:string, requestId:string, statusUrl:string, responseUrl:string}>}
  */
-export async function submitSegmind(slug, args, { requestTimeoutMs = 120000 } = {}) {
+export async function submitSegmind(slug, args, { requestTimeoutMs = 120000, signal, bodyDeadline = false } = {}) {
   const headers = segmindHeaders({ 'Content-Type': 'application/json' }); // keyless fails here, pre-flight
   const url = queueUrl(slug);
   const body = JSON.stringify(args);
@@ -167,11 +185,14 @@ export async function submitSegmind(slug, args, { requestTimeoutMs = 120000 } = 
   let lastErr;
 
   for (let attempt = 1; attempt <= maxTries; attempt++) {
+    if (signal?.aborted) {
+      throw Object.assign(noRetry(new Error(`Segmind ${slug}: cancelled before the request was sent — nothing was queued.`)), { aborted: true });
+    }
     let err;
     try {
       // retries:0 — this loop is the ONE retry budget for a POST, so "how many jobs could this call
       // have started" is exactly `attempt`, never attempt × the transport's own retries.
-      const r = await sgFetch(url, { method: 'POST', headers, body }, { retries: 0, timeoutMs: requestTimeoutMs });
+      const r = await sgFetch(url, { method: 'POST', headers, body }, { retries: 0, timeoutMs: requestTimeoutMs, bodyDeadline });
       if (r.ok) {
         const requestId = r.body?.request_id;
         if (!requestId) throw noRetry(new Error(`Segmind ${slug}: submit returned no request_id: ${debugBody(r.body, 200)}`));
@@ -188,7 +209,7 @@ export async function submitSegmind(slug, args, { requestTimeoutMs = 120000 } = 
     if (err.noRetry || attempt >= maxTries) throw err;
     const backoffMs = (SG.retryBackoffMs ?? 8000) * attempt;
     log.warn(`Segmind ${slug} submit attempt ${attempt}/${maxTries} failed (${err.message.slice(0, 160)}) — retrying in ${Math.round(backoffMs / 1000)}s…`);
-    await sleep(backoffMs);
+    await sleepUnlessAborted(backoffMs, signal);
   }
   throw lastErr ?? new Error(`Segmind ${slug}: submit failed after ${maxTries} attempts`);
 }
@@ -199,8 +220,8 @@ const expiredError = (slug, requestId) => new Error(
 );
 
 /** A poll/result GET. These read state and start no work, so they may retry as often as they like. */
-async function readJob(url, headers, slug, requestId) {
-  const r = await sgFetch(url, { headers }, { retries: 2 });
+async function readJob(url, headers, slug, requestId, retryOpts = { retries: 2 }) {
+  const r = await sgFetch(url, { headers }, retryOpts);
   if (r.ok) return r.body;
   if (r.status === 404) throw expiredError(slug, requestId);
   // Segmind reports a deterministic model-side failure as a 422 whose body IS the terminal state.
@@ -226,33 +247,49 @@ const TERMINAL = ['COMPLETED', 'FAILED', 'ERROR', 'CANCELLED'];
 /**
  * Poll an already-queued job to its end and fetch its output. NEVER submits anything — every path
  * out of here either returns the result or reports a failure, because the job is already paid for.
+ * An optional `signal` (cast images' cancel) stops the polling between polls and skips the result
+ * GET; `bodyDeadline` bounds each GET, body included, by what is left of `timeoutMs` (pollUntil only
+ * checks it between polls) and lets the signal cut a GET in flight. Renders pass neither and wait
+ * as before.
  * @returns {Promise<{requestId:string, slug:string, result:object,
  *                    metrics:{cost:number|null, remainingCredits:number|null},
  *                    statusUrl:string, responseUrl:string}>}
  */
-export async function awaitSegmind(job, { timeoutMs, intervalMs } = {}) {
+export async function awaitSegmind(job, { timeoutMs, intervalMs, signal, bodyDeadline = false } = {}) {
   const { slug = 'job', requestId, statusUrl, responseUrl } = job;
   const headers = segmindHeaders();
+  const deadline = Date.now() + (timeoutMs ?? 1200000);
+  const net = () => (bodyDeadline ? { retries: 2, bodyDeadline, deadline, signal } : { retries: 2 });
 
   const status = await pollUntil(
-    () => readJob(statusUrl, headers, slug, requestId),
+    () => readJob(statusUrl, headers, slug, requestId, net()),
     (s) => TERMINAL.includes(String(s?.status).toUpperCase()),
-    { intervalMs: intervalMs ?? 2500, timeoutMs: timeoutMs ?? 1200000, label: `Segmind job ${requestId}` },
+    { intervalMs: intervalMs ?? 2500, timeoutMs: timeoutMs ?? 1200000, label: `Segmind job ${requestId}`, signal },
   );
 
   const state = String(status?.status).toUpperCase();
+  // The receipt rides on every way out from here (`metrics` on an error too): a failed or refused
+  // job may still have been charged, and its cost is known only from this status.
+  const metrics = readMetrics(status);
   if (state !== 'COMPLETED') {
     const err = new Error(`Segmind job ${requestId} on ${slug} ${state}: ${detailOf(status)}`);
     // A moderation flag is never re-rolled automatically — a resubmit is a fresh paid generation.
-    if (isContentPolicyError(err)) throw contentPolicyError(err, slug, 'Segmind');
-    throw err;
+    if (isContentPolicyError(err)) throw Object.assign(flagged(err, slug), { metrics });
+    throw Object.assign(err, { metrics });
   }
 
-  const metrics = readMetrics(status);
   if (metrics.cost != null || metrics.remainingCredits != null) {
     log.info(`Segmind job ${requestId} completed — cost $${metrics.cost ?? '?'}, ${metrics.remainingCredits ?? '?'} credits remaining`);
   }
-  const result = await readJob(responseUrl, headers, slug, requestId);
+  // From here the job's receipt is known: an error still carries it (`metrics`), so a result that
+  // cannot be read never loses the charge it already reported.
+  if (signal?.aborted) throw Object.assign(new Error(`Segmind job ${requestId}: stopped before reading the result: cancelled`), { name: 'AbortError', aborted: true, metrics });
+  let result;
+  try {
+    result = await readJob(responseUrl, headers, slug, requestId, net());
+  } catch (e) {
+    throw Object.assign(e, { metrics });
+  }
   return { requestId, slug, result, metrics, statusUrl, responseUrl };
 }
 

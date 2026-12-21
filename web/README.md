@@ -16,6 +16,10 @@ node web/server/dev/demo.js    # http://127.0.0.1:5178 — dev harness: mock fal
 Install and build once before `npm run web`: `npm run web:install && npm --prefix web/ui run build` (from the repo root).
 For UI development: `npm --prefix web/ui run dev` (Vite on 5173, proxying `/api` to 5177).
 
+## Local requests
+
+The production server binds to `127.0.0.1`. The request hook checks the Host on all requests, including `GET`, and accepts `localhost`, its subdomains, IPv4 loopback addresses, and `[::1]`. Use the configured local port. For writes, browsers must send `Sec-Fetch-Site: same-origin` or `none`. If that header is absent and `Origin` is present, the Origin's host and port must match Host. The Vite proxy preserves the browser request host. Local scripts without either browser header can call the API with a loopback Host.
+
 ## Layout
 
 ```
@@ -27,7 +31,7 @@ web/
   server/               Fastify 5, plain ESM + JSDoc, tested with node:test
     app.js              buildApp() factory — all deps injectable (fastify.inject tests)
     lib/                run-scan (disk→status), run-service (orchestration), job-manager (CLI
-                        children in 3 FIFO lanes), ring-log, artifact-watch, estimator, env-settings,
+                        children in 4 FIFO lanes), ring-log, artifact-watch, estimator, env-settings,
                         lineage (pure per-joint continuity from recorded seams), prompt-service
                         (prompt preview + the overrides sidecar; itself lazy-imported by the routes,
                         and it lazy-imports the composer so no engine module joins the static graph)
@@ -91,17 +95,7 @@ web/
   `confidence: 'derived'`. It shares fixtures with `src/lib/seamstitch.js`, because a stitcher and a
   UI that disagreed about a join would mean one of them is lying. `serializeRun` exposes continuity
   as take/job ids only — never filesystem paths.
-- **Children, not imports.** The host `config.js` freezes env at import, so all engine/render/doctor
-  work runs as spawned CLIs with a minimal env — they re-read `.env` fresh, which is why settings
-  changes apply without restarting the server. A module from `src/` may be imported **statically**
-  only if it reads no env and no disk and its own static graph does the same, so pulling it in cannot
-  drag `config.js` (and a developer's real `.env`) into the server's graph. That is the whole list:
-  `render-models.js` (zero imports), `seam-rule.js` (imports only `render-models.js` — the single
-  copy of the seam rule the renderers, this server and the browser bundle all call, so a join cannot
-  be described one way here and rendered another), and the `seedance-guidance.js` string constant.
-  Everything else is `await import(...)` inside the handler that needs it — that is why
-  `prompt-service.js` and the composer behind it are lazy — or lives behind a spawned CLI. Leak-canary
-  tests walk the static graph transitively and guard the rule.
+- **Engine configuration.** The host `config.js` freezes environment variables on import. Provider work runs in CLI children that read current settings. The server can statically import configuration-free modules and their configuration-free dependencies, including the model registries and pure cast draft helpers. Leak-canary tests check the transitive static imports. The server uses the same local commit engine as the CLI.
 - **One SSE stream per run** (`snapshot` first, then typed events; `Last-Event-ID` resumes log
   lines) + one global stream (queue, run status). Progress is never a fake percentage.
 
@@ -113,7 +107,7 @@ See `web/shared/api-types.ts` for shapes. Routes: `GET /api/health`, setup
 `estimate`), prompts (`GET /api/runs/:id/prompts`, `GET …/prompt?job=K2[&take=t1]`, and editing via
 `PUT …/prompt` / `DELETE …/prompt?job=K2`),
 actions (`render|revise|rerender-job|assemble|approve|reopen|cancel|dismiss-error|plan|reveal`), SSE
-(`/api/runs/:id/events`, `/api/events`), media (`/api/media/runs/*|out/*|elements/*`, range-served),
+(`/api/runs/:id/events`, `/api/events`), media (`/api/media/runs/*|out/*|elements/*|studio/*|references/*`, range-served),
 cast (`/api/cast/characters|references|voices|profiles`, profile CRUD via
 `POST/PUT/DELETE /api/cast/profiles[/:slug]`, asset linking via
 `POST /api/cast/references/:id/assign` and `POST /api/cast/voices/:key/assign`),
@@ -137,6 +131,39 @@ Reading or editing a prompt spends nothing — no model call, no render — and 
 verbatim in `<runDir>/prompt-overrides.json`; the system's share (style, identity, seam pins) is
 never stored, only re-composed at render time. See [../docs/PROMPTS.md](../docs/PROMPTS.md).
 
+### Cast Creator
+
+The setup welcome screen links to **Open Cast**. Cast and Settings are available before video setup so a local character can be saved without provider keys. Video creation still opens the wizard until setup is complete.
+
+The creator lives at `/cast/new` and `/cast/drafts/:id`. Existing characters use `/cast/:slug/generate` and reopen their own extension sessions there. The cast service manages local draft state and merges per-job journals into it. The image worker executes a saved request in the serial `cast` queue lane with one provider request per image. Profile jobs share the `plan` lane. Draft files and character history live under `CAST_STUDIO_DIR` (default `elements/studio/`). Media URLs come from the server. Studio manifests and receipts stay on disk. [Storage and lock recovery](../docs/SETUP.md#cast-storage)
+
+The table uses `/api/cast/drafts/:id` as the base for draft-specific paths. See [shared types](shared/api-types.ts) and [client methods](ui/src/api/client.ts).
+
+| Route | Contract |
+|---|---|
+| `GET /api/cast/image-models` | Returns image model IDs, provider key presence, per-shape `prices`, optional `editPrices` when one reference changes the estimate, default and custom configuration. |
+| `GET /api/cast/drafts[?status=…]`, `GET /api/cast/drafts/:id` | Returns `{drafts}` or `{draft}`. The generic list includes profiles written outside Studio and omits bound sessions, which are listed by character. `hasProfileDraft` distinguishes a numbered LLM answer from a manual edit alone. |
+| `POST /api/cast/drafts` | Accepts `scratch` (default), `upload`, or `extend`. Scratch requires a description, while upload accepts an empty description. Extend takes the character slug in `target` and optional `heroRef`. For a session at a capacity limit, send its ID in `replace` and its `expectUpdatedAt` to start a successor while keeping the old history. Returns `201 {draft}`. |
+| `PATCH` draft | Updates the brief, style or model. Send field-level `expect` values and optional `pending` values from a prior save with no response. A conflicting edit returns 409. |
+| `POST /uploads` | Multipart with `consent=true`, `expectUpdatedAt`, and one `file` (last). A view also needs `view`, `heroId`, and `expectImageId` (empty string for an empty slot) and accepts `expression` or `text`. For a hero upload, optional `style` overrides the draft style and `select=false` stores an unselected candidate. Returns `201 {draft,image}` after the local write. |
+| `POST /estimate`, `POST /batches` | A free estimate returns `quote`, `updatedAt`, `model`, `provider`, `perImage` and `estUsd`, with `unknownPrice` for an unpriced order. Send the same batch body, the quote, `expectUpdatedAt` from the estimate, and one `clientToken` per confirmed order. A fresh accepted order returns 202. A replay of the same token returns 200 with `duplicate: true` and the original batch. A changed quote or supplied revision returns 409 before purchase. |
+| `POST /batches/:bid/cancel`, `POST /batches/:bid/retrieve` | Send an empty request. Cancel may race with acceptance. Retrieve uses the original receipts for result fetches and returns 202 when queued. |
+| `PUT /selection` | Sends the full `{hero, views, descriptions?}` set with optional `expect: {hero, views}`. The server folds completed matching views into the selection subject to capacity and take order. Refresh after a 409. |
+| `GET /profile`, `PUT /profile`, `POST /profile` | GET returns text, its `textRev` and the commit `rev`. PUT takes `{markdown, expect?, pending?}` where `expect` is the prior `textRev` and `pending` is the text from a save with no response. It returns `{draft,textRev}`. POST queues one LLM call and accepts `{clientToken, expect: {updatedAt, textRev}}` to bind it to the reviewed brief and text. The same token returns the original job. A successful redraft archives the reviewed edit beside the answer. If a newer edit appeared during generation, Studio keeps it active and identifies the saved answer. |
+| `POST /commit` | Requires `expect: {name, style, hero, views, descriptions, profile}`. Use the reviewed profile `rev` for creation, or `null` for an append. The local write returns `{slug, files, profile, mode}` with 201 on the first save and 200 on replay. |
+| `POST /discard`, `DELETE` draft | An empty POST soft-discards an idle draft. Hard deletion requires the confirmed `images`, `done` and `updatedAt` query values. Include `profileVersion` whenever the draft or its list row supplies it. This covers numbered answers and local edits to `profile/edited.md`, even when `updatedAt` stays the same. A stale confirmation returns 409. Drafts held in Studio history belong to the character. |
+| `GET /events` | Starts with a `snapshot` then emits draft, batch, image, and profile updates. Clients refetch on changes. Global `/api/events` also emits cast status and character change events. |
+
+`CastBatchBody` has `looks`, `views`, `edit`, `more`, `restyle` and `retrieve` variants. Use `{kind: 'edit', imageId, preset: 'clean-front'}` for the clean-front edit. An order retry after a missing response reuses the original body, token, quote and revision. A later fresh order uses a new confirmation and token. The worker checks every paid request against the fingerprint stored in the draft before claiming the batch or uploading files. A changed order or a queued order from an older build without a fingerprint stops before submission. Check prior receipts and review a fresh estimate before ordering again. A provider timeout before a receipt can leave an uncertain charge. GET-only retrieval needs an accepted request receipt and may fail after the provider expires the result. [Image pricing and billing](../docs/COST.md)
+
+Character endpoints use the base `/api/cast/profiles/:slug`.
+
+- `GET /drafts` lists the bound sessions. `GET /history` returns drafts, counts, current references and a history `version`, plus recovery information when applicable. `used` maps each draft to the images already present in current references.
+- `POST /references` takes `{draftId, imageId, version}` to append a history image locally and returns `201` with a `CastCommitResult`. The seven-reference cap and current ownership are checked before the write.
+- `DELETE` with `draftImages` and `historyVersion` confirms the reviewed Studio history. Add `abandonRequests` with the exact positive count when confirming deletion of recoverable requests. `deleteRefs=1` also deletes owned references. A deletion without the history count takes the legacy path and keeps Studio history. Refresh and reconfirm after a 409.
+- `GET /api/settings/defaults` returns the saved `imageModel` or `null` for Automatic. `POST /api/settings/defaults` accepts a model ID or `imageModel: ""` to clear it.
+- `POST /api/queue/:queueId/cancel` accepts optional `{runId}`. When supplied, the queue ID and run ID must match the same live job. Send both when cancelling from the UI.
+
 ## Testing
 
 ```
@@ -147,5 +174,4 @@ npm --prefix web/ui test         # vitest + Testing Library + MSW component/page
 npm --prefix web/ui run e2e      # Playwright (chromium) — starts dev/demo.js itself, zero spend
 ```
 
-Everything runs without keys, network, or spend. The only paid path is the one you click yourself
-in the real app.
+Everything runs without keys, network, or spend. The separate [developer image checks](../docs/COST.md#developer-smoke-checks) use real providers only when explicitly requested.

@@ -32,7 +32,7 @@ fs.mkdirSync(envRoot, { recursive: true });
 const envFile = path.join(envRoot, '.env');
 fs.writeFileSync(envFile, 'FAL_KEY=sk-stored-key\n');
 
-const app = await buildApp({ root: HOST_ROOT, runsDir, outDir, childEnv: { ...process.env }, envRoot });
+const app = await buildApp({ root: HOST_ROOT, castStudioDir: path.join(tmpRoot, 'studio'), runsDir, outDir, childEnv: { ...process.env }, envRoot });
 test.after(async () => { await app.close(); await fal.close(); await sg.close(); fs.rmSync(tmpRoot, { recursive: true, force: true }); });
 
 const post = (url, payload) => app.inject({ method: 'POST', url, payload });
@@ -68,6 +68,7 @@ const dotenvEnvRoot = path.join(dotenvRoot, 'envroot');
 fs.mkdirSync(dotenvEnvRoot, { recursive: true });
 const dotenvApp = await buildApp({
   root: HOST_ROOT,
+  castStudioDir: path.join(dotenvRoot, 'studio'), // isolated: cast recovery writes at boot
   runsDir: path.join(dotenvRoot, 'runs'),
   outDir: path.join(dotenvRoot, 'out'),
   childEnv: { PATH: process.env.PATH, HOME: process.env.HOME },
@@ -109,6 +110,28 @@ test('a fresh install is still seeded from .env.example — and still keyless', 
   assert.equal(s.segmind.hasKey, false);
 });
 
+test('saving only a Cast image key does not opt into the example CLI planner', async () => {
+  const write = async (url, payload) => {
+    const r = await dotenvApp.inject({ method: 'POST', url, payload });
+    assert.equal(r.statusCode, 200);
+  };
+  const file = path.join(dotenvEnvRoot, '.env');
+  fs.copyFileSync(path.join(HOST_ROOT, '.env.example'), path.join(dotenvEnvRoot, '.env.example'));
+  for (const defaultsFirst of [false, true]) {
+    fs.rmSync(file, { force: true });
+    if (defaultsFirst) await write('/api/settings/defaults', { imageModel: 'nano-banana-3@fal' });
+    await write('/api/settings/env', { updates: { FAL_KEY: 'mock-cast-only' } });
+    const current = await status();
+    assert.equal(current.fal.hasKey, true);
+    assert.equal(current.complete, false, 'a key alone does not select a planner');
+    if (defaultsFirst) assert.match(fs.readFileSync(file, 'utf8'), /^IMAGE_MODEL=nano-banana-3@fal$/m);
+    await write('/api/settings/env', { updates: { LLM_PROVIDER: 'claude', LLM_TRANSPORT: 'cli' } });
+    assert.equal((await status()).complete, true, 'explicit wizard selection does complete setup');
+    await write('/api/settings/env', { updates: { FAL_KEY: 'mock-updated' } });
+    assert.equal((await status()).complete, true, 'an existing selection survives a key change');
+  }
+});
+
 // ── The GATE, pinned here rather than only in a browser ─────────────────────────────────────────
 // `complete` is the question "has this installation been configured yet", and the wizard exists to
 // WRITE the file that answers it — so an inherited variable must never be able to say the writing is
@@ -122,6 +145,7 @@ fs.mkdirSync(gateEnvRoot, { recursive: true });
 fs.copyFileSync(path.join(HOST_ROOT, '.env.example'), path.join(gateEnvRoot, '.env.example'));
 const gateApp = await buildApp({
   root: HOST_ROOT,
+  castStudioDir: path.join(gateRoot, 'studio'), // isolated: cast recovery writes at boot
   runsDir: path.join(gateRoot, 'runs'),
   outDir: path.join(gateRoot, 'out'),
   // every key the demo pins into its children, and nothing on disk
@@ -155,6 +179,7 @@ test('the effective defaults still read the child\'s way — childEnv ahead of t
   fs.writeFileSync(path.join(gateEnvRoot, '.env'), 'LLM_PROVIDER=claude\nLLM_TRANSPORT=cli\nFAL_KEY=sk-x\nKLING_ASPECT=9:16\n');
   const pinnedApp = await buildApp({
     root: HOST_ROOT,
+    castStudioDir: path.join(gateRoot, 'studio'), // isolated: cast recovery writes at boot
     runsDir: path.join(gateRoot, 'runs'),
     outDir: path.join(gateRoot, 'out'),
     childEnv: { PATH: process.env.PATH, HOME: process.env.HOME, KLING_ASPECT: '16:9' },

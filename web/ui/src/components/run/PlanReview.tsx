@@ -17,6 +17,7 @@ import { useToast } from '../ui/Toast';
 import { requestNotifyPermission } from '../../hooks/useNotifications';
 import { usd } from '../../lib/format';
 import { jobSeconds } from './SpecInspector';
+import { CONFIRM_TEXT } from './review/PaidButton';
 import { PromptButton } from './review/PromptSheet';
 
 type Mode = 'probe' | 'full';
@@ -183,9 +184,12 @@ export function PlanReview({ run }: { run: RunDetail }) {
           </>
         }
       >
-        {pendingUnknown
-          ? 'This spends real money with your render provider. It publishes no per-second rate, so there is no estimate to show — the bill lands on your provider account.'
-          : <>This calls {provider} · ≈ {usd(pendingUsd)} · estimates only — {provider} bills per rendered second.</>}
+        <p>{CONFIRM_TEXT}</p>
+        <p className="mt-2">
+          {pendingUnknown
+            ? 'This spends real money with your render provider. It publishes no per-second rate, so there is no estimate to show — the bill lands on your provider account.'
+            : <>This calls {provider} · ≈ {usd(pendingUsd)} · estimates only — {provider} bills per rendered second.</>}
+        </p>
       </Dialog>
 
       <Dialog

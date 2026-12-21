@@ -29,7 +29,7 @@ Object.assign(process.env, {
   SEGMIND_RETRY_BACKOFF_MS: '1', // the module's own backoff — kept ~instant so this file stays fast
   LOG_LEVEL: 'error',
 });
-const { runSegmind, submitSegmind } = await import('../../src/lib/segmind.js');
+const { awaitSegmind, runSegmind, submitSegmind } = await import('../../src/lib/segmind.js');
 
 const posts = (from) => sg.requests.slice(from).filter((q) => q.method === 'POST');
 const ARGS = { prompt: 'a harbour at dawn', duration: 5 };
@@ -188,6 +188,21 @@ test('a FAILED status carrying content_policy_violation KEEPS the token (the web
     return true;
   });
   assert.equal(posts(before).length, 1, 'a moderation flag is NEVER re-rolled automatically — that is a fresh charge');
+});
+
+test('a moderation flag, on a submit or a job, keeps Segmind\'s whole answer as its cause — its message only the start', async () => {
+  const said = 'This was withheld by our safety system, because it may show a real person or a protected character.';
+  const flag = { detail: [{ loc: ['body', 'prompt'], msg: said, type: 'content_policy_violation' }] };
+  const job = { slug: 'seedance-2.5', requestId: '764cabcf-b745-4b3e-ae38-1200304cf45b', statusUrl: 'http://x/s', responseUrl: 'http://x/r' };
+  await withFetch(() => new Response(JSON.stringify(flag), { status: 422 }), async () => {
+    for (const ask of [() => submitSegmind(job.slug, ARGS), () => awaitSegmind(job)]) {
+      await assert.rejects(ask, (e) => {
+        assert.match(e.message, /generated video was flagged/);
+        assert.ok(!e.message.includes(said) && e.cause.message.includes(said), e.cause?.message);
+        return true;
+      });
+    }
+  });
 });
 
 test('a terminal FAILED (HTTP 422 on the poll) reports the provider detail and does not resubmit', async () => {

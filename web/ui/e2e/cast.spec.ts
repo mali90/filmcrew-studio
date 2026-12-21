@@ -16,10 +16,10 @@ test('create a character → link a reference → star them in an idea → the p
   const name = `Keeper ${Date.now().toString(36)}`;
   const slug = name.toLowerCase().replace(/[^a-z0-9]+/g, '-');
 
-  // create the profile through the editor route
-  await page.goto('/cast');
-  await page.getByRole('link', { name: /new character/i }).first().click();
-  await expect(page).toHaveURL(/\/cast\/new/);
+  // create the profile through the bare create form (A3: /cast/new is the AI creator now; the form
+  // that writes a profile by hand lives at /cast/new/blank)
+  await page.goto('/cast/new/blank');
+  await expect(page).toHaveURL(/\/cast\/new\/blank$/);
   await page.getByLabel(/name/i).fill(name);
   await page.getByRole('button', { name: /insert template/i }).click();
   await page.getByRole('button', { name: /create character/i }).click();

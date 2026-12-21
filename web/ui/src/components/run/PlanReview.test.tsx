@@ -4,6 +4,7 @@ import userEvent from '@testing-library/user-event';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { http, HttpResponse, server } from '../../test/msw';
 import { makeRun } from '../../test/fixtures';
+import { CONFIRM_TEXT } from './review/PaidButton';
 import { clearPaidState, markPaidConfirmed, renderRunPage } from './test-harness';
 
 beforeEach(() => clearPaidState());
@@ -44,6 +45,9 @@ describe('PlanReview', () => {
     const dialog = await screen.findByRole('dialog', { name: 'Before your first paid action' });
     // U3: the dialog names the RUN's provider (registry label), never a hardcoded "fal.ai"
     expect(dialog).toHaveTextContent('This calls fal · ≈ $4.16 · estimates only — fal bills per rendered second.');
+    // answering here answers for images too (one key), so it says the sentence every other paid button asks with
+    expect(dialog).toHaveTextContent(CONFIRM_TEXT);
+    expect(CONFIRM_TEXT).toMatch(/generating images and rendering video/i);
     expect(body).toBeUndefined(); // nothing charged before the confirm
     await userEvent.click(within(dialog).getByRole('button', { name: /^Start probe/ }));
     await vi.waitFor(() => expect(body).toEqual({ mode: 'probe' }));

@@ -50,7 +50,7 @@ const childEnv = {
   SEGMIND_API_KEY: '', SEGMIND_BASE_URL: 'http://127.0.0.1:1',
 };
 
-const app = await buildApp({ root: HOST_ROOT, runsDir, outDir, childEnv, envRoot });
+const app = await buildApp({ root: HOST_ROOT, castStudioDir: path.join(tmpRoot, 'studio'), runsDir, outDir, childEnv, envRoot });
 await app.listen({ port: 0, host: '127.0.0.1' }); // the SSE assertion needs a real socket
 const base = `http://127.0.0.1:${app.server.address().port}`;
 test.after(async () => { await app.close(); await fal.close(); fs.rmSync(tmpRoot, { recursive: true, force: true }); });

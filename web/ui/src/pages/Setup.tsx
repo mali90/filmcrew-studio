@@ -2,7 +2,7 @@
 // reducer so Back is lossless within the session; the .env written at the end is the only
 // persistence. Finishing invalidates the setup gate and lands on the studio.
 import { useReducer } from 'react';
-import { useNavigate } from 'react-router-dom';
+import { Link, useNavigate } from 'react-router-dom';
 import { useQueryClient } from '@tanstack/react-query';
 import { WizardShell } from '../components/setup/WizardShell';
 import { StepWelcome } from '../components/setup/StepWelcome';
@@ -28,7 +28,7 @@ export default function SetupPage({ initial }: { initial?: Partial<WizardState> 
   const next = () => dispatch({ type: 'next' });
 
   const finish = async () => {
-    // The gate redirects everything to /setup until setup-status reports complete — refetch must
+    // The gate redirects Home to /setup until setup-status reports complete — refetch must
     // land BEFORE navigating or the router bounces us straight back here.
     await queryClient.refetchQueries({ queryKey: ['setup-status'] });
     navigate('/');
@@ -42,6 +42,12 @@ export default function SetupPage({ initial }: { initial?: Partial<WizardState> 
       backLabel={state.returnTo === 'doctor' ? 'Back to health check' : undefined}
     >
       {step === 'welcome' && <StepWelcome onNext={next} />}
+      {step === 'welcome' && status?.complete === false && (
+        <p className="mt-6 border-t border-line pt-4 text-dense text-ink-secondary">
+          Have your own pictures? Create characters without provider keys.{' '}
+          <Link to="/cast" className="font-medium text-ink underline underline-offset-2 hover:text-accent-hover">Open Cast</Link>
+        </p>
+      )}
       {step === 'llm' && <StepLlm state={state} dispatch={dispatch} />}
       {step === 'fal' && <StepFal state={state} dispatch={dispatch} falKeyStored={status?.fal.hasKey ?? false} />}
       {step === 'backend' && <StepBackend state={state} dispatch={dispatch} />}

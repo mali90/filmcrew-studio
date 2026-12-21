@@ -21,7 +21,10 @@
     "environments/neon-city.md",
     "voices/wren.mp3",
     "voices/README.md",
-    "elements/references/wren-*.png"
+    "elements/references/wren-01.png",
+    "elements/references/wren-02.png",
+    "elements/references/wren-03.png",
+    "elements/references/wren-04.png"
   ],
   "engines": {
     "node": ">=20.0.0"
@@ -46,6 +49,10 @@
     "assemble": "node src/cli/assemble.js",
     "upscale": "node src/cli/upscale.js",
     "mint-voice": "node src/cli/mint-voice.js",
+    "cast-images": "node src/cli/cast-images.js",
+    "cast-profile": "node src/cli/cast-profile.js",
+    "cast-draft": "node src/cli/cast-draft.js",
+    "cast-smoke": "node src/cli/cast-smoke.js",
     "doctor": "node src/cli/doctor.js",
     "web:install": "npm --prefix web/server install && npm --prefix web/ui install",
     "web": "node web/server/server.js",

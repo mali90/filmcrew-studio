@@ -37,7 +37,7 @@ fs.writeFileSync(path.join(envRoot, '.env'), '');
 // "keeper" costs an @Audio reference here without a minted voices.json.
 fs.writeFileSync(path.join(voicesDir, 'keeper.mp3'), 'ID3');
 
-const app = await buildApp({ root: HOST_ROOT, runsDir, outDir, envRoot, voicesFile });
+const app = await buildApp({ root: HOST_ROOT, castStudioDir: path.join(tmpRoot, 'studio'), runsDir, outDir, envRoot, voicesFile });
 test.after(async () => { await app.close(); fs.rmSync(tmpRoot, { recursive: true, force: true }); });
 const post = (url, payload) => app.inject({ method: 'POST', url, payload });
 

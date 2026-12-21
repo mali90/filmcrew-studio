@@ -1,24 +1,27 @@
-// Character create/edit — /cast/new (create) and /cast/:slug (edit). One page owns a character:
-// the profile markdown (whose first heading is the display name), the reference images linked to
-// it by filename prefix, and the voice bound to its name. The Cast index only lists cards.
-import { useEffect, useMemo, useRef, useState } from 'react';
-import { useNavigate, useParams } from 'react-router-dom';
+// Character create/edit — /cast/new/blank (a character written by hand; /cast/new is the AI creator,
+// pages/CastCreator.tsx) and /cast/:slug (edit). One page owns a character: the profile markdown (whose
+// first heading is the display name), the reference images linked to it by filename prefix, and the
+// voice bound to its name. The Cast index only lists cards.
+import { useEffect, useMemo, useRef, useState, type MouseEventHandler } from 'react';
+import { Link, useNavigate, useParams, useSearchParams } from 'react-router-dom';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import clsx from 'clsx';
-import { ArrowLeft, ImagePlus, Mic, UserX, X, XCircle } from 'lucide-react';
+import { ArrowLeft, ImagePlus, Images, Mic, UserX, X, XCircle } from 'lucide-react';
 import type { CharacterView, ReferenceRow, VoiceRow } from '../../../shared/api-types';
+import { profileTemplate } from '../../../shared/cast-styles';
 import { api, ApiClientError } from '../api/client';
+import { CastImageViewer } from '../components/cast/CastImageViewer';
+import { StudioHistory } from '../components/cast/StudioHistory';
+import { refreshReferences, useStudioHistory } from '../components/cast/studio-history';
 import { Button } from '../components/ui/Button';
+import { Dialog } from '../components/ui/Dialog';
 import { EmptyState } from '../components/ui/EmptyState';
 import { Spinner } from '../components/ui/Spinner';
 import { useToast } from '../components/ui/Toast';
+import { DUPLICATE_HINT, isTaken, nameProblem } from '../lib/character-name';
+import { usdFine } from '../lib/format';
+import { MAX_REFS } from '../lib/cast-limits';
 
-const NAME_RE = /^[A-Za-z0-9][A-Za-z0-9 ._-]{0,63}$/;
-const MAX_REFS = 7; // Kling's per-job model cap — a character can never use more in one render
-const NAME_HINT = 'Start with a letter or number; then letters, numbers, spaces, dots, underscores or dashes (max 64).';
-const DUPLICATE_HINT = 'A character with this name already exists.';
-const TEMPLATE = '# Appearance\n\n\n# Wardrobe\n\n\n# Mannerisms & voice\n';
-const PLACEHOLDER = '# Appearance\n…\n# Wardrobe\n…\n# Mannerisms & voice\n…';
 const NAME_INPUT =
   'h-8 w-full rounded-r2 border border-line-strong bg-surface-2 px-2.5 text-dense text-ink outline-none placeholder:text-ink-faint focus:border-accent';
 
@@ -36,7 +39,10 @@ function stripHeading(md: string) {
   return lines.join('\n');
 }
 
-const slugOf = (name: string) => name.trim().toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-+|-+$/g, '');
+/** The blank profile to write into, without its name heading — and the same sections as the hint of an
+ *  empty box. One source with what a creator save writes (web/shared/cast-styles.ts). */
+const templateFor = (name: string) => stripHeading(profileTemplate(name));
+const PLACEHOLDER = templateFor('').split('\n').filter((l) => l.startsWith('## ')).map((h) => `${h}\n…`).join('\n');
 
 export default function CharacterPage() {
   const { slug } = useParams();
@@ -49,15 +55,27 @@ export default function CharacterPage() {
   const characters = charsQuery.data?.characters ?? [];
   const char = isEdit ? characters.find((c) => c.slug === slug) : undefined;
 
+  const history = useStudioHistory(char?.slug);
+  // A regular append, unlike a one-image promotion, resumes in the creator.
+  // Its seventh file may already exist on disk. Never ask for an unlink first.
+  const pendingViews = !history.data?.resume && !!history.data?.drafts.some((draft) =>
+    draft.kind === 'extend' && draft.target?.slug === slug && draft.status === 'committing');
+  const interrupted = !!history.data?.resume || pendingViews;
+
   const [name, setName] = useState('');
   const [description, setDescription] = useState('');
+  const [original, setOriginal] = useState('');
+  const [leaving, setLeaving] = useState(false);
 
   // Seed the textarea once per slug — refetches after ref/voice mutations must not clobber edits.
   const seededFor = useRef<string | null>(null);
   useEffect(() => {
     if (char && seededFor.current !== char.slug) {
       seededFor.current = char.slug;
-      setDescription(stripHeading(char.description));
+      const body = stripHeading(char.description);
+      setDescription(body);
+      setOriginal(body);
+      setLeaving(false);
     }
   }, [char]);
 
@@ -77,24 +95,40 @@ export default function CharacterPage() {
   const trimmed = name.trim();
   const nameError = useMemo(() => {
     if (isEdit || trimmed === '') return null;
-    if (!NAME_RE.test(trimmed)) return NAME_HINT;
-    const lower = trimmed.toLowerCase();
-    const asSlug = slugOf(trimmed);
-    if (characters.some((c) => c.name.toLowerCase() === lower || c.slug === asSlug)) return DUPLICATE_HINT;
-    return null;
+    const problem = nameProblem(trimmed);
+    if (problem) return problem;
+    return isTaken(trimmed, characters) ? DUPLICATE_HINT : null;
   }, [isEdit, trimmed, characters]);
 
   const save = useMutation({
-    mutationFn: () =>
+    mutationFn: (body: string) =>
       char
-        ? api.updateProfile(char.slug, { description }) // the server prepends the # Name heading
-        : api.createProfile(description ? { name: trimmed, description } : { name: trimmed }),
-    onSuccess: ({ slug: savedSlug }) => {
-      qc.invalidateQueries({ queryKey: ['cast-characters'] });
+        ? api.updateProfile(char.slug, { description: body }) // the server prepends the # Name heading
+        : api.createProfile(body ? { name: trimmed, description: body } : { name: trimmed }),
+    onSuccess: async ({ slug: savedSlug }, submitted) => {
+      // A second edit can arrive while Save is waiting for the server.
+      if (slug === savedSlug) setOriginal(submitted);
+      await Promise.all([
+        qc.invalidateQueries({ queryKey: ['cast-characters'] }),
+        qc.invalidateQueries({ queryKey: ['cast-history', savedSlug] }),
+      ]);
       toast({ kind: 'success', text: `Profile saved to profiles/${savedSlug}.md` });
       if (!isEdit) navigate(`/cast/${savedSlug}`);
     },
   });
+
+  // A bound generator starts with the saved profile. Before leaving the editor,
+  // keep unsaved words here unless the user saves them or explicitly discards them.
+  const beforeGenerate: MouseEventHandler<HTMLAnchorElement> = (event) => {
+    if (event.button !== 0 || event.metaKey || event.ctrlKey || event.shiftKey || event.altKey) return;
+    if (save.isPending) { event.preventDefault(); return; }
+    if (description === original) return;
+    event.preventDefault();
+    save.reset();
+    setLeaving(true);
+  };
+  const keepEditing = () => { if (!save.isPending) setLeaving(false); };
+  const openGenerator = () => navigate('/cast/' + slug + '/generate');
 
   if (isEdit && charsQuery.isSuccess && !char) {
     return (
@@ -168,18 +202,19 @@ export default function CharacterPage() {
           <div className="mt-6">
             <div className="mb-1 flex items-end justify-between">
               <label htmlFor="char-description" className="block text-label text-ink-secondary">Description</label>
-              {description === '' && (
-                <Button variant="quiet" size="sm" onClick={() => setDescription(TEMPLATE)}>Insert template</Button>
+              {!interrupted && description === '' && (
+                <Button variant="quiet" size="sm" onClick={() => setDescription(templateFor(char?.name ?? trimmed))}>Insert template</Button>
               )}
             </div>
             <textarea
               id="char-description"
               value={description}
+              readOnly={interrupted}
               onChange={(e) => setDescription(e.target.value)}
               placeholder={PLACEHOLDER}
               className="min-h-[200px] w-full resize-y rounded-r2 border border-line-strong bg-surface-2 p-3 font-mono text-dense text-ink outline-none placeholder:text-ink-faint focus:border-accent"
             />
-            <p className="mt-1 text-caption text-ink-muted">
+            <p className="mt-1 text-caption text-ink-secondary">
               Describe behaviour, tone and world. The look comes from reference images — don't write hair, face or
               outfit here.
             </p>
@@ -187,7 +222,36 @@ export default function CharacterPage() {
 
           {isEdit && char && (
             <>
-              <ReferencesEditor char={char} unassigned={charsQuery.data?.unassigned.references ?? []} />
+              <ReferencesEditor
+                key={char.slug}
+                char={char}
+                unassigned={charsQuery.data?.unassigned.references ?? []}
+                history={history}
+                pendingViews={pendingViews}
+                beforeGenerate={beforeGenerate}
+              />
+              <Dialog
+                open={leaving}
+                title="Save your profile edits?"
+                onClose={keepEditing}
+                actions={
+                  <div className="flex flex-wrap justify-end gap-2">
+                    <Button variant="ghost" disabled={save.isPending} onClick={keepEditing}>Keep editing</Button>
+                    <Button variant="destructive" disabled={save.isPending} onClick={openGenerator}>Discard edits</Button>
+                    {!interrupted && (
+                      <Button variant="primary" loading={save.isPending} onClick={() => save.mutate(description, { onSuccess: openGenerator })}>
+                        Save and continue
+                      </Button>
+                    )}
+                  </div>
+                }
+              >
+                <p>{interrupted
+                  ? 'You can save the description when the references are finished. Discard your edits to open the creator now.'
+                  : 'Save the description before opening the creator, or discard your changes and use the saved profile.'}</p>
+                {save.isError && <p role="alert" className="mt-2 text-caption text-status-failed">{errText(save.error)}</p>}
+              </Dialog>
+              <WelcomeNote name={char.name} />
               <VoiceEditor char={char} unassignedVoices={charsQuery.data?.unassigned.voices ?? []} />
             </>
           )}
@@ -196,13 +260,13 @@ export default function CharacterPage() {
             <Button
               variant="primary"
               loading={save.isPending}
-              disabled={!isEdit && (trimmed === '' || nameError != null)}
-              onClick={() => save.mutate()}
+              disabled={interrupted || (!isEdit && (trimmed === '' || nameError != null))}
+              onClick={() => save.mutate(description)}
             >
               {isEdit ? 'Save' : 'Create character'}
             </Button>
             <Button variant="ghost" onClick={() => navigate('/cast')}>Cancel</Button>
-            {save.isError && (
+            {!leaving && save.isError && (
               <p role="alert" className="text-caption text-status-failed">{errText(save.error)}</p>
             )}
           </div>
@@ -228,12 +292,27 @@ function RefThumb({ r }: { r: ReferenceRow }) {
   );
 }
 
-function ReferencesEditor({ char, unassigned }: { char: CharacterView; unassigned: ReferenceRow[] }) {
+function ReferencesEditor({ char, unassigned, history, pendingViews, beforeGenerate }: {
+  char: CharacterView;
+  unassigned: ReferenceRow[];
+  history: ReturnType<typeof useStudioHistory>;
+  pendingViews: boolean;
+  beforeGenerate: MouseEventHandler<HTMLAnchorElement>;
+}) {
   const qc = useQueryClient();
   const { toast } = useToast();
   const fileInput = useRef<HTMLInputElement>(null);
   const [trayOpen, setTrayOpen] = useState(false);
-  const refresh = () => qc.invalidateQueries({ queryKey: ['cast-characters'] });
+  const interrupted = !!history.data?.resume || pendingViews;
+  const refresh = () => refreshReferences(qc, char.slug);
+  const [preview, setPreview] = useState<{ images: { url: string; label: string }[]; index: number }>();
+  const openImage = (ref: ReferenceRow) => {
+    const available = char.refs.filter((r) => r.url);
+    setPreview({
+      images: available.map((r) => ({ url: r.url!, label: r.description || r.file })),
+      index: available.indexOf(ref),
+    });
+  };
 
   const unlink = useMutation({
     mutationFn: (id: string) => api.assignReference(id, null),
@@ -246,6 +325,12 @@ function ReferencesEditor({ char, unassigned }: { char: CharacterView; unassigne
     onError: (e) => toast({ kind: 'error', text: errText(e) }),
   });
   const remaining = Math.max(0, MAX_REFS - char.refs.length);
+  const blockedReason = interrupted ? 'Finish adding the interrupted references first.'
+    : remaining === 0 ? 'At the ' + MAX_REFS + '-image limit — unlink one first' : undefined;
+  const generate = '/cast/' + char.slug + '/generate';
+  const generateLabel = char.refs.length ? 'Generate' : 'Generate a look';
+  const generateTile = <><Images size={16} aria-hidden /><span className="text-caption">{generateLabel}</span></>;
+  const tile = 'flex aspect-square flex-col items-center justify-center gap-1 rounded-r2 border border-dashed border-line-strong text-ink-secondary transition-colors duration-[120ms] hover:border-accent hover:text-ink disabled:opacity-60';
   const upload = useMutation({
     // sequential on purpose: the server assigns <slug>-NN names as each file lands
     mutationFn: async (files: File[]) => {
@@ -262,7 +347,7 @@ function ReferencesEditor({ char, unassigned }: { char: CharacterView; unassigne
     },
   });
   const onPick = (files: File[]) => {
-    if (!files.length) return;
+    if (!files.length || interrupted) return;
     if (files.length > remaining) {
       toast({ kind: 'error', text: `Only ${remaining} of ${files.length} added — a character holds at most ${MAX_REFS} reference images (a render can't use more).` });
     }
@@ -272,17 +357,22 @@ function ReferencesEditor({ char, unassigned }: { char: CharacterView; unassigne
   return (
     <section className="mt-8" aria-labelledby="char-refs-label">
       <p id="char-refs-label" className="mb-1 text-label text-ink-secondary">
-        Reference images <span className="tnum text-caption text-ink-muted">{char.refs.length} of {MAX_REFS}</span>
+        Reference images <span className="tnum text-caption text-ink-secondary">{char.refs.length} of {MAX_REFS}</span>
       </p>
 
       <div className="grid grid-cols-[repeat(auto-fill,minmax(96px,1fr))] gap-2">
         {char.refs.map((r) => (
           <figure key={r.id} className="group relative">
-            <RefThumb r={r} />
+            {r.url ? (
+              <button type="button" className="block w-full rounded-r2" aria-label={'View ' + r.file} onClick={() => openImage(r)}>
+                <RefThumb r={r} />
+              </button>
+            ) : <RefThumb r={r} />}
             <button
               type="button"
               aria-label={`Unlink ${r.file}`}
-              title="Unlink"
+              title={interrupted ? blockedReason : 'Unlink'}
+              disabled={interrupted}
               onClick={() => unlink.mutate(r.id)}
               className="absolute right-1 top-1 flex h-6 w-6 items-center justify-center rounded-r2 bg-surface-0/80 text-ink-muted opacity-0 transition-opacity duration-[120ms] hover:text-status-failed focus-visible:opacity-100 group-hover:opacity-100"
             >
@@ -294,14 +384,18 @@ function ReferencesEditor({ char, unassigned }: { char: CharacterView; unassigne
         <button
           type="button"
           onClick={() => fileInput.current?.click()}
-          disabled={upload.isPending || remaining === 0}
-          title={remaining === 0 ? `At the ${MAX_REFS}-image limit — unlink one first` : undefined}
-          className="flex aspect-square flex-col items-center justify-center gap-1 rounded-r2 border border-dashed border-line-strong text-ink-muted transition-colors duration-[120ms] hover:border-accent hover:text-ink-secondary disabled:opacity-60"
+          disabled={upload.isPending || !!blockedReason}
+          title={blockedReason}
+          className={tile}
         >
           {upload.isPending ? <Spinner size={16} /> : <ImagePlus size={16} aria-hidden />}
           <span className="text-caption">{upload.isPending ? 'Uploading…' : remaining === 0 ? 'Full' : 'Add'}</span>
         </button>
+        {!blockedReason
+          ? <Link to={generate} onClick={beforeGenerate} className={tile}>{generateTile}</Link>
+          : <button type="button" disabled title={blockedReason} className={tile}>{generateTile}</button>}
       </div>
+      {preview && <CastImageViewer {...preview} onClose={() => setPreview(undefined)} />}
       <input
         ref={fileInput}
         type="file"
@@ -309,6 +403,7 @@ function ReferencesEditor({ char, unassigned }: { char: CharacterView; unassigne
         multiple
         hidden
         aria-label="Upload reference images"
+        disabled={interrupted}
         onChange={(e) => {
           onPick(Array.from(e.target.files ?? []));
           e.target.value = '';
@@ -328,7 +423,8 @@ function ReferencesEditor({ char, unassigned }: { char: CharacterView; unassigne
                     key={r.id}
                     type="button"
                     aria-label={`Link ${r.file}`}
-                    disabled={link.isPending || remaining === 0}
+                    disabled={link.isPending || !!blockedReason}
+                    title={blockedReason}
                     onClick={() => link.mutate(r.id)}
                     className="rounded-r2 outline-none transition-colors duration-[120ms] focus-visible:ring-1 focus-visible:ring-accent disabled:opacity-60"
                   >
@@ -344,8 +440,44 @@ function ReferencesEditor({ char, unassigned }: { char: CharacterView; unassigne
       <p className="mt-3 rounded-r2 bg-surface-2 px-3 py-2.5 text-caption text-ink-secondary">
         1–4 clean, frontal, well-lit images keep a character on-model — more can confuse the pick; {MAX_REFS} is the hard limit (a render can't use more per job).
         Only add photos and voices of people who&rsquo;ve said yes.
+        {!blockedReason && (
+          <span className="mt-1 block">Have one good image?{' '}
+            <Link to={generate} onClick={beforeGenerate} className="font-medium text-ink underline underline-offset-2 hover:text-accent-hover">Generate matching views from it.</Link>
+          </span>
+        )}
       </p>
+      {pendingViews && (
+        <p className="mt-3 rounded-r2 bg-surface-2 px-3 py-2.5 text-caption text-ink-secondary">
+          Saving views was interrupted. Resume for free.{' '}
+          <Link to={generate} onClick={beforeGenerate} className="font-medium text-ink underline underline-offset-2 hover:text-accent-hover">
+            Finish adding views
+          </Link>
+        </p>
+      )}
+      <StudioHistory character={char} history={history} pendingViews={pendingViews} />
     </section>
+  );
+}
+
+/** Where the creator's save lands (?welcome=1): the one thing the new character still lacks. It waits for
+ *  the mint's price, so it never mentions a paid step without saying what it costs — or that the cost is
+ *  not known. The address holds whether it shows, so a reload after putting it away does not bring it back. */
+function WelcomeNote({ name }: { name: string }) {
+  const [params, setParams] = useSearchParams();
+  const welcome = params.get('welcome') === '1';
+  const voices = useQuery({ queryKey: ['cast-voices'], queryFn: api.voices, enabled: welcome });
+  if (!welcome || voices.isPending) return null;
+  const mintUsd = voices.data?.mintUsd;
+  const dismiss = () => setParams((p) => { p.delete('welcome'); return p; }, { replace: true });
+  return (
+    <div className="mt-6 flex items-start gap-3 rounded-r2 bg-[var(--accent-soft)] px-3 py-2.5">
+      <p className="flex-1 text-dense text-ink">
+        {name} is in your cast. Give them a voice below — choosing a clip is free; {mintUsd == null ? 'minting one costs money' : `minting one is ≈ ${usdFine(mintUsd)}`}.
+      </p>
+      <button type="button" aria-label="Dismiss" onClick={dismiss} className="rounded-r1 text-ink-muted transition-colors duration-[120ms] hover:text-ink">
+        <X size={14} aria-hidden />
+      </button>
+    </div>
   );
 }
 

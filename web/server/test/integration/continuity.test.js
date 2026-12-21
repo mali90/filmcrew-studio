@@ -23,7 +23,7 @@ const outDir = path.join(tmpRoot, 'out');
 fs.mkdirSync(runsDir, { recursive: true });
 fs.mkdirSync(outDir, { recursive: true });
 
-const app = await buildApp({ root: HOST_ROOT, runsDir, outDir });
+const app = await buildApp({ root: HOST_ROOT, castStudioDir: path.join(tmpRoot, 'studio'), runsDir, outDir });
 test.after(async () => { await app.close(); fs.rmSync(tmpRoot, { recursive: true, force: true }); });
 
 const get = (url) => app.inject({ method: 'GET', url });

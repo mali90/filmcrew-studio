@@ -36,6 +36,10 @@ describe('Button', () => {
     expect(tag.textContent ?? '').not.toMatch(/\$/);   // no invented figure, not even "$0.00"
     expect(tag.textContent ?? '').not.toMatch(/…/);     // and it is not pretending to still be loading
     expect(btn.title).toMatch(/spends real money/i);    // unknown is not free
+    // Not every priced button is a render any more (the cast creator prices per image), so the
+    // tooltip says what is missing without naming a unit (A3-2, ux-spec §5.5).
+    expect(btn.title).toMatch(/there is no rate on file, so there is no estimate to show/i);
+    expect(btn.title).not.toMatch(/per-second|render/i);
 
     await userEvent.click(btn);
     expect(onClick).toHaveBeenCalledTimes(1);

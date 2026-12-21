@@ -1,23 +1,30 @@
-import { Routes, Route, Navigate, useSearchParams } from 'react-router-dom';
+import { Routes, Route, Navigate, useMatch, useSearchParams } from 'react-router-dom';
 import { Shell } from './components/shell/Shell';
 import { useSetupGate } from './hooks/useSetupGate';
 import HomePage from './pages/Home';
 import RunPage from './pages/Run';
 import LibraryPage from './pages/Library';
 import CastPage from './pages/Cast';
+import CastCreatorPage from './pages/CastCreator';
 import CharacterPage from './pages/Character';
 import EnvironmentPage from './pages/Environment';
 import SettingsPage from './pages/Settings';
 import SetupPage from './pages/Setup';
 import { ToastProvider } from './components/ui/Toast';
+import { useCastToasts } from './hooks/useCastToasts';
 import { useNotifications } from './hooks/useNotifications';
 
 export default function App() {
   const gate = useSetupGate();
+  const cast = useMatch('/cast/*');
+  const settings = useMatch('/settings');
   useNotifications();
 
   if (gate.loading) return null; // sub-400ms: no loading state, no flash
-  if (!gate.complete) {
+  // Uploading pictures, editing a character and adding keys do not require
+  // video setup. Keep the first-run gate on all other pages and failed reads.
+  const local = gate.status?.complete === false && (cast || settings);
+  if (!gate.complete && !local) {
     return (
       <ToastProvider>
         <Routes>
@@ -30,13 +37,21 @@ export default function App() {
 
   return (
     <ToastProvider>
+      <CastToasts />
       <Routes>
         <Route element={<Shell />}>
           <Route path="/" element={<HomePage />} />
           <Route path="/library" element={<LibraryPage />} />
           <Route path="/runs/:id" element={<RunPage />} />
           <Route path="/cast" element={<CastPage />} />
-          <Route path="/cast/new" element={<CharacterPage />} />
+          {/* Two segments keep a draft and the bare form clear of /cast/:slug; /cast/new itself is why
+              no character may be called "new". */}
+          <Route path="/cast/new" element={<CastCreatorPage />} />
+          <Route path="/cast/new/blank" element={<CharacterPage />} />
+          {/* These routes tie on specificity. Drafts is a valid character name,
+              and "generate" cannot be a draft id. */}
+          <Route path="/cast/:slug/generate" element={<CastCreatorPage />} />
+          <Route path="/cast/drafts/:id" element={<CastCreatorPage />} />
           <Route path="/cast/:slug" element={<CharacterPage />} />
           {/* Environment editor lives outside the /cast/* routes so it never shadows /cast/:slug. */}
           <Route path="/environments/new" element={<EnvironmentPage />} />
@@ -48,6 +63,12 @@ export default function App() {
       </Routes>
     </ToastProvider>
   );
+}
+
+/** Inside the provider it speaks through, outside the routes: it has to outlive whichever page is open. */
+function CastToasts() {
+  useCastToasts();
+  return null;
 }
 
 // Once setup is complete, finishing the wizard flips the gate and this route swaps in — landing

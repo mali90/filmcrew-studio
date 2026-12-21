@@ -5,6 +5,8 @@ import userEvent from '@testing-library/user-event';
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
 import { beforeEach, describe, expect, it } from 'vitest';
 import { MemoryRouter, Route, Routes } from 'react-router-dom';
+import { gate } from '../test/cast';
+import { makeCastDraftRow } from '../test/fixtures';
 import { HttpResponse, http, server } from '../test/msw';
 import type { CharactersResponse, CharacterView } from '../../../shared/api-types';
 import { ToastProvider } from '../components/ui/Toast';
@@ -54,6 +56,7 @@ describe('Cast — character grid', () => {
     renderCast();
 
     expect(await screen.findByRole('heading', { name: 'No characters yet' })).toBeInTheDocument();
+    expect(screen.queryByText('In progress'), 'no draft, no section').toBeNull();
     expect(screen.getByText('Create a character once — name, look, voice — and star them in any video.')).toBeInTheDocument();
     expect(screen.getByRole('link', { name: 'New character' })).toHaveAttribute('href', '/cast/new');
     // the subtitle sells that a cast is optional
@@ -89,6 +92,35 @@ describe('Cast — character grid', () => {
     expect(screen.getByRole('link', { name: 'New character' })).toHaveAttribute('href', '/cast/new');
     // no unassigned assets → the parking lot is absent entirely
     expect(screen.queryByText('Unassigned assets')).toBeNull();
+  });
+});
+
+// The cards themselves are in Cast.drafts.test.tsx: this is what the page does while the list of drafts is
+// on its way, or does not come.
+describe('Cast — the list of drafts', () => {
+  it('does not say "No characters yet" before the drafts are known', async () => {
+    const drafts = gate();
+    server.use(
+      charactersAre({ characters: [], unassigned: NO_UNASSIGNED }),
+      http.get('/api/cast/drafts', async () => { await drafts.opened; return HttpResponse.json({ drafts: [makeCastDraftRow()] }); }),
+    );
+    renderCast();
+    await waitFor(() => expect(screen.queryByText('Loading cast…')).toBeNull());
+    expect(screen.queryByText('No characters yet')).toBeNull();
+    drafts.open();
+    expect(await screen.findByRole('link', { name: 'Continue Bea (draft)' })).toBeInTheDocument();
+    expect(screen.queryByText('No characters yet')).toBeNull();
+    expect(screen.getByRole('link', { name: 'New character' })).toHaveAttribute('href', '/cast/new');
+  });
+
+  it('says so when it cannot be read — those drafts hold paid images — and still shows the cast', async () => {
+    server.use(
+      charactersAre({ characters: [KEEPER], unassigned: NO_UNASSIGNED }),
+      http.get('/api/cast/drafts', () => HttpResponse.json({ error: 'the studio folder cannot be read', hint: 'check its permissions' }, { status: 500 })),
+    );
+    renderCast();
+    expect(await screen.findByRole('alert')).toHaveTextContent("Couldn't load the characters in progress — the studio folder cannot be read — check its permissions");
+    expect(await screen.findByRole('link', { name: 'Edit Keeper' })).toBeInTheDocument();
   });
 });
 

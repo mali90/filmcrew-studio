@@ -179,10 +179,14 @@ describe('Setup wizard — save step', () => {
         return HttpResponse.json({ written: [] });
       }),
     );
-    renderSetup(at('review', { provider: 'copilot', transport: 'cli', falKey: 'f', backend: 'seedance' }));
+    const { qc } = renderSetup(at('review', { provider: 'copilot', transport: 'cli', falKey: 'f', backend: 'seedance' }));
+    let reads = 0;
+    const models = { queryKey: ['cast-image-models'], queryFn: async () => ++reads, staleTime: Infinity };
+    await qc.fetchQuery(models);
 
     await userEvent.click(await screen.findByRole('button', { name: /write \.env/i }));
     await screen.findByRole('heading', { name: /one health check/i });
+    expect(await qc.fetchQuery(models)).toBe(2);
     const updates = (written as { updates: Record<string, string> }).updates;
     expect(updates.RENDER_BACKEND).toBe('seedance');
     expect(updates.LLM_TRANSPORT).toBe('cli');

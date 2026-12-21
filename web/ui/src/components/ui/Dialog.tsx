@@ -1,6 +1,7 @@
 // Modal dialog — reserved for destructive confirms and the one-time first-paid-action confirm.
 // Esc closes, focus is trapped, the scrim click cancels.
-import { useEffect, useRef, type ReactNode } from 'react';
+import { useRef, type ReactNode } from 'react';
+import { useDialogFocus } from './useDialogFocus';
 
 export function Dialog({ open, onClose, title, children, actions, size = 'default' }: {
   open: boolean;
@@ -14,17 +15,7 @@ export function Dialog({ open, onClose, title, children, actions, size = 'defaul
 }) {
   const ref = useRef<HTMLDivElement>(null);
 
-  useEffect(() => {
-    if (!open) return;
-    const onKey = (e: KeyboardEvent) => { if (e.key === 'Escape') onClose(); };
-    document.addEventListener('keydown', onKey);
-    // Skip roving-tabindex members (a SegmentedControl gives its unselected options tabindex="-1"):
-    // landing on an UNCHECKED radio would read as the dialog's opening statement and put a paid
-    // choice one reflex keypress from flipping. The first tabbable control is the checked one.
-    const first = ref.current?.querySelector<HTMLElement>('button:not([tabindex="-1"]), [href], input, textarea, select');
-    first?.focus();
-    return () => document.removeEventListener('keydown', onKey);
-  }, [open, onClose]);
+  useDialogFocus(ref, open, onClose);
 
   if (!open) return null;
   return (
@@ -33,6 +24,7 @@ export function Dialog({ open, onClose, title, children, actions, size = 'defaul
       <div
         ref={ref}
         role="dialog"
+        tabIndex={-1}
         aria-modal="true"
         aria-label={title}
         // The panel must never outgrow the viewport: a tall dialog (the re-render dialog with every

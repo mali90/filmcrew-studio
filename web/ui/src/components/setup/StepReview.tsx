@@ -1,12 +1,14 @@
 // Step 6 — save. Shows the exact masked .env diff the server will apply (key, from → to) before
 // anything is written; the preview and the write share one buildUpdates() so they cannot drift.
 import type { Dispatch } from 'react';
-import { useMutation, useQuery } from '@tanstack/react-query';
+import { useQueryClient, useMutation, useQuery } from '@tanstack/react-query';
+import { refreshImageModels } from '../../api/refreshImageModels';
 import { api, ApiClientError } from '../../api/client';
 import { Button } from '../ui/Button';
 import { buildUpdates, type WizardAction, type WizardState } from './wizard';
 
 export function StepReview({ state, dispatch }: { state: WizardState; dispatch: Dispatch<WizardAction> }) {
+  const qc = useQueryClient();
   const updates = buildUpdates(state);
 
   const preview = useQuery({
@@ -18,7 +20,10 @@ export function StepReview({ state, dispatch }: { state: WizardState; dispatch: 
 
   const write = useMutation({
     mutationFn: () => api.envWrite(updates),
-    onSuccess: () => dispatch({ type: 'next' }),
+    onSuccess: async () => {
+      if (updates.FAL_KEY || updates.SEGMIND_API_KEY) await refreshImageModels(qc);
+      dispatch({ type: 'next' });
+    },
   });
 
   return (

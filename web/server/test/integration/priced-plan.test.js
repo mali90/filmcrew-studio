@@ -51,6 +51,7 @@ fs.writeFileSync(path.join(envRoot, '.env'), '# isolated test env\n');
 let editInTheGap = null;
 const app = await buildApp({
   root: HOST_ROOT,
+  castStudioDir: path.join(tmpRoot, 'studio'), // isolated: cast recovery writes at boot
   runsDir,
   outDir: path.join(tmpRoot, 'out'),
   childEnv,

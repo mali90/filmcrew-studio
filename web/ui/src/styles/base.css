@@ -21,6 +21,14 @@
 }
 
 @layer utilities {
+  /* Small type on tinted panels still needs contrast in both themes. Keep the studio
+     palette and the distinction between captions and secondary body text. */
+  :where(.cast-creator) .text-ink-muted { color: color-mix(in srgb, var(--ink-muted) 55%, var(--ink-secondary)); }
+  :where(.cast-creator) .text-status-done { color: color-mix(in srgb, var(--status-done) 93%, var(--ink)); }
+  :where(.cast-creator) span.text-status-failed { color: color-mix(in srgb, var(--status-failed) 93%, var(--ink)); }
+  :where(.cast-creator) span.text-accent { color: color-mix(in srgb, var(--accent) 92%, var(--ink)); }
+  :where(.cast-creator) button > .tnum { opacity: 1; }
+
   /* the active agent's "what I'm deciding" shimmer — the entire animation budget for "AI working" */
   .shimmer {
     background: linear-gradient(90deg, var(--ink-secondary) 40%, var(--ink) 50%, var(--ink-secondary) 60%);

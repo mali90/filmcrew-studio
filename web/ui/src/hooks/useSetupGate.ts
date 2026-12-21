@@ -1,5 +1,5 @@
-// First-run gate: when setup is incomplete the whole app routes to /setup (route takeover, never
-// a modal). Re-checks after the wizard writes .env.
+// First-run gate for video setup. App also exposes Cast and Settings before
+// setup is complete. Re-check after the wizard writes .env.
 import { useQuery } from '@tanstack/react-query';
 import { api } from '../api/client';
 

@@ -1,6 +1,7 @@
 // Pure cost estimator behind GET /api/runs/:id/estimate and every CostTag in the UI. Rates live
 // in prices.json (editable ballparks — clearly labeled estimates, never billing). Job durations
-// are derived from the spec exactly like the validator derives them.
+// are derived from the spec exactly like the validator derives them. The cast creator's per-image
+// quotes (estimateImages, IMAGE_PRICES) come from the same file's perImageUsd rows.
 //
 // A provider may publish no rate at all. That is a KNOWN state, not an error: those runs
 // render and bill exactly like any other, so the estimator answers
@@ -23,6 +24,9 @@ import { upscalePlan } from '../../../src/lib/upscale-plan.js';
 // …and dotenv's OWN grammar for the .env, for exactly the same reason (see readEnvVar). It is a
 // re-implementation of dotenv's line parser, NOT dotenv — nothing here ever sources a file.
 import { dotenvValues } from '../../../src/lib/env-file.js';
+// …and the cast creator's OWN per-image rule (zero imports of its own): the request file a child
+// executes is priced by planBatch through this same function, so a web quote cannot drift from it.
+import { estimateImageItems } from '../../../src/lib/image-pricing.js';
 
 const PRICES = JSON.parse(fs.readFileSync(path.join(path.dirname(fileURLToPath(import.meta.url)), 'prices.json'), 'utf8'));
 const DEFAULT_SHOT_SECONDS = 5; // mirrors config.kling.defaultShotSeconds
@@ -51,7 +55,10 @@ export function jobSeconds(spec, jobId) {
  *  (kling's audio-off tier) survive the hop instead of silently overcharging. */
 function tableFor(key) {
   const row = PRICES[key];
-  return row?.$alias ? { key: row.$alias, rates: PRICES[row.$alias] } : { key, rates: row };
+  const hop = row?.$alias ? { key: row.$alias, rates: PRICES[row.$alias] } : { key, rates: row };
+  // Only a row that OWNS perSecondUsd is a rate table. An image row (perImageUsd) or a note asked
+  // for as a backend is then the loud "no price table" error, not a TypeError deep in rateFor.
+  return hop.rates && typeof hop.rates === 'object' && Object.hasOwn(hop.rates, 'perSecondUsd') ? hop : { key: hop.key, rates: undefined };
 }
 
 /** Per-second rate for a backend. Flat rates are numbers; resolution-scaled backends (Seedance —
@@ -415,4 +422,36 @@ export function takeUpscaleClips(takeDir, { spec = null } = {}) {
 
 export const VOICE_MINT_USD = PRICES.voiceMintUsd;
 
-export default { estimateRender, estimateUpscale, takeUpscaleClips, jobSeconds, readRenderResolution, readSeedanceResolution, readUpscaleProvider, readUpscaleModel, readUpscaleMaxFactor, readUpscaleKnobs, VOICE_MINT_USD };
+/** Freeze a JSON value all the way down: a quote table must not be mutable from a request handler. */
+const deepFreeze = (value) => {
+  if (value && typeof value === 'object') {
+    for (const v of Object.values(value)) deepFreeze(v);
+    Object.freeze(value);
+  }
+  return value;
+};
+
+/**
+ * The per-image price table for the cast creator: every prices.json row that OWNS a `perImageUsd`
+ * key (the six registry image models, plus the unpriced `image@examplevendor` fixture) and nothing
+ * else — no render rate, no `$alias` hop, no note. A frozen copy, so the cast service can hand it to
+ * planBatch (which prices the request file with it) and quote from it without either mutating it.
+ */
+export const IMAGE_PRICES = deepFreeze(structuredClone(Object.fromEntries(Object.entries(PRICES)
+  .filter(([, row]) => row && typeof row === 'object' && Object.hasOwn(row, 'perImageUsd')))));
+
+/**
+ * Estimate a batch of images, one figure per image, for the model a batch would be sent to.
+ * Delegates to the engine's estimateImageItems, so an unknown price (a custom@* model, an unpriced
+ * row, a missing shape, an id with no row of its own) is `null` + `unknownPrice`, never 0, and a
+ * total rounds UP at the 4th decimal. Where available, edits include the measured allowance
+ * in prices.json. Actual input tokens and reasoning vary.
+ * @param {string} modelId  a compound image model id, e.g. 'gpt-image-2.6-sunburst@fal'
+ * @param {{shape:string, inputs?:string[]}[]} items
+ * @returns {{perImage:(number|null)[], totalUsd:number|null, unknownPrice?:true, currency:'USD', label:'estimate'}}
+ */
+export function estimateImages(modelId, items) {
+  return { ...estimateImageItems(IMAGE_PRICES, modelId, items), currency: 'USD', label: 'estimate' };
+}
+
+export default { estimateRender, estimateUpscale, estimateImages, IMAGE_PRICES, takeUpscaleClips, jobSeconds, readRenderResolution, readSeedanceResolution, readUpscaleProvider, readUpscaleModel, readUpscaleMaxFactor, readUpscaleKnobs, VOICE_MINT_USD };

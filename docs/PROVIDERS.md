@@ -1,4 +1,4 @@
-# Providers reference — render backend, LLM planners, voices
+# Providers reference — rendering, cast images, planners, and voices
 
 `npm run init` walks you through all of this interactively and validates each key live. This file is
 the manual reference: the exact accounts, keys, and `.env` lines, for when you want to set them by
@@ -340,6 +340,43 @@ same model from fal to Segmind can widen them (Seedance 2.0 renders three aspect
 six on Segmind).
 
 ---
+
+## Cast image models
+
+Cast Creator has its own image model setting. Use **Settings → Defaults → Image model** for new drafts, or pick a model in the creator. **Automatic** chooses GPT Image 2.6 Sunburst on fal.ai by default and chooses its Segmind variant when Segmind is the only configured image-provider key. Once a model is chosen, the draft records the model and provider it will use. A failed or uncertain job keeps the original provider and request details for recovery.
+
+| Model ID prefix | fal.ai text-to-image | fal.ai edit | Segmind slug for both |
+|---|---|---|---|
+| `gpt-image-2.6-sunburst` | `openai/gpt-image-2.6/sunburst/text-to-image` | `openai/gpt-image-2.6/sunburst/edit` | `gpt-image-2.6-sunburst` |
+| `gpt-image-2.6-flare` | `openai/gpt-image-2.6/flare/text-to-image` | `openai/gpt-image-2.6/flare/edit` | `gpt-image-2.6-flare` |
+| `nano-banana-3` | `google/nano-banana-3` | `google/nano-banana-3/edit` | `nano-banana-3` |
+
+Use the prefix with `@fal` or `@segmind` as the model ID. Both GPT Image models request high quality at 1024 × 1024 or 1024 × 1536. Nano Banana 3 requests 1K square or 2:3 portrait output. The creator uses portrait for full-body and back views and square for the other views and looks. [Model registry](../src/lib/image-models.js)
+
+Image generation uses `FAL_KEY` or `SEGMIND_API_KEY`. References go inline with `FAL_UPLOAD_MODE=data-uri` (the fal default) or `SEGMIND_UPLOAD_MODE=data-uri`. `FAL_UPLOAD_MODE=storage` and `SEGMIND_UPLOAD_MODE=fal-storage` send references through fal's storage and require `FAL_KEY`. Segmind defaults to fal storage when a fal key exists and uses inline transfer otherwise. Set Segmind to `data-uri` if you want the image sent only to Segmind. The reference upload cache is limited to a single cast batch. Drafting a profile uses the configured LLM and sends text only.
+
+The 2026-12-20 Wren checks confirmed inline Sunburst edits on fal.ai and Segmind.
+Sunburst remains the default. It followed the three-quarter and profile instructions
+more closely and gave seven of the eight presets their clearest style at thumbnail
+size. Nano Banana 3 produced the more naturalistic portrait used for Realistic.
+These are observations from one character. Flare and Segmind's Nano Banana 3 were
+outside this comparison.
+
+Studio estimates image spend per output shape and includes a measured reference allowance for Nano Banana 3 on fal.ai. Estimates can exclude prompt tokens and reference-image input charges. Segmind and fal's Nano Banana 3 can return a billed amount, which Studio uses when available. fal's GPT Image responses leave Studio with the estimate. A custom model or missing rate displays **Price not set** and a confirmed request can still bill. [Pricing details](COST.md)
+
+| Setting | Default | Effect |
+|---|---|---|
+| `IMAGE_MODEL` | blank (Automatic) | Default image model ID for new drafts. Also accepts `custom@fal` or `custom@segmind`. |
+| `IMAGE_CUSTOM_FAMILY` | blank | Required for a custom model. Use `gpt-image` or `nano-banana` to select the provider argument format. |
+| `IMAGE_CUSTOM_T2I` | blank | Required text-to-image target for a custom model. Use the fal endpoint ID or Segmind slug. |
+| `IMAGE_CUSTOM_EDIT` | blank | Edit target for a custom model. Leave it blank for text-to-image only. |
+| `CAST_IMAGE_CONCURRENCY` | `4` | Simultaneous image requests per batch, clamped to 1–4. Each image has its own request and ledger entry. |
+| `CAST_IMAGE_TIMEOUT_MS` | 10 minutes | Set in milliseconds. Waiting for an accepted image and downloading it share this deadline. An unfinished image with a saved receipt can be checked again. |
+| `CAST_STUDIO_DIR` | `./elements/studio` | Local drafts, receipts, and character history. |
+| `ELEMENTS_REFERENCES_DIR` | `./elements/references` | Reference images used by the engine and Cast. |
+| `PROFILES_DIR` | `./profiles` | Markdown profiles used by the engine and Cast. |
+
+A custom draft captures its configured family and targets when the custom model is selected. Create a new draft to use updated custom settings. [Storage and lock recovery](SETUP.md#cast-storage)
 
 ## Character voices
 
