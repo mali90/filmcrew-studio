@@ -460,7 +460,8 @@ test('a waiting batch is called off from Home before any of it is sent; the othe
   const queue = page.getByRole('region', { name: 'Queue' });
   await expect(queue.getByRole('link', { name, exact: true }), 'both jobs, by the character they are for').toHaveCount(2);
   for (const link of await queue.getByRole('link').all()) await expect(link).toHaveAttribute('href', `/cast/drafts/${id}`);
-  await expect(page.locator('a[href*="/runs/cast"]'), 'a draft is no run').toHaveCount(0);
+  // with the colon of a cast job's id: on a fresh workspace Home also lists the demo's own `cast` folder
+  await expect(page.locator('a[href*="/runs/cast:"]'), 'a draft is no run').toHaveCount(0);
   await expect(page.getByRole('banner').getByRole('button', { name: 'Generating looks…' })).toBeVisible();
   await queue.getByRole('button', { name: `Cancel queued generating looks for cast:${id}/b002` }).click();
   await expect.poll(async () => (await draft(request, id)).batches.map((b) => b.state)).toEqual(['running', 'cancelled']);
